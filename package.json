@@ -1,0 +1,45 @@
+{
+    "name": "@dylanebert/shallot-gpu-physics",
+    "version": "0.1.0",
+    "description": "Batched Box3D soft-step physics on WebGPU.",
+    "license": "MIT",
+    "author": "Dylan Ebert <dylan.ebert@gmail.com>",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/dylanebert/shallot-gpu-physics.git"
+    },
+    "homepage": "https://github.com/dylanebert/shallot-gpu-physics",
+    "bugs": "https://github.com/dylanebert/shallot-gpu-physics/issues",
+    "keywords": [
+        "physics",
+        "webgpu",
+        "shallot-plugin"
+    ],
+    "type": "module",
+    "sideEffects": false,
+    "packageManager": "bun@1.4.3",
+    "engines": {
+        "bun": ">=1.4.3"
+    },
+    "exports": {
+        ".": "./src/index.ts"
+    },
+    "files": [
+        "LICENSE.box3d",
+        "src",
+        "!src/**/*.test.ts"
+    ],
+    "scripts": {
+        "lint": "biome check",
+        "test": "bun test"
+    },
+    "peerDependencies": {
+        "@dylanebert/shallot": "^0.10.1-next.5"
+    },
+    "devDependencies": {
+        "@biomejs/biome": "^2.5.13",
+        "@dylanebert/shallot": "0.10.1-next.5",
+        "@types/bun": "^1.4.3",
+        "webgpu": "^0.6.2"
+    }
+}

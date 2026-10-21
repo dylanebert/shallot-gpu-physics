@@ -1,0 +1,112 @@
+import { expect, setDefaultTimeout, test } from "bun:test";
+import { StandardPhysicsPlugin, Transform } from "@dylanebert/shallot";
+import { TIMEOUT } from "@dylanebert/shallot/testing";
+import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
+import { CartpoleBatch, type Pose, spawnCartpole } from "../src";
+
+setDefaultTimeout(TIMEOUT.gpu);
+
+function poseError(a: Pose, b: Pose): [number, number] {
+    const distance = Math.hypot(...a.position.map((x, i) => x - b.position[i]));
+    // Quaternion distance is sign-independent and remains accurate near zero.
+    const sign = a.rotation.reduce((s, x, i) => s + x * b.rotation[i], 0) < 0 ? -1 : 1;
+    const delta = Math.hypot(...a.rotation.map((x, i) => x - sign * b.rotation[i]));
+    const sum = Math.hypot(...a.rotation.map((x, i) => x + sign * b.rotation[i]));
+    return [distance, 4 * Math.atan2(delta, sum)];
+}
+
+for (const count of [1, 1024]) {
+    test(`${count} cartpoles: every body in every world agrees with standard physics for all 120 steps`, async () => {
+        let entities: number[] = [];
+        const app = await openGpuApp({
+            defaults: false,
+            plugins: [StandardPhysicsPlugin, { name: "GPU cartpole test", gpu: {} }],
+            setup(world) {
+                entities = spawnCartpole(world);
+            },
+        });
+        const device = app.world.gpu.device;
+        const errors: string[] = [];
+        const onError = (event: GPUUncapturedErrorEvent) => errors.push(event.error.message);
+        device.addEventListener("uncapturederror", onError);
+        device.pushErrorScope("validation");
+        const batch = new CartpoleBatch(device, count);
+        let maxPosition = 0;
+        let maxRotation = 0;
+        try {
+            const constructionError = await device.popErrorScope();
+            if (constructionError) throw new Error(constructionError.message);
+            device.pushErrorScope("validation");
+            const initial = await batch.poses();
+            expect(() => new CartpoleBatch(device, 0)).toThrow("positive safe integer");
+            expect(() => new CartpoleBatch(device, 0.5)).toThrow("positive safe integer");
+            expect(() => new CartpoleBatch(device, Number.MAX_SAFE_INTEGER)).toThrow(
+                "device limits",
+            );
+            let firstStep: Pose[] = [];
+            for (let step = 1; step <= 120; step++) {
+                app.world.tick();
+                batch.step();
+                const poses = await batch.poses();
+                if (step === 1) firstStep = poses;
+                const t = app.world.storage(Transform);
+                const reference: Pose[] = entities.map((e) => ({
+                    position: [
+                        t.translation.x.get(e),
+                        t.translation.y.get(e),
+                        t.translation.z.get(e),
+                    ],
+                    rotation: [
+                        t.rotation.x.get(e),
+                        t.rotation.y.get(e),
+                        t.rotation.z.get(e),
+                        t.rotation.w.get(e),
+                    ],
+                }));
+                expect(poses.length).toBe(count * 3);
+                for (let world = 0; world < count; world++) {
+                    for (let body = 0; body < 3; body++) {
+                        const [position, rotation] = poseError(
+                            poses[world * 3 + body],
+                            reference[body],
+                        );
+                        maxPosition = Math.max(maxPosition, position);
+                        maxRotation = Math.max(maxRotation, rotation);
+                        if (!(position <= 1e-3 && rotation <= 1e-3))
+                            throw new Error(
+                                JSON.stringify({
+                                    step,
+                                    world,
+                                    body,
+                                    position,
+                                    rotation,
+                                    gpu: poses[world * 3 + body],
+                                    reference: reference[body],
+                                }),
+                            );
+                    }
+                }
+            }
+            batch.reset();
+            expect(await batch.poses()).toEqual(initial);
+            batch.step();
+            expect(await batch.poses()).toEqual(firstStep);
+            const validationError = await device.popErrorScope();
+            if (validationError) throw new Error(validationError.message);
+            expect(errors).toEqual([]);
+            console.log(
+                JSON.stringify({
+                    worlds: count,
+                    steps: 120,
+                    maxPosition,
+                    maxRotation,
+                    adapter: app.world.gpu.adapter,
+                }),
+            );
+        } finally {
+            batch.dispose();
+            device.removeEventListener("uncapturederror", onError);
+            app.dispose();
+        }
+    });
+}
