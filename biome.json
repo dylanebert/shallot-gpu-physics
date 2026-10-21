@@ -4,6 +4,7 @@
         "includes": [
             "src/**/*.ts",
             "tests/**/*.ts",
+            "bench/**/*.ts",
             "examples/**/*.ts",
             "!tests/fixtures",
             "!examples/**/dist"

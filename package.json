@@ -31,7 +31,8 @@
     ],
     "scripts": {
         "lint": "biome check",
-        "test": "bun test"
+        "test": "bun test",
+        "bench": "bun bench/run.ts"
     },
     "peerDependencies": {
         "@dylanebert/shallot": "^0.10.1-next.5"
