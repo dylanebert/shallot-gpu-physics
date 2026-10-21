@@ -1,61 +1,46 @@
-import { cartpole } from "./cartpole";
+import { cartpoleRows } from "./cartpole";
+import { CONTACT_FLOATS, contacts } from "./contacts";
+import { ragdollRows } from "./ragdoll";
+import { BODY_FLOATS, JOINT_FLOATS, readPose, type SceneRows } from "./scene";
 import { solver } from "./solver";
 
 export { cartpole, spawnCartpole } from "./cartpole";
-
-const BODY_FLOATS = 40;
-const JOINT_FLOATS = 56;
-
-/** Greedy Box3D-style coloring: static endpoints do not occupy a color. */
-export function colorJoints(
-    endpoints: readonly (readonly [number, number])[],
-    dynamic: ReadonlySet<number>,
-): number[] {
-    const occupied: Set<number>[] = [];
-    return endpoints.map(([a, b]) => {
-        let color = occupied.findIndex((used) => !used.has(a) && !used.has(b));
-        if (color === -1) {
-            color = occupied.length;
-            occupied.push(new Set());
-        }
-        if (dynamic.has(a)) occupied[color].add(a);
-        if (dynamic.has(b)) occupied[color].add(b);
-        return color;
-    });
-}
+export { spawnRagdoll } from "./ragdoll";
+export { colorJoints } from "./scene";
 
 export interface Pose {
     position: [number, number, number];
     rotation: [number, number, number, number];
 }
 
-/** Fixed-topology cartpole batches. No sleeping, contacts, or external forces yet.
- * Each color/stage is a dispatch spanning every world, not one dispatch per world. */
-export class CartpoleBatch {
+/** Fixed-scene soft-step batches. Each stage/color dispatch spans every world.
+ * No sleeping, continuous collision, or external forces beyond gravity. */
+class PhysicsBatch {
     readonly bodies: GPUBuffer;
     readonly joints: GPUBuffer;
+    readonly contacts: GPUBuffer;
+    private readonly contactCount: number;
     private readonly readback: GPUBuffer;
     private readonly group: GPUBindGroup;
     private readonly pipelines = new Map<string, GPUComputePipeline>();
-    private readonly colors = colorJoints(
-        [
-            [0, 1],
-            [1, 2],
-        ],
-        new Set([1, 2]),
-    );
 
     constructor(
         readonly device: GPUDevice,
         readonly worldCount: number,
+        private readonly scene: SceneRows,
     ) {
+        this.contactCount = scene.contacts.length / CONTACT_FLOATS;
         if (!Number.isSafeInteger(worldCount) || worldCount < 1)
             throw new Error("worldCount must be a positive safe integer");
-        const bodyBytes = worldCount * 3 * BODY_FLOATS * 4;
-        const jointBytes = worldCount * 2 * JOINT_FLOATS * 4;
+        const bodyBytes = worldCount * scene.bodyCount * BODY_FLOATS * 4;
+        const jointBytes = worldCount * scene.jointCount * JOINT_FLOATS * 4;
+        const contactBytes = Math.max(1, worldCount * this.contactCount) * CONTACT_FLOATS * 4;
         if (
-            Math.max(bodyBytes, jointBytes) > device.limits.maxStorageBufferBindingSize ||
-            Math.ceil((worldCount * 3) / 64) > device.limits.maxComputeWorkgroupsPerDimension
+            Math.max(bodyBytes, jointBytes, contactBytes) >
+                device.limits.maxStorageBufferBindingSize ||
+            Math.ceil(
+                (worldCount * Math.max(scene.bodyCount, scene.jointCount, this.contactCount)) / 64,
+            ) > device.limits.maxComputeWorkgroupsPerDimension
         )
             throw new Error("batch exceeds device limits");
         this.bodies = device.createBuffer({
@@ -66,12 +51,16 @@ export class CartpoleBatch {
             size: jointBytes,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
+        this.contacts = device.createBuffer({
+            size: contactBytes,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
         this.readback = device.createBuffer({
             size: bodyBytes,
             usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
         });
         const layout = device.createBindGroupLayout({
-            entries: [0, 1].map((binding) => ({
+            entries: [0, 1, 2].map((binding) => ({
                 binding,
                 visibility: GPUShaderStage.COMPUTE,
                 buffer: { type: "storage" as const },
@@ -79,12 +68,15 @@ export class CartpoleBatch {
         });
         this.group = device.createBindGroup({
             layout,
-            entries: [this.bodies, this.joints].map((buffer, binding) => ({
+            entries: [this.bodies, this.joints, this.contacts].map((buffer, binding) => ({
                 binding,
                 resource: { buffer },
             })),
         });
-        const module = device.createShaderModule({ code: solver, label: "Box3D cartpole stages" });
+        const module = device.createShaderModule({
+            code: solver + contacts,
+            label: "Box3D soft-step stages",
+        });
         const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
         for (const entryPoint of [
             "prepareBodies",
@@ -95,11 +87,24 @@ export class CartpoleBatch {
             "warmStage",
             "solveStage",
             "relaxStage",
+            "prepareContacts",
+            "warmContacts",
+            "solveContacts",
+            "relaxContacts",
+            "restitutionContacts",
+            "storeContacts",
         ]) {
-            const colored = entryPoint.endsWith("Stage");
-            for (const color of colored ? this.colors : [0]) {
+            const jointColored = entryPoint.endsWith("Stage");
+            const contactColored = [
+                "warmContacts",
+                "solveContacts",
+                "relaxContacts",
+                "restitutionContacts",
+            ].includes(entryPoint);
+            const colors = jointColored ? scene.colors : contactColored ? scene.contactColors : [0];
+            for (const color of colors) {
                 this.pipelines.set(
-                    `${entryPoint}${color}`,
+                    `${entryPoint}/${color}`,
                     device.createComputePipeline({
                         layout: pipelineLayout,
                         compute: { module, entryPoint, constants: { color } },
@@ -111,66 +116,63 @@ export class CartpoleBatch {
     }
 
     reset(): void {
-        const bodies = new Float32Array(this.worldCount * 3 * BODY_FLOATS);
-        const joints = new Float32Array(this.worldCount * 2 * JOINT_FLOATS);
+        const { bodyCount, jointCount } = this.scene;
+        const bodies = new Float32Array(this.worldCount * bodyCount * BODY_FLOATS);
+        const joints = new Float32Array(this.worldCount * jointCount * JOINT_FLOATS);
         const ids = new Uint32Array(joints.buffer);
+        const contactRows = new Uint32Array(this.worldCount * this.contactCount * CONTACT_FLOATS);
         for (let world = 0; world < this.worldCount; world++) {
-            for (let body = 0; body < 3; body++) {
-                const o = (world * 3 + body) * BODY_FLOATS;
-                bodies[o + 7] = 1;
-                bodies[o + 23] = 1;
-                if (body === 0) continue;
-                const pole = body === 2;
-                bodies[o] = pole ? -Math.sin(cartpole.angle) : 0;
-                bodies[o + 1] = 2 + (pole ? Math.cos(cartpole.angle) : 0);
-                bodies[o + 6] = pole ? Math.sin(cartpole.angle / 2) : 0;
-                bodies[o + 7] = pole ? Math.cos(cartpole.angle / 2) : 1;
-                const mass = pole ? cartpole.poleMass : cartpole.cartMass;
-                const [x, y, z] = pole ? cartpole.poleHalfExtents : cartpole.cartHalfExtents;
-                bodies.set(
-                    [
-                        1 / mass,
-                        3 / (mass * (y * y + z * z)),
-                        3 / (mass * (x * x + z * z)),
-                        3 / (mass * (x * x + y * y)),
-                    ],
-                    o + 24,
-                );
+            contactRows.set(this.scene.contacts, world * this.contactCount * CONTACT_FLOATS);
+            for (let c = 0; c < this.contactCount; c++) {
+                const o = (world * this.contactCount + c) * CONTACT_FLOATS;
+                contactRows[o] += world * bodyCount;
+                contactRows[o + 1] += world * bodyCount;
             }
-            for (let joint = 0; joint < 2; joint++) {
-                const o = (world * 2 + joint) * JOINT_FLOATS;
-                ids.set([world * 3 + joint, world * 3 + joint + 1, joint, this.colors[joint]], o);
-                if (joint === 0) joints[o + 5] = 2;
-                else joints[o + 9] = -1;
-                joints[o + 19] = 1;
-                joints[o + 15] = 1;
+            bodies.set(this.scene.bodies, world * bodyCount * BODY_FLOATS);
+            joints.set(this.scene.joints, world * jointCount * JOINT_FLOATS);
+            for (let j = 0; j < jointCount; j++) {
+                const o = (world * jointCount + j) * JOINT_FLOATS;
+                ids[o] += world * bodyCount;
+                ids[o + 1] += world * bodyCount;
             }
         }
         this.device.queue.writeBuffer(this.bodies, 0, bodies);
         this.device.queue.writeBuffer(this.joints, 0, joints);
+        if (contactRows.length) this.device.queue.writeBuffer(this.contacts, 0, contactRows);
     }
 
     /** Encode one 60 Hz world-step, four substeps, with no readback or wait. */
     encode(encoder: GPUCommandEncoder): void {
+        const { bodyCount, jointCount, colors, contactColors } = this.scene;
         const dispatch = (name: string, count: number, color = 0) => {
             const pass = encoder.beginComputePass({ label: `${name}/${color}` });
-            pass.setPipeline(this.pipelines.get(`${name}${color}`)!);
+            pass.setPipeline(this.pipelines.get(`${name}/${color}`)!);
             pass.setBindGroup(0, this.group);
             pass.dispatchWorkgroups(Math.ceil(count / 64));
             pass.end();
         };
-        dispatch("prepareBodies", this.worldCount * 3);
-        dispatch("prepareJoints", this.worldCount * 2);
+        const coloredStage = (joint: string, contact: string) => {
+            for (const color of colors) {
+                dispatch(joint, this.worldCount * jointCount, color);
+                if (contactColors.includes(color))
+                    dispatch(contact, this.worldCount * this.contactCount, color);
+            }
+        };
+        dispatch("prepareBodies", this.worldCount * bodyCount);
+        dispatch("prepareJoints", this.worldCount * jointCount);
+        if (this.contactCount) dispatch("prepareContacts", this.worldCount * this.contactCount);
         for (let substep = 0; substep < 4; substep++) {
-            dispatch("velocities", this.worldCount * 3);
-            for (const color of this.colors) dispatch("warmStage", this.worldCount, color);
-            for (const color of this.colors) dispatch("solveStage", this.worldCount, color);
-            dispatch("positions", this.worldCount * 3);
-            for (const color of this.colors) dispatch("relaxStage", this.worldCount, color);
+            dispatch("velocities", this.worldCount * bodyCount);
+            coloredStage("warmStage", "warmContacts");
+            coloredStage("solveStage", "solveContacts");
+            dispatch("positions", this.worldCount * bodyCount);
+            coloredStage("relaxStage", "relaxContacts");
         }
-        // Joints have no restitution or contact-impulse store stage; their
-        // accumulated impulses already live in the persistent joint rows.
-        dispatch("finalize", this.worldCount * 3);
+        for (const color of contactColors)
+            dispatch("restitutionContacts", this.worldCount * this.contactCount, color);
+        if (this.contactCount) dispatch("storeContacts", this.worldCount * this.contactCount);
+        // Joint impulses are accumulated directly in their persistent rows.
+        dispatch("finalize", this.worldCount * bodyCount);
     }
 
     step(): void {
@@ -179,29 +181,43 @@ export class CartpoleBatch {
         this.device.queue.submit([encoder.finish()]);
     }
 
-    /** World-major, ground/cart/pole order. Do not overlap readbacks. */
-    async poses(): Promise<Pose[]> {
+    /** World-major body rows, including velocities and poses. Do not overlap readbacks. */
+    async values(): Promise<Float32Array> {
         const encoder = this.device.createCommandEncoder();
         encoder.copyBufferToBuffer(this.bodies, 0, this.readback, 0, this.bodies.size);
         this.device.queue.submit([encoder.finish()]);
         await this.readback.mapAsync(GPUMapMode.READ);
         try {
-            const rows = new Float32Array(this.readback.getMappedRange());
-            return Array.from({ length: this.worldCount * 3 }, (_, i) => {
-                const o = i * BODY_FLOATS;
-                return {
-                    position: [rows[o], rows[o + 1], rows[o + 2]],
-                    rotation: [rows[o + 4], rows[o + 5], rows[o + 6], rows[o + 7]],
-                };
-            });
+            return new Float32Array(this.readback.getMappedRange()).slice();
         } finally {
             this.readback.unmap();
         }
     }
 
+    /** World-major poses, in scene body order. */
+    async poses(): Promise<Pose[]> {
+        const rows = await this.values();
+        return Array.from({ length: this.worldCount * this.scene.bodyCount }, (_, i) =>
+            readPose(rows, i * BODY_FLOATS),
+        );
+    }
+
     dispose(): void {
         this.bodies.destroy();
         this.joints.destroy();
+        this.contacts.destroy();
         this.readback.destroy();
+    }
+}
+
+export class CartpoleBatch extends PhysicsBatch {
+    constructor(device: GPUDevice, worldCount: number) {
+        super(device, worldCount, cartpoleRows());
+    }
+}
+
+export class RagdollBatch extends PhysicsBatch {
+    constructor(device: GPUDevice, worldCount: number) {
+        super(device, worldCount, ragdollRows());
     }
 }

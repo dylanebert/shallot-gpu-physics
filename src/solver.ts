@@ -1,20 +1,27 @@
-// Derived from Box3D joint.c, prismatic_joint.c, revolute_joint.c and solver.c.
+// Derived from Box3D joint.c, prismatic_joint.c, revolute_joint.c,
+// spherical_joint.c and solver.c.
 // Copyright (c) 2026 Erin Catto. MIT license: ../LICENSE.box3d.
-// Defaults-only joints: no motors, springs or limits. All vector constraints remain 3D.
+// Joint and body stages; all vector constraints remain 3D.
 export const solver = /* wgsl */ `
 struct Body {
     p: vec4f, q: vec4f, v: vec4f, w: vec4f,
     dp: vec4f, dq: vec4f,
-    mass: vec4f, // inverse mass, local principal inverse inertias
+    mass: vec4f, // inverse mass in x; remaining lanes reserved
     ix: vec4f, iy: vec4f, iz: vec4f,
+    localX: vec4f, localY: vec4f, localZ: vec4f, center: vec4f,
+    cap1: vec4f, cap2: vec4f, material: vec4f,
 }
 struct Joint {
-    ids: vec4u, // endpoints, kind (0 prismatic, 1 revolute), color
+    ids: vec4u, // endpoints, kind (0 prismatic, 1 revolute, 2 spherical, 3 filter), color
     anchorA: vec4f, anchorB: vec4f,
     localQA: vec4f, localQB: vec4f,
     qa: vec4f, qb: vec4f, ra: vec4f, rb: vec4f, dc: vec4f,
     linear: vec4f, angular: vec4f,
     axisX: vec4f, axisY: vec4f,
+    options: vec4f, // spring hertz, damping, max motor torque, enabled
+    limits: vec4f, // lower twist, upper twist, cone, unused
+    spring: vec4f, motor: vec4f, bounds: vec4f,
+    axisZ: vec4f, swingAxis: vec4f, twistAxis: vec4f,
 }
 @group(0) @binding(0) var<storage, read_write> bodies: array<Body>;
 @group(0) @binding(1) var<storage, read_write> joints: array<Joint>;
@@ -39,13 +46,23 @@ fn inverse(m: mat3x3f) -> mat3x3f {
 }
 fn solve2(xx: f32, xy: f32, yy: f32, b: vec2f) -> vec2f {
     let d = xx*yy-xy*xy;
-    if d == 0.0 { return vec2f(0); }
-    return vec2f(yy*b.x-xy*b.y,xx*b.y-xy*b.x)/d;
+    if d <= 1.17549435e-35 { return vec2f(0); }
+    let inv = 1.0/d;
+    return vec2f(inv*yy*b.x-inv*xy*b.y,-inv*xy*b.x+inv*xx*b.y);
 }
-// b3MakeSoft(min(60, .25*inv_h), 2, h).
-fn softness() -> vec3f {
-    let omega = 2.0 * 3.14159265359 * 60.0;
-    let a1 = 4.0 + h*omega;
+fn reciprocal(x: f32) -> f32 { if x>0.0 { return 1.0/x; } return 0.0; }
+fn unit(v: vec3f) -> vec3f { let m = length(v); if m>0.0 { return v/m; } return vec3f(0); }
+fn capped(v: vec3f, cap: f32) -> vec3f { let m=length(v); if m>cap { return v*(cap/m); } return v; }
+fn twist(q: vec4f) -> f32 { let sign=select(1.0,-1.0,q.w<0.0); return 2.0*atan2(sign*q.z,sign*q.w); }
+fn limitImpulse(c: f32, speed: f32, mass: f32, old: f32, useBias: bool) -> f32 {
+    var s=vec3f(0,1,0); var bias=0.0;
+    if c>0.0 { bias=c/h; } else if useBias { s=softness(); bias=s.x*c; }
+    return max(old-s.y*mass*(speed+bias)-s.z*old,0.0)-old;
+}
+fn softness() -> vec3f { return soft(60.0,2.0); }
+fn soft(hertz: f32, damping: f32) -> vec3f {
+    let omega = 2.0 * 3.14159265359 * hertz;
+    let a1 = 2.0*damping + h*omega;
     let a2 = h*omega*a1;
     let a3 = 1.0/(1.0+a2);
     return vec3f(omega/a1,a2*a3,a3);
@@ -57,28 +74,45 @@ fn saveVelocity(i: u32, v: vec3f, w: vec3f) {
     let i = id.x; if i >= arrayLength(&bodies) { return; }
     let b = bodies[i];
     let r = mat3x3f(rotate(b.q,X),rotate(b.q,Y),rotate(b.q,Z));
-    let m = mat3x3f(r[0]*b.mass.y,r[1]*b.mass.z,r[2]*b.mass.w)*transpose(r);
+    let m = r*mat3x3f(b.localX.xyz,b.localY.xyz,b.localZ.xyz)*transpose(r);
     bodies[i].ix = vec4f(m[0],0); bodies[i].iy = vec4f(m[1],0); bodies[i].iz = vec4f(m[2],0);
     bodies[i].dp = vec4f(0); bodies[i].dq = vec4f(0,0,0,1);
 }
 @compute @workgroup_size(64) fn prepareJoints(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x; if i >= arrayLength(&joints) { return; }
-    var j = joints[i]; let a = bodies[j.ids.x]; let b = bodies[j.ids.y];
+    var j = joints[i]; if j.ids.z == 3u { return; }
+    let a = bodies[j.ids.x]; let b = bodies[j.ids.y];
     j.qa = quat(a.q,j.localQA); j.qb = quat(b.q,j.localQB);
-    j.ra = vec4f(rotate(a.q,j.anchorA.xyz),0); j.rb = vec4f(rotate(b.q,j.anchorB.xyz),0);
+    j.ra = vec4f(rotate(a.q,j.anchorA.xyz-a.center.xyz),0); j.rb = vec4f(rotate(b.q,j.anchorB.xyz-b.center.xyz),0);
     j.dc = vec4f(b.p.xyz-a.p.xyz,0);
     let rel = quat(conjugate(j.qa),j.qb);
     j.axisX = vec4f(0.5*rotate(j.qa,rel.w*X+cross(rel.xyz,X)),0);
     j.axisY = vec4f(0.5*rotate(j.qa,rel.w*Y+cross(rel.xyz,Y)),0);
+    let sum = inertia(a)+inertia(b);
+    let az = rotate(j.qa,Z); let bz = rotate(j.qb,Z);
+    let swing = unit(cross(az,bz));
+    let jac = az + sqrt(dot(rel.xy,rel.xy)/dot(rel.zw,rel.zw))*cross(swing,az);
+    j.axisZ = vec4f(az,reciprocal(dot(az,sum*az)));
+    j.swingAxis = vec4f(swing,reciprocal(dot(swing,sum*swing)));
+    j.twistAxis = vec4f(jac,reciprocal(dot(jac,sum*jac)));
     joints[i] = j;
 }
 @compute @workgroup_size(64) fn velocities(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x; if i >= arrayLength(&bodies) { return; }
     if bodies[i].mass.x > 0.0 { bodies[i].v.y += h * -10.0; }
-    // The cartpole rotates only about a principal axis: gyroscopic torque is zero.
+    if bodies[i].mass.x == 0.0 { return; }
+    let b = bodies[i];
+    let q = quat(b.dq,b.q);
+    let il = inverse(mat3x3f(b.localX.xyz,b.localY.xyz,b.localZ.xyz));
+    let omega = rotate(conjugate(q),b.w.xyz);
+    let iw = il*omega;
+    let residual = h*cross(omega,iw);
+    let jacobian = il+h*(skew(omega)*il-skew(iw));
+    bodies[i].w = vec4f(rotate(q,omega-inverse(jacobian)*residual),0);
 }
 fn warm(i: u32) {
-    let j = joints[i]; let a = bodies[j.ids.x]; let b = bodies[j.ids.y];
+    let j = joints[i]; if j.ids.z == 3u { return; }
+    let a = bodies[j.ids.x]; let b = bodies[j.ids.y];
     let ia = inertia(a); let ib = inertia(b);
     let ra = rotate(a.dq,j.ra.xyz); let rb = rotate(b.dq,j.rb.xyz);
     var p: vec3f; var la: vec3f; var lb: vec3f;
@@ -90,14 +124,20 @@ fn warm(i: u32) {
         lb = j.linear.x*cross(rb,py)+j.linear.y*cross(rb,pz)+j.angular.xyz;
     } else {
         p = j.linear.xyz;
-        let angular = j.angular.x*j.axisX.xyz+j.angular.y*j.axisY.xyz;
+        var angular = j.angular.x*j.axisX.xyz+j.angular.y*j.axisY.xyz;
+        if j.ids.z == 2u {
+            angular = j.spring.xyz+j.motor.xyz-j.bounds.z*j.swingAxis.xyz+(j.bounds.x-j.bounds.y)*j.twistAxis.xyz;
+        } else {
+            angular += (j.spring.x+j.motor.x+j.bounds.x-j.bounds.y)*j.axisZ.xyz;
+        }
         la = cross(ra,p)+angular; lb = cross(rb,p)+angular;
     }
     saveVelocity(j.ids.x,a.v.xyz-a.mass.x*p,a.w.xyz-ia*la);
     saveVelocity(j.ids.y,b.v.xyz+b.mass.x*p,b.w.xyz+ib*lb);
 }
 fn solve(i: u32, useBias: bool) {
-    var j = joints[i]; let a = bodies[j.ids.x]; let b = bodies[j.ids.y];
+    var j = joints[i]; if j.ids.z == 3u { return; }
+    let a = bodies[j.ids.x]; let b = bodies[j.ids.y];
     let ia = inertia(a); let ib = inertia(b); let isum = ia+ib;
     var va = a.v.xyz; var vb = b.v.xyz; var wa = a.w.xyz; var wb = b.w.xyz;
     let ra = rotate(a.dq,j.ra.xyz); let rb = rotate(b.dq,j.rb.xyz);
@@ -128,15 +168,52 @@ fn solve(i: u32, useBias: bool) {
     } else {
         if dot(qa,qb) < 0.0 { qb = -qb; }
         let rel = quat(conjugate(qa),qb);
-        let px = 0.5*rotate(qa,rel.w*X+cross(rel.xyz,X));
-        let py = 0.5*rotate(qa,rel.w*Y+cross(rel.xyz,Y));
-        j.axisX = vec4f(px,0); j.axisY = vec4f(py,0);
-        let wr = wb-wa;
-        let sol = solve2(dot(px,isum*px),dot(px,isum*py),dot(py,isum*py),vec2f(dot(wr,px),dot(wr,py))+cs.x*rel.xy);
-        let impulse = -cs.y*sol-cs.z*j.angular.xy;
-        j.angular = vec4f(j.angular.xy+impulse,0,0);
-        let angular = impulse.x*px+impulse.y*py;
-        wa -= ia*angular; wb += ib*angular;
+        if j.options.w != 0.0 {
+            let ss = soft(j.options.x,j.options.y);
+            let rotationMass = inverse(isum);
+            if j.ids.z == 2u {
+                let c = rotate(qa,2.0*rel.xyz);
+                let impulse = -ss.y*(rotationMass*(wb-wa+ss.x*c))-ss.z*j.spring.xyz;
+                j.spring = vec4f(j.spring.xyz+impulse,0);
+                wa -= ia*impulse; wb += ib*impulse;
+                let old = j.motor.xyz;
+                let total = capped(old-rotationMass*(wb-wa),h*j.options.z);
+                let delta = total-old; j.motor = vec4f(total,0);
+                wa -= ia*delta; wb += ib*delta;
+            } else {
+                let axis = j.axisZ.xyz;
+                let impulse = -ss.y*j.axisZ.w*(dot(wb-wa,axis)+ss.x*twist(rel))-ss.z*j.spring.x;
+                j.spring.x += impulse;
+                wa -= impulse*(ia*axis); wb += impulse*(ib*axis);
+                let old = j.motor.x;
+                j.motor.x = clamp(old-j.axisZ.w*dot(wb-wa,axis),-h*j.options.z,h*j.options.z);
+                let delta = j.motor.x-old;
+                wa -= delta*(ia*axis); wb += delta*(ib*axis);
+            }
+            let axis = select(j.axisZ,j.twistAxis,j.ids.z==2u);
+            let angle = twist(rel);
+            let dl = limitImpulse(angle-j.limits.x,dot(wb-wa,axis.xyz),axis.w,j.bounds.x,useBias);
+            j.bounds.x += dl; wa -= dl*(ia*axis.xyz); wb += dl*(ib*axis.xyz);
+            let du = limitImpulse(j.limits.y-angle,dot(wa-wb,axis.xyz),axis.w,j.bounds.y,useBias);
+            j.bounds.y += du; wa += du*(ia*axis.xyz); wb -= du*(ib*axis.xyz);
+            if j.ids.z == 2u {
+                let angle = 2.0*atan2(length(rel.xy),length(rel.zw));
+                let axis = j.swingAxis;
+                let ds = limitImpulse(j.limits.z-angle,dot(wa-wb,axis.xyz),axis.w,j.bounds.z,useBias);
+                j.bounds.z += ds; wa += ds*(ia*axis.xyz); wb -= ds*(ib*axis.xyz);
+            }
+        }
+        if j.ids.z == 1u {
+            let px = 0.5*rotate(qa,rel.w*X+cross(rel.xyz,X));
+            let py = 0.5*rotate(qa,rel.w*Y+cross(rel.xyz,Y));
+            j.axisX = vec4f(px,0); j.axisY = vec4f(py,0);
+            let wr = wb-wa;
+            let sol = solve2(dot(px,isum*px),dot(px,isum*py),dot(py,isum*py),vec2f(dot(wr,px),dot(wr,py))+cs.x*rel.xy);
+            let impulse = -cs.y*sol-cs.z*j.angular.xy;
+            j.angular = vec4f(j.angular.xy+impulse,0,0);
+            let angular = impulse.x*px+impulse.y*py;
+            wa -= ia*angular; wb += ib*angular;
+        }
         let cdot = vb+cross(wb,rb)-va-cross(wa,ra);
         let separation = b.dp.xyz-a.dp.xyz+(rb-ra)+j.dc.xyz;
         let sa = skew(ra); let sb = skew(rb);
@@ -149,12 +226,11 @@ fn solve(i: u32, useBias: bool) {
     joints[i] = j;
     saveVelocity(j.ids.x,va,wa); saveVelocity(j.ids.y,vb,wb);
 }
-// Two fixed colors, shared across all worlds. Dispatches, not workgroup barriers,
-// separate colors because their cart body is shared.
+// Each scene supplies colors. Color barriers separate writes to shared bodies.
 override color: u32;
-@compute @workgroup_size(64) fn warmStage(@builtin(global_invocation_id) id: vec3u) { let i=id.x*2u+color; if i<arrayLength(&joints) { warm(i); } }
-@compute @workgroup_size(64) fn solveStage(@builtin(global_invocation_id) id: vec3u) { let i=id.x*2u+color; if i<arrayLength(&joints) { solve(i,true); } }
-@compute @workgroup_size(64) fn relaxStage(@builtin(global_invocation_id) id: vec3u) { let i=id.x*2u+color; if i<arrayLength(&joints) { solve(i,false); } }
+@compute @workgroup_size(64) fn warmStage(@builtin(global_invocation_id) id: vec3u) { let i=id.x; if i<arrayLength(&joints) && joints[i].ids.w==color { warm(i); } }
+@compute @workgroup_size(64) fn solveStage(@builtin(global_invocation_id) id: vec3u) { let i=id.x; if i<arrayLength(&joints) && joints[i].ids.w==color { solve(i,true); } }
+@compute @workgroup_size(64) fn relaxStage(@builtin(global_invocation_id) id: vec3u) { let i=id.x; if i<arrayLength(&joints) && joints[i].ids.w==color { solve(i,false); } }
 @compute @workgroup_size(64) fn positions(@builtin(global_invocation_id) id: vec3u) {
     let i=id.x; if i>=arrayLength(&bodies) || bodies[i].mass.x==0.0 { return; }
     var b = bodies[i];

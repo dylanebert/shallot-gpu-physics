@@ -1,0 +1,63 @@
+import type { Pose } from "./index";
+
+export const BODY_FLOATS = 68;
+export const JOINT_FLOATS = 88;
+export interface SceneRows {
+    bodyCount: number;
+    jointCount: number;
+    colors: number[];
+    bodies: Float32Array;
+    joints: Float32Array;
+    contacts: Uint32Array;
+    contactColors: number[];
+}
+/** Greedy coloring: static endpoints do not occupy a color. */
+export function colorJoints(
+    endpoints: readonly (readonly [number, number])[],
+    dynamic: ReadonlySet<number>,
+): number[] {
+    const occupied: Set<number>[] = [];
+    return endpoints.map(([a, b]) => {
+        let color = occupied.findIndex((used) => !used.has(a) && !used.has(b));
+        if (color === -1) {
+            color = occupied.length;
+            occupied.push(new Set());
+        }
+        if (dynamic.has(a)) occupied[color].add(a);
+        if (dynamic.has(b)) occupied[color].add(b);
+        return color;
+    });
+}
+
+export function rotate(
+    q: readonly number[],
+    v: readonly number[] | Float32Array,
+): [number, number, number] {
+    const [x, y, z, w] = q;
+    const [a, b, c] = v;
+    const tx = 2 * (y * c - z * b),
+        ty = 2 * (z * a - x * c),
+        tz = 2 * (x * b - y * a);
+    return [
+        a + w * tx + y * tz - z * ty,
+        b + w * ty + z * tx - x * tz,
+        c + w * tz + x * ty - y * tx,
+    ];
+}
+export function readPose(rows: Float32Array, offset: number): Pose {
+    const rotation: Pose["rotation"] = [
+        rows[offset + 4],
+        rows[offset + 5],
+        rows[offset + 6],
+        rows[offset + 7],
+    ];
+    const center = rotate(rotation, rows.subarray(offset + 52, offset + 55));
+    return {
+        position: [
+            rows[offset] - center[0],
+            rows[offset + 1] - center[1],
+            rows[offset + 2] - center[2],
+        ],
+        rotation,
+    };
+}
