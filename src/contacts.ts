@@ -1,5 +1,5 @@
 // Derived from Box3D manifold.c, distance.c and contact_solver.c and Shallot
-// contact_wide.rs. Copyright (c) 2026 Erin Catto. MIT: ../LICENSE.box3d.
+// contact_wide.rs. Copyright (c) 2026 Erin Catto. MIT: ../LICENSE-BOX3D.
 export const CONTACT_FLOATS = 76;
 export const contacts = /* wgsl */ `
 struct Point {

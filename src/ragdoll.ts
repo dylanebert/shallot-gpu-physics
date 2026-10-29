@@ -1,5 +1,5 @@
 // Derived from Box3D shared/human.c. Copyright (c) 2026 Erin Catto.
-// MIT license: ../LICENSE.box3d. Bone data transcribed by Shallot's parity fixture.
+// MIT license: ../LICENSE-BOX3D. Bone data transcribed by Shallot's parity fixture.
 import {
     Body,
     BodyType,

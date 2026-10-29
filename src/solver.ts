@@ -1,6 +1,6 @@
 // Derived from Box3D joint.c, prismatic_joint.c, revolute_joint.c,
 // spherical_joint.c and solver.c.
-// Copyright (c) 2026 Erin Catto. MIT license: ../LICENSE.box3d.
+// Copyright (c) 2026 Erin Catto. MIT license: ../LICENSE-BOX3D.
 // Joint and body stages; all vector constraints remain 3D.
 export const solver = /* wgsl */ `
 struct Body {

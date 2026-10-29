@@ -25,7 +25,7 @@
         ".": "./src/index.ts"
     },
     "files": [
-        "LICENSE.box3d",
+        "LICENSE-BOX3D",
         "src",
         "!src/**/*.test.ts"
     ],
