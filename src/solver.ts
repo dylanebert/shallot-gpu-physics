@@ -28,6 +28,9 @@ struct Joint {
 @group(0) @binding(3) var<storage, read_write> forces: array<f32>;
 override bodiesPerWorld: u32;
 override forceBody: u32;
+override gravityX: f32;
+override gravityY: f32;
+override gravityZ: f32;
 const h = 1.0 / 240.0;
 const X = vec3f(1,0,0);
 const Y = vec3f(0,1,0);
@@ -103,7 +106,7 @@ fn saveVelocity(i: u32, v: vec3f, w: vec3f) {
 @compute @workgroup_size(64) fn velocities(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x; if i >= arrayLength(&bodies) { return; }
     if bodies[i].mass.x > 0.0 {
-        bodies[i].v.y += h * -10.0;
+        bodies[i].v += vec4f(h * vec3f(gravityX, gravityY, gravityZ), 0);
         if i % bodiesPerWorld == forceBody {
             bodies[i].v.x += h * bodies[i].mass.x * forces[i / bodiesPerWorld];
         }

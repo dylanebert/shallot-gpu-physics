@@ -52,7 +52,7 @@ for (const count of [1, 1024]) {
             let minX = 0,
                 maxX = 0;
             for (let step = 1; step <= 600; step++) {
-                const force = step <= 150 || step > 450 ? 10 : -10;
+                const force = step <= 150 ? 10 : -10;
                 // Materialize the reference bodies before applying the first force.
                 if (step === 1) {
                     for (const system of StandardPhysicsPlugin.systems!) {

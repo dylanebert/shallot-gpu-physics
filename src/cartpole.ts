@@ -10,11 +10,14 @@ import {
     type World,
 } from "@dylanebert/shallot";
 
+import { PhysicsWorldDefinition } from "@dylanebert/shallot/standard/physics";
+
 import { BODY_FLOATS, JOINT_FLOATS, type SceneRows } from "./scene";
 
 /** Playground cartpole in y-up coordinates (MuJoCo z maps to y).
  * Capsule endpoints are one meter apart. Connected bodies do not collide. */
 export const cartpole = {
+    gravity: [0, -9.81, 0] as const,
     angle: 0,
     cartHalfExtents: [0.2, 0.1, 0.15] as const,
     poleRadius: 0.045,
@@ -25,6 +28,8 @@ export const cartpole = {
 
 /** The public-API reference scene. Body order is ground, cart, pole. */
 export function spawnCartpole(world: World): number[] {
+    const [x, y, z] = cartpole.gravity;
+    world.resource(PhysicsWorldDefinition).gravity = { x, y, z };
     const ground = world.create();
     world.add(ground, Body);
     const cart = world.create();
@@ -110,6 +115,7 @@ export function cartpoleRows(): SceneRows {
         joints[o + 19] = 1;
     }
     return {
+        gravity: cartpole.gravity,
         bodyCount: 3,
         jointCount: 2,
         bodies,

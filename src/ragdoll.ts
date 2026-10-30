@@ -218,6 +218,7 @@ export function ragdollRows(): SceneRows {
         contacts.set([a, b, contactColors[i], 0], i * CONTACT_FLOATS);
     });
     return {
+        gravity: [0, -10, 0],
         bodyCount,
         jointCount,
         bodies,

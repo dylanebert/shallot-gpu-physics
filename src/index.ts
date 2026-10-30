@@ -120,6 +120,9 @@ class PhysicsBatch {
                             entryPoint,
                             constants: {
                                 color,
+                                gravityX: scene.gravity[0],
+                                gravityY: scene.gravity[1],
+                                gravityZ: scene.gravity[2],
                                 bodiesPerWorld: scene.bodyCount,
                                 forceBody: scene.bodyCount === 3 ? 1 : 0,
                             },

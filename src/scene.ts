@@ -3,6 +3,7 @@ import type { Pose } from "./index";
 export const BODY_FLOATS = 68;
 export const JOINT_FLOATS = 88;
 export interface SceneRows {
+    gravity: readonly [number, number, number];
     bodyCount: number;
     jointCount: number;
     colors: number[];
