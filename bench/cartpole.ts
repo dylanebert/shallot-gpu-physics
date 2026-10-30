@@ -1,12 +1,16 @@
 import { execFileSync } from "node:child_process";
 import os from "node:os";
 import { setupGlobals } from "@dylanebert/shallot/webgpu";
-import { CartpoleBatch } from "../src";
-import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
+import { CartpoleBatch, RagdollBatch } from "../src";
 import { hostLoad } from "./load";
 
 const steps = 1000;
-const counts = process.argv.slice(2).map(Number);
+const args = process.argv.slice(2);
+const diagnostic = args[0] === "--diagnostic";
+if (diagnostic) args.shift();
+if (diagnostic && os.platform() !== "darwin") throw new Error("Ungated diagnostics are Mac-only");
+const scene = args[0] === "ragdoll" ? args.shift()! : "cartpole";
+const counts = args.map(Number);
 if (!counts.length) counts.push(1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072);
 let invalid = false;
 function load(label: string) {
@@ -15,7 +19,8 @@ function load(label: string) {
     invalid ||= snapshot.competingCpu > 100;
     return snapshot.competingCpu;
 }
-if (load("start") > 100) throw new Error("Competing CPU exceeds 100%; refusing to start");
+if (load("start") > 100 && !diagnostic)
+    throw new Error("Competing CPU exceeds 100%; refusing to start");
 function clocks() {
     if (os.platform() === "linux")
         console.log(
@@ -54,6 +59,8 @@ console.log(
         ),
         steps,
         counts,
+        scene,
+        diagnostic,
         limits: {
             maxStorageBufferBindingSize: device.limits.maxStorageBufferBindingSize,
             maxComputeWorkgroupsPerDimension: device.limits.maxComputeWorkgroupsPerDimension,
@@ -65,16 +72,12 @@ console.log(
 );
 try {
     for (const count of counts) {
-        const batch = new CartpoleBatch(device, count);
+        const batch =
+            scene === "ragdoll"
+                ? new RagdollBatch(device, count)
+                : new CartpoleBatch(device, count);
         console.log(
-            JSON.stringify({
-                count,
-                bodyBytes: count * 3 * BODY_FLOATS * 4,
-                jointBytes: count * 2 * JOINT_FLOATS * 4,
-                bodyWorkgroupsPerDispatch: Math.ceil((count * 3) / 64),
-                jointWorkgroupsPerDispatch: Math.ceil(count / 64),
-                dispatchesPerStep: 35,
-            }),
+            JSON.stringify({ count, bodyBytes: batch.bodies.size, jointBytes: batch.joints.size }),
         );
         async function rollout(synchronized: boolean) {
             let ms = 0;
@@ -119,13 +122,13 @@ try {
             );
             load(`after ${count} ${boundary}`);
         }
-        const query = device.createQuerySet({ type: "timestamp", count: 128 });
+        const query = device.createQuerySet({ type: "timestamp", count: 4096 });
         const resolve = device.createBuffer({
-            size: 128 * 8,
+            size: 4096 * 8,
             usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
         });
         const read = device.createBuffer({
-            size: 128 * 8,
+            size: 4096 * 8,
             usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
         });
         const totals: Record<string, number> = {};
@@ -169,8 +172,12 @@ try {
     }
     load("end");
     clocks();
-    console.log(`Run ${invalid ? "INVALID" : "valid"}`);
-    if (invalid) process.exitCode = 1;
+    console.log(
+        diagnostic
+            ? "DIAGNOSTIC: ungated Mac run, not qualification"
+            : `Run ${invalid ? "INVALID" : "valid"}`,
+    );
+    if (invalid && !diagnostic) process.exitCode = 1;
 } finally {
     device.destroy();
 }

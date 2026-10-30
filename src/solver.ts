@@ -261,11 +261,16 @@ fn solve(i: u32, useBias: bool) {
 }
 // Each scene supplies colors. Color barriers separate writes to shared bodies.
 override color: u32;
-override jointStride: u32 = 1u;
-override jointOffset: u32 = 0u;
-@compute @workgroup_size(64) fn warmStage(@builtin(global_invocation_id) id: vec3u) { let i=id.x*jointStride+jointOffset; if i<arrayLength(&joints) && joints[i].ids.w==color { warm(i); } }
-@compute @workgroup_size(64) fn solveStage(@builtin(global_invocation_id) id: vec3u) { let i=id.x*jointStride+jointOffset; if i<arrayLength(&joints) && joints[i].ids.w==color { solve(i,true); } }
-@compute @workgroup_size(64) fn relaxStage(@builtin(global_invocation_id) id: vec3u) { let i=id.x*jointStride+jointOffset; if i<arrayLength(&joints) && joints[i].ids.w==color { solve(i,false); } }
+override jointsPerWorld: u32;
+override colorJointCount: u32;
+override colorJointOffset: u32;
+fn coloredJoint(lane: u32) -> u32 {
+    let world = lane / colorJointCount;
+    return world*jointsPerWorld+jointOrder[colorJointOffset+lane%colorJointCount];
+}
+@compute @workgroup_size(64) fn warmStage(@builtin(global_invocation_id) id: vec3u) { let i=coloredJoint(id.x); if i<arrayLength(&joints) { warm(i); } }
+@compute @workgroup_size(64) fn solveStage(@builtin(global_invocation_id) id: vec3u) { let i=coloredJoint(id.x); if i<arrayLength(&joints) { solve(i,true); } }
+@compute @workgroup_size(64) fn relaxStage(@builtin(global_invocation_id) id: vec3u) { let i=coloredJoint(id.x); if i<arrayLength(&joints) { solve(i,false); } }
 @compute @workgroup_size(64) fn positions(@builtin(global_invocation_id) id: vec3u) {
     let i=id.x; if i>=arrayLength(&bodies) || bodies[i].mass.x==0.0 { return; }
     var b = bodies[i];

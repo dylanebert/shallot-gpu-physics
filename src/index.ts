@@ -25,6 +25,7 @@ class PhysicsBatch {
     private readonly readback: GPUBuffer;
     private readonly group: GPUBindGroup;
     private readonly pipelines = new Map<string, GPUComputePipeline>();
+    private readonly colorJoints = new Map<number, { offset: number; count: number }>();
 
     constructor(
         readonly device: GPUDevice,
@@ -81,8 +82,19 @@ class PhysicsBatch {
                 }),
             ),
         });
+        const jointIds = new Uint32Array(scene.joints.buffer);
+        const jointOrder: number[] = [];
+        for (const color of scene.colors) {
+            const offset = jointOrder.length;
+            for (let j = 0; j < scene.jointCount; j++)
+                if (jointIds[j * JOINT_FLOATS + 3] === color) jointOrder.push(j);
+            this.colorJoints.set(color, { offset, count: jointOrder.length - offset });
+        }
         const module = device.createShaderModule({
-            code: solver + contacts,
+            code:
+                solver +
+                contacts +
+                `\nconst jointOrder = array<u32, ${jointOrder.length}>(${jointOrder.map((j) => `${j}u`).join(",")});`,
             label: "Box3D soft-step stages",
         });
         const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
@@ -111,13 +123,7 @@ class PhysicsBatch {
             ].includes(entryPoint);
             const colors = jointColored ? scene.colors : contactColored ? scene.contactColors : [0];
             for (const color of colors) {
-                const jointIds = new Uint32Array(scene.joints.buffer);
-                const cartpoleJoint =
-                    jointColored && scene.bodyCount === 3
-                        ? Array.from({ length: scene.jointCount }, (_, j) => j).find(
-                              (j) => jointIds[j * JOINT_FLOATS + 3] === color,
-                          )
-                        : undefined;
+                const colorJoints = this.colorJoints.get(color);
                 this.pipelines.set(
                     `${entryPoint}/${color}`,
                     device.createComputePipeline({
@@ -127,8 +133,9 @@ class PhysicsBatch {
                             entryPoint,
                             constants: {
                                 color,
-                                jointStride: cartpoleJoint === undefined ? 1 : scene.jointCount,
-                                jointOffset: cartpoleJoint ?? 0,
+                                jointsPerWorld: scene.jointCount,
+                                colorJointCount: colorJoints?.count || 1,
+                                colorJointOffset: colorJoints?.offset ?? 0,
                                 gravityX: scene.gravity[0],
                                 gravityY: scene.gravity[1],
                                 gravityZ: scene.gravity[2],
@@ -188,7 +195,8 @@ class PhysicsBatch {
         };
         const coloredStage = (joint: string, contact: string) => {
             for (const color of colors) {
-                dispatch(joint, this.worldCount * (bodyCount === 3 ? 1 : jointCount), color);
+                const count = this.colorJoints.get(color)!.count;
+                if (count) dispatch(joint, this.worldCount * count, color);
                 if (contactColors.includes(color))
                     dispatch(contact, this.worldCount * this.contactCount, color);
             }
