@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import os from "node:os";
 import { setupGlobals } from "@dylanebert/shallot/webgpu";
 import { CartpoleBatch } from "../src";
+import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
 import { hostLoad } from "./load";
 
 const steps = 1000;
@@ -53,43 +54,71 @@ console.log(
         ),
         steps,
         counts,
+        limits: {
+            maxStorageBufferBindingSize: device.limits.maxStorageBufferBindingSize,
+            maxComputeWorkgroupsPerDimension: device.limits.maxComputeWorkgroupsPerDimension,
+        },
     }),
 );
 console.log(
-    "Boundary: sum of 1000 per-step submit-to-queue-completion wall intervals, no readback in intervals; encoding, compilation, reset and warm-up excluded. Like testspeed's captured-step launch+synchronize, but WebGPU submits a newly encoded command buffer per step, not a reusable CUDA graph. Timestamp diagnostic is a separate original-start 1000-step rollout, summed per-dispatch GPU durations; query resolve/map excluded. No actions or resets within rollouts. Port dt=1/60, four substeps; XML dt=0.01, MuJoCo solver, damping and limit response differ. testspeed default world count is 8192; other counts explicitly selected on both paths.",
+    "Boundaries: synchronized = sum of 1000 per-step submit-to-queue-completion wall intervals, encoding excluded, like testspeed's captured-step launch+synchronize; WebGPU submits newly encoded command buffers, not a reusable CUDA graph. Asynchronous = first submit through final queue completion of one 1000-step rollout, including subsequent encoding/submission, without intermediate waits. Both exclude compilation, reset and warm-up; neither reads state back. Timestamp diagnostic is a separate original-start 1000-step rollout, summed per-dispatch GPU durations; query resolve/map excluded. No actions or resets within rollouts. Port dt=1/60, four substeps; XML dt=0.01, MuJoCo solver, damping and limit response differ. testspeed default world count is 8192; other counts explicitly selected on both paths.",
 );
 try {
     for (const count of counts) {
         const batch = new CartpoleBatch(device, count);
-        async function rollout() {
+        console.log(
+            JSON.stringify({
+                count,
+                bodyBytes: count * 3 * BODY_FLOATS * 4,
+                jointBytes: count * 2 * JOINT_FLOATS * 4,
+                bodyWorkgroupsPerDispatch: Math.ceil((count * 3) / 64),
+                jointWorkgroupsPerDispatch: Math.ceil((count * 2) / 64),
+                dispatchesPerStep: 35,
+            }),
+        );
+        async function rollout(synchronized: boolean) {
             let ms = 0;
+            let rolloutStart = 0;
             for (let i = 0; i < steps; i++) {
                 const encoder = device.createCommandEncoder();
                 batch.encode(encoder);
                 const commands = encoder.finish();
+                if (i === 0) rolloutStart = performance.now();
                 const start = performance.now();
                 device.queue.submit([commands]);
+                if (synchronized) {
+                    await device.queue.onSubmittedWorkDone();
+                    ms += performance.now() - start;
+                }
+            }
+            if (!synchronized) {
                 await device.queue.onSubmittedWorkDone();
-                ms += performance.now() - start;
+                ms = performance.now() - rolloutStart;
             }
             return ms;
         }
-        const warm = performance.now();
-        do {
+        for (const synchronized of [true, false]) {
+            const boundary = synchronized ? "synchronized" : "asynchronous";
+            const warm = performance.now();
+            do {
+                batch.reset();
+                await device.queue.onSubmittedWorkDone();
+                await rollout(synchronized);
+            } while (performance.now() - warm < 2000);
             batch.reset();
-            await rollout();
-        } while (performance.now() - warm < 2000);
-        batch.reset();
-        await device.queue.onSubmittedWorkDone();
-        const ms = await rollout();
-        console.log(
-            JSON.stringify({
-                count,
-                ms,
-                worldStepsPerSecond: (count * steps * 1000) / ms,
-                simulatedSecondsPerSecond: (count * steps * 1000) / ms / 60,
-            }),
-        );
+            await device.queue.onSubmittedWorkDone();
+            const ms = await rollout(synchronized);
+            console.log(
+                JSON.stringify({
+                    count,
+                    boundary,
+                    ms,
+                    worldStepsPerSecond: (count * steps * 1000) / ms,
+                    simulatedSecondsPerSecond: (count * steps * 1000) / ms / 60,
+                }),
+            );
+            load(`after ${count} ${boundary}`);
+        }
         const query = device.createQuerySet({ type: "timestamp", count: 128 });
         const resolve = device.createBuffer({
             size: 128 * 8,
