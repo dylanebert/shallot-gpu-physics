@@ -1,0 +1,147 @@
+import { execFileSync } from "node:child_process";
+import os from "node:os";
+import { setupGlobals } from "@dylanebert/shallot/webgpu";
+import { CartpoleBatch } from "../src";
+import { hostLoad } from "./load";
+
+const steps = 1000;
+const counts = process.argv.slice(2).map(Number);
+if (!counts.length) counts.push(1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072);
+let invalid = false;
+function load(label: string) {
+    const snapshot = hostLoad();
+    console.log(JSON.stringify({ label, ...snapshot }));
+    invalid ||= snapshot.competingCpu > 100;
+    return snapshot.competingCpu;
+}
+if (load("start") > 100) throw new Error("Competing CPU exceeds 100%; refusing to start");
+function clocks() {
+    if (os.platform() === "linux")
+        console.log(
+            execFileSync("nvidia-smi", [
+                "--query-gpu=name,driver_version,clocks.sm,clocks.mem,pstate,temperature.gpu,power.draw,utilization.gpu",
+                "--format=csv",
+            ])
+                .toString()
+                .trim(),
+        );
+}
+clocks();
+await setupGlobals();
+const adapter = await navigator.gpu.requestAdapter();
+if (!adapter || adapter.info.device === "null-backend") throw new Error("Real adapter required");
+if (!adapter.features.has("timestamp-query")) throw new Error("timestamp-query required");
+const device = await adapter.requestDevice({ requiredFeatures: ["timestamp-query"] });
+device.addEventListener("uncapturederror", (event) => {
+    throw new Error(event.error.message);
+});
+const shallot = await Bun.file(
+    new URL("../node_modules/@dylanebert/shallot/package.json", import.meta.url),
+).json();
+console.log(
+    JSON.stringify({
+        host: os.hostname(),
+        cpu: os.cpus()[0]?.model,
+        os: `${os.type()} ${os.release()}`,
+        bun: Bun.version,
+        shallot: shallot.version,
+        adapter: Object.fromEntries(
+            ["vendor", "architecture", "device", "description", "isFallbackAdapter"].map((k) => [
+                k,
+                (adapter.info as unknown as Record<string, unknown>)[k],
+            ]),
+        ),
+        steps,
+        counts,
+    }),
+);
+console.log(
+    "Boundary: sum of 1000 per-step submit-to-queue-completion wall intervals, no readback in intervals; encoding, compilation, reset and warm-up excluded. Like testspeed's captured-step launch+synchronize, but WebGPU submits a newly encoded command buffer per step, not a reusable CUDA graph. Timestamp diagnostic is a separate original-start 1000-step rollout, summed per-dispatch GPU durations; query resolve/map excluded. No actions or resets within rollouts. Port dt=1/60, four substeps; XML dt=0.01, MuJoCo solver, damping and limit response differ. testspeed default world count is 8192; other counts explicitly selected on both paths.",
+);
+try {
+    for (const count of counts) {
+        const batch = new CartpoleBatch(device, count);
+        async function rollout() {
+            let ms = 0;
+            for (let i = 0; i < steps; i++) {
+                const encoder = device.createCommandEncoder();
+                batch.encode(encoder);
+                const commands = encoder.finish();
+                const start = performance.now();
+                device.queue.submit([commands]);
+                await device.queue.onSubmittedWorkDone();
+                ms += performance.now() - start;
+            }
+            return ms;
+        }
+        const warm = performance.now();
+        do {
+            batch.reset();
+            await rollout();
+        } while (performance.now() - warm < 2000);
+        batch.reset();
+        await device.queue.onSubmittedWorkDone();
+        const ms = await rollout();
+        console.log(
+            JSON.stringify({
+                count,
+                ms,
+                worldStepsPerSecond: (count * steps * 1000) / ms,
+                simulatedSecondsPerSecond: (count * steps * 1000) / ms / 60,
+            }),
+        );
+        const query = device.createQuerySet({ type: "timestamp", count: 128 });
+        const resolve = device.createBuffer({
+            size: 128 * 8,
+            usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+        });
+        const read = device.createBuffer({
+            size: 128 * 8,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+        const totals: Record<string, number> = {};
+        batch.reset();
+        await device.queue.onSubmittedWorkDone();
+        for (let i = 0; i < steps; i++) {
+            const names: string[] = [];
+            const encoder = device.createCommandEncoder();
+            batch.encode(encoder, (stage) => {
+                const index = names.length * 2;
+                names.push(stage);
+                return {
+                    querySet: query,
+                    beginningOfPassWriteIndex: index,
+                    endOfPassWriteIndex: index + 1,
+                };
+            });
+            encoder.resolveQuerySet(query, 0, names.length * 2, resolve, 0);
+            encoder.copyBufferToBuffer(resolve, 0, read, 0, names.length * 16);
+            device.queue.submit([encoder.finish()]);
+            await read.mapAsync(GPUMapMode.READ);
+            const times = new BigUint64Array(read.getMappedRange());
+            names.forEach((name, j) => {
+                totals[name] = (totals[name] ?? 0) + Number(times[j * 2 + 1]! - times[j * 2]!);
+            });
+            read.unmap();
+        }
+        console.log(
+            JSON.stringify({
+                count,
+                stageMicrosecondsPerBatchedStep: Object.fromEntries(
+                    Object.entries(totals).map(([k, ns]) => [k, ns / steps / 1000]),
+                ),
+            }),
+        );
+        query.destroy();
+        resolve.destroy();
+        read.destroy();
+        batch.dispose();
+        load(`after ${count}`);
+    }
+    load("end");
+    clocks();
+    console.log(`Run ${invalid ? "INVALID" : "valid"}`);
+    if (invalid) process.exitCode = 1;
+} finally {
+    device.destroy();
+}

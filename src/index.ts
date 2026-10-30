@@ -162,10 +162,16 @@ class PhysicsBatch {
     }
 
     /** Encode one 60 Hz world-step, four substeps, with no readback or wait. */
-    encode(encoder: GPUCommandEncoder): void {
+    encode(
+        encoder: GPUCommandEncoder,
+        timestamps?: (stage: string) => GPUComputePassTimestampWrites,
+    ): void {
         const { bodyCount, jointCount, colors, contactColors } = this.scene;
         const dispatch = (name: string, count: number, color = 0) => {
-            const pass = encoder.beginComputePass({ label: `${name}/${color}` });
+            const pass = encoder.beginComputePass({
+                label: `${name}/${color}`,
+                timestampWrites: timestamps?.(name),
+            });
             pass.setPipeline(this.pipelines.get(`${name}/${color}`)!);
             pass.setBindGroup(0, this.group);
             pass.dispatchWorkgroups(Math.ceil(count / 64));
