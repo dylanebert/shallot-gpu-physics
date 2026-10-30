@@ -23,15 +23,23 @@ invalid = False
 def load(label):
     global invalid
     processes = []
-    for line in command("ps", "-axo", "pid=,%cpu=,comm=").splitlines():
-        pid, cpu, name = line.split(maxsplit=2)
-        if int(pid) != os.getpid() and os.path.basename(name) != "ps":
-            processes.append(dict(pid=int(pid), cpu=float(cpu), command=name))
-    processes = sorted(processes, key=lambda p: p["cpu"], reverse=True)[:5]
+    root_pid = int(os.environ.get("BENCH_ROOT_PID", os.getpid()))
+    for line in command("ps", "-axo", "pid=,ppid=,%cpu=,args=").splitlines():
+        pid, ppid, cpu, args = line.split(maxsplit=3)
+        processes.append(dict(pid=int(pid), ppid=int(ppid), cpu=float(cpu), args=args))
+    own = {root_pid}
+    previous = 0
+    while previous != len(own):
+        previous = len(own)
+        for process in processes:
+            if process["ppid"] in own:
+                own.add(process["pid"])
+    processes = sorted((p for p in processes if p["pid"] not in own), key=lambda p: p["cpu"], reverse=True)[:5]
     total = sum(p["cpu"] for p in processes)
     invalid |= total > 100
     print(json.dumps(dict(label=label, time=datetime.now(timezone.utc).isoformat(),
-                          load1=os.getloadavg()[0], processes=processes, competingCpu=total)), flush=True)
+                          load1=os.getloadavg()[0], benchmarkRootPid=root_pid,
+                          processes=processes, competingCpu=total)), flush=True)
     return total
 
 
