@@ -10,7 +10,6 @@ import os
 import platform
 import subprocess
 import sys
-from datetime import datetime, timezone
 
 
 def command(*args):
@@ -22,25 +21,14 @@ invalid = False
 
 def load(label):
     global invalid
-    processes = []
-    root_pid = int(os.environ.get("BENCH_ROOT_PID", os.getpid()))
-    for line in command("ps", "-axo", "pid=,ppid=,%cpu=,args=").splitlines():
-        pid, ppid, cpu, args = line.split(maxsplit=3)
-        processes.append(dict(pid=int(pid), ppid=int(ppid), cpu=float(cpu), args=args))
-    own = {root_pid}
-    previous = 0
-    while previous != len(own):
-        previous = len(own)
-        for process in processes:
-            if process["ppid"] in own:
-                own.add(process["pid"])
-    processes = sorted((p for p in processes if p["pid"] not in own), key=lambda p: p["cpu"], reverse=True)[:5]
-    total = sum(p["cpu"] for p in processes)
-    invalid |= total > 100
-    print(json.dumps(dict(label=label, time=datetime.now(timezone.utc).isoformat(),
-                          load1=os.getloadavg()[0], benchmarkRootPid=root_pid,
-                          processes=processes, competingCpu=total)), flush=True)
-    return total
+    from pathlib import Path
+
+    env = dict(os.environ, BENCH_ROOT_PID=os.environ.get("BENCH_ROOT_PID", str(os.getpid())))
+    snapshot = json.loads(subprocess.check_output(
+        ["bun", str(Path(__file__).with_name("load.ts"))], text=True, env=env))
+    invalid |= snapshot["competingCpu"] > 100
+    print(json.dumps(dict(label=label, **snapshot)), flush=True)
+    return snapshot["competingCpu"]
 
 
 def clocks():

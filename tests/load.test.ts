@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { competingProcesses, type LoadProcess } from "../bench/load";
+import { competingProcesses, intervalProcesses, type LoadProcess } from "../bench/load";
 
 test("load gate excludes the benchmark wrapper and descendants, not a foreign process tree", () => {
     const processes: LoadProcess[] = [
@@ -15,4 +15,26 @@ test("load gate excludes the benchmark wrapper and descendants, not a foreign pr
     expect(competing.reduce((sum, p) => sum + p.cpu, 0)).toBe(20);
     expect(competing.map((p) => p.pid)).toEqual([40, 41]);
     expect(competing[0]!.args).toBe("python foreign-work");
+});
+
+test("interval CPU retains exited work and counts processes born in the interval", () => {
+    const row = (pid: number, seconds: number, ppid = 1) => ({
+        pid,
+        ppid,
+        key: `${pid}/start`,
+        cpu: 100,
+        cpuSeconds: seconds,
+        args: `process ${pid}`,
+    });
+    const samples = [
+        [row(10, 5), row(20, 0.1)],
+        [row(10, 6), row(11, 2, 10), row(20, 0.3), row(30, 0.1)],
+        [row(10, 7), row(30, 0.2)],
+    ];
+    const result = intervalProcesses(samples, 1, 10);
+    expect(result.map((p) => p.pid).toSorted()).toEqual([20, 30]);
+    expect(result.reduce((s, p) => s + p.cpu, 0)).toBeCloseTo(40, 8);
+    const sustained = intervalProcesses([[row(40, 0)], [row(40, 1.1)]], 1, 10);
+    expect(sustained[0]!.cpu).toBeCloseTo(110, 8);
+    expect(sustained[0]!.lifetimeCpu).toBe(100);
 });
