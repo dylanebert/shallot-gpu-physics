@@ -148,8 +148,11 @@ fn warm(i: u32) {
     saveVelocity(j.ids.x,a.v.xyz-a.mass.x*p,a.w.xyz-ia*la);
     saveVelocity(j.ids.y,b.v.xyz+b.mass.x*p,b.w.xyz+ib*lb);
 }
+override fixedJointType: u32 = 4u;
 fn solve(i: u32, useBias: bool) {
-    var j = joints[i]; if j.ids.z == 3u { return; }
+    var j = joints[i];
+    if fixedJointType < 4u { j.ids.z = fixedJointType; }
+    if j.ids.z == 3u { return; }
     let a = bodies[j.ids.x]; let b = bodies[j.ids.y];
     let ia = inertia(a); let ib = inertia(b); let isum = ia+ib;
     var va = a.v.xyz; var vb = b.v.xyz; var wa = a.w.xyz; var wb = b.w.xyz;

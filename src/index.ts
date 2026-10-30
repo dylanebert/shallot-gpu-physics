@@ -111,6 +111,12 @@ class PhysicsBatch {
             ].includes(entryPoint);
             const colors = jointColored ? scene.colors : contactColored ? scene.contactColors : [0];
             for (const color of colors) {
+                const jointIds = new Uint32Array(scene.joints.buffer);
+                const types = new Set<number>();
+                if (jointColored)
+                    for (let j = 0; j < scene.jointCount; j++)
+                        if (jointIds[j * JOINT_FLOATS + 3] === color)
+                            types.add(jointIds[j * JOINT_FLOATS + 2]!);
                 this.pipelines.set(
                     `${entryPoint}/${color}`,
                     device.createComputePipeline({
@@ -120,6 +126,7 @@ class PhysicsBatch {
                             entryPoint,
                             constants: {
                                 color,
+                                fixedJointType: types.size === 1 ? [...types][0]! : 4,
                                 gravityX: scene.gravity[0],
                                 gravityY: scene.gravity[1],
                                 gravityZ: scene.gravity[2],
