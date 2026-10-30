@@ -112,11 +112,12 @@ class PhysicsBatch {
             const colors = jointColored ? scene.colors : contactColored ? scene.contactColors : [0];
             for (const color of colors) {
                 const jointIds = new Uint32Array(scene.joints.buffer);
-                const types = new Set<number>();
-                if (jointColored)
-                    for (let j = 0; j < scene.jointCount; j++)
-                        if (jointIds[j * JOINT_FLOATS + 3] === color)
-                            types.add(jointIds[j * JOINT_FLOATS + 2]!);
+                const cartpoleJoint =
+                    jointColored && scene.bodyCount === 3
+                        ? Array.from({ length: scene.jointCount }, (_, j) => j).find(
+                              (j) => jointIds[j * JOINT_FLOATS + 3] === color,
+                          )
+                        : undefined;
                 this.pipelines.set(
                     `${entryPoint}/${color}`,
                     device.createComputePipeline({
@@ -126,7 +127,8 @@ class PhysicsBatch {
                             entryPoint,
                             constants: {
                                 color,
-                                fixedJointType: types.size === 1 ? [...types][0]! : 4,
+                                jointStride: cartpoleJoint === undefined ? 1 : scene.jointCount,
+                                jointOffset: cartpoleJoint ?? 0,
                                 gravityX: scene.gravity[0],
                                 gravityY: scene.gravity[1],
                                 gravityZ: scene.gravity[2],
@@ -186,7 +188,7 @@ class PhysicsBatch {
         };
         const coloredStage = (joint: string, contact: string) => {
             for (const color of colors) {
-                dispatch(joint, this.worldCount * jointCount, color);
+                dispatch(joint, this.worldCount * (bodyCount === 3 ? 1 : jointCount), color);
                 if (contactColors.includes(color))
                     dispatch(contact, this.worldCount * this.contactCount, color);
             }

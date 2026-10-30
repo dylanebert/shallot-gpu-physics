@@ -72,7 +72,7 @@ try {
                 bodyBytes: count * 3 * BODY_FLOATS * 4,
                 jointBytes: count * 2 * JOINT_FLOATS * 4,
                 bodyWorkgroupsPerDispatch: Math.ceil((count * 3) / 64),
-                jointWorkgroupsPerDispatch: Math.ceil((count * 2) / 64),
+                jointWorkgroupsPerDispatch: Math.ceil(count / 64),
                 dispatchesPerStep: 35,
             }),
         );
