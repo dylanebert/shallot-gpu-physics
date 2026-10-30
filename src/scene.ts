@@ -1,6 +1,14 @@
 import type { Pose } from "./index";
 
 export const BODY_FLOATS = 68;
+/** Stable float offsets in a body row; vectors use xyz, rotation uses xyzw. */
+export const BODY_LAYOUT = Object.freeze({
+    stride: BODY_FLOATS,
+    position: 0,
+    rotation: 4,
+    linearVelocity: 8,
+    angularVelocity: 12,
+});
 export const JOINT_FLOATS = 88;
 export interface SceneRows {
     gravity: readonly [number, number, number];

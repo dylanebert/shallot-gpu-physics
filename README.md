@@ -20,6 +20,12 @@ Stages follow Shallot's `stages.rs`: prepare; then four substeps of velocity int
 
 This is not a general-purpose physics backend. Geometry is limited to these fixed scenes: capsule/capsule manifolds and capsule/ground-box top-face manifolds, with side-plane clipping. There is no general hull GJK/SAT path or ground-edge contact path; the ragdoll stays over the ground's interior. There is no sleeping, CCD, contact recycling, incremental broad phase, event publication, arbitrary scene authoring or general applied-force API. The reference retains standard physics' default CCD and contact recycling.
 
+## Body device boundary
+
+`batch.bodies` is the public storage buffer for device consumers. Exported `BODY_LAYOUT` gives stable offsets in floats: `stride` = 68, `position` = 0 (xyz center of mass in world coordinates), `rotation` = 4 (xyzw quaternion mapping local to world), `linearVelocity` = 8 (xyz center-of-mass velocity in world coordinates), and `angularVelocity` = 12 (xyz in world coordinates, radians/second). Vector fields occupy three floats; their fourth lanes and all other row fields are not part of this contract. Position is not necessarily the body origin returned by `poses()`.
+
+Rows are world-major in scene body order. For world `w`, body `b`, and the scene's body count `bodyCount`, the float index is `(w * bodyCount + b) * BODY_LAYOUT.stride + BODY_LAYOUT[field]`; multiply by four for a byte offset. Bind `batch.bodies` as storage on `batch.device` and read these fields after `encode(encoder)` (or after `encodeReset(encoder)` for reset state) on the same command encoder, without readback. `values()` returns the same rows for host-side inspection. This layout applies to both supplied batches; cartpole has three bodies in the order documented above.
+
 ## Cartpole device boundary
 
 `CartpoleBatch.forces` is a storage buffer of one f32 x-force in newtons per world, applied to the cart's center throughout the next step's four substeps. The caller writes `10 * clamp(action, -1, 1)`; the port neither scales nor clamps it. Forces persist until overwritten. On standard physics, call Shallot's public `applyForceToCenter(world, cart, { x: force, y: 0, z: 0 })` before each tick, after bodies are materialized.

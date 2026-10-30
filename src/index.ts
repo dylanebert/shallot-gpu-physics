@@ -6,7 +6,7 @@ import { solver } from "./solver";
 
 export { cartpole, spawnCartpole } from "./cartpole";
 export { spawnRagdoll } from "./ragdoll";
-export { colorJoints } from "./scene";
+export { BODY_LAYOUT, colorJoints } from "./scene";
 
 export interface Pose {
     position: [number, number, number];
