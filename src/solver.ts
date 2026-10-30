@@ -25,6 +25,9 @@ struct Joint {
 }
 @group(0) @binding(0) var<storage, read_write> bodies: array<Body>;
 @group(0) @binding(1) var<storage, read_write> joints: array<Joint>;
+@group(0) @binding(3) var<storage, read_write> forces: array<f32>;
+override bodiesPerWorld: u32;
+override forceBody: u32;
 const h = 1.0 / 240.0;
 const X = vec3f(1,0,0);
 const Y = vec3f(0,1,0);
@@ -99,7 +102,12 @@ fn saveVelocity(i: u32, v: vec3f, w: vec3f) {
 }
 @compute @workgroup_size(64) fn velocities(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x; if i >= arrayLength(&bodies) { return; }
-    if bodies[i].mass.x > 0.0 { bodies[i].v.y += h * -10.0; }
+    if bodies[i].mass.x > 0.0 {
+        bodies[i].v.y += h * -10.0;
+        if i % bodiesPerWorld == forceBody {
+            bodies[i].v.x += h * bodies[i].mass.x * forces[i / bodiesPerWorld];
+        }
+    }
     if bodies[i].mass.x == 0.0 { return; }
     let b = bodies[i];
     let q = quat(b.dq,b.q);
@@ -119,9 +127,11 @@ fn warm(i: u32) {
     if j.ids.z == 0u {
         let d = b.dp.xyz-a.dp.xyz+j.dc.xyz+(rb-ra);
         let py = rotate(a.dq,rotate(j.qa,Y)); let pz = rotate(a.dq,rotate(j.qa,Z));
-        p = j.linear.x*py+j.linear.y*pz;
-        la = j.linear.x*cross(ra+d,py)+j.linear.y*cross(ra+d,pz)+j.angular.xyz;
-        lb = j.linear.x*cross(rb,py)+j.linear.y*cross(rb,pz)+j.angular.xyz;
+        let px = rotate(a.dq,rotate(j.qa,X));
+        let axial = j.bounds.x-j.bounds.y;
+        p = axial*px+j.linear.x*py+j.linear.y*pz;
+        la = axial*cross(ra+d,px)+j.linear.x*cross(ra+d,py)+j.linear.y*cross(ra+d,pz)+j.angular.xyz;
+        lb = axial*cross(rb,px)+j.linear.x*cross(rb,py)+j.linear.y*cross(rb,pz)+j.angular.xyz;
     } else {
         p = j.linear.xyz;
         var angular = j.angular.x*j.axisX.xyz+j.angular.y*j.axisY.xyz;
@@ -145,6 +155,26 @@ fn solve(i: u32, useBias: bool) {
     let cs = select(vec3f(0,1,0),softness(),useBias);
     let mm = a.mass.x+b.mass.x;
     if j.ids.z == 0u {
+        if j.options.w != 0.0 {
+            let d = b.dp.xyz-a.dp.xyz+j.dc.xyz+(rb-ra);
+            let axis = rotate(a.dq,rotate(j.qa,X));
+            let ax = cross(ra+d,axis); let bx = cross(rb,axis);
+            let mass = reciprocal(mm+dot(ax,ia*ax)+dot(bx,ib*bx));
+            let translation = dot(d,axis);
+            let speculative = 0.25*(j.limits.y-j.limits.x);
+            for (var side=0u; side<2u; side++) {
+                let sign = select(1.0,-1.0,side==1u);
+                let c = select(translation-j.limits.x,j.limits.y-translation,side==1u);
+                if c < speculative {
+                    let speed = sign*dot(vb+cross(wb,rb)-va-cross(wa,ra+d),axis);
+                    let delta = limitImpulse(c,speed,mass,j.bounds[side],useBias);
+                    j.bounds[side] += delta;
+                    let impulse = sign*delta;
+                    va -= a.mass.x*impulse*axis; vb += b.mass.x*impulse*axis;
+                    wa -= impulse*(ia*ax); wb += impulse*(ib*bx);
+                } else { j.bounds[side] = 0.0; }
+            }
+        }
         let rel = quat(conjugate(qa),qb);
         // b3DeltaQuatToRotation(rel, identity), negated and rotated by qa.
         let sign = select(1.0,-1.0,rel.w < 0.0);

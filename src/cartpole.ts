@@ -5,19 +5,20 @@ import {
     PrismaticJoint,
     RevoluteJoint,
     Shape,
+    ShapeKind,
     Transform,
     type World,
 } from "@dylanebert/shallot";
 
-import { BODY_FLOATS, colorJoints, JOINT_FLOATS, type SceneRows } from "./scene";
+import { BODY_FLOATS, JOINT_FLOATS, type SceneRows } from "./scene";
 
-/** Meters, kg; the pole's bottom hinge is at the cart center, two meters up.
- * Connected bodies do not collide. The static ground has no shape: this scene
- * exercises only joints, not contact response. */
+/** Playground cartpole in y-up coordinates (MuJoCo z maps to y).
+ * Capsule endpoints are one meter apart. Connected bodies do not collide. */
 export const cartpole = {
-    angle: 0.1,
-    cartHalfExtents: [0.5, 0.25, 0.25] as const,
-    poleHalfExtents: [0.05, 1, 0.05] as const,
+    angle: 0,
+    cartHalfExtents: [0.2, 0.1, 0.15] as const,
+    poleRadius: 0.045,
+    limit: 1.8,
     cartMass: 1,
     poleMass: 0.1,
 };
@@ -27,64 +28,84 @@ export function spawnCartpole(world: World): number[] {
     const ground = world.create();
     world.add(ground, Body);
     const cart = world.create();
-    world.add(cart, Transform, { translation: [0, 2, 0] });
+    world.add(cart, Transform, { translation: [0, 1, 0] });
     world.add(cart, Body, { type: BodyType.Dynamic, enableSleep: 0 });
     world.add(cart, Shape, {
         geometry: world
             .resource(Hulls)
             .add({ name: "cart", halfExtents: cartpole.cartHalfExtents }),
-        density: 4,
+        density: cartpole.cartMass / (8 * 0.2 * 0.1 * 0.15),
     });
     const pole = world.create();
     world.add(pole, Transform, {
-        translation: [-Math.sin(cartpole.angle), 2 + Math.cos(cartpole.angle), 0],
+        translation: [-0.5 * Math.sin(cartpole.angle), 1 + 0.5 * Math.cos(cartpole.angle), 0],
         rotation: [0, 0, Math.sin(cartpole.angle / 2), Math.cos(cartpole.angle / 2)],
     });
     world.add(pole, Body, { type: BodyType.Dynamic, enableSleep: 0 });
     world.add(pole, Shape, {
-        geometry: world
-            .resource(Hulls)
-            .add({ name: "pole", halfExtents: cartpole.poleHalfExtents }),
-        density: 5,
+        kind: ShapeKind.Capsule,
+        capsuleCenter1: [0, -0.5, 0],
+        capsuleCenter2: [0, 0.5, 0],
+        radius: cartpole.poleRadius,
+        density:
+            cartpole.poleMass /
+            (Math.PI * cartpole.poleRadius ** 2 * (1 + (4 * cartpole.poleRadius) / 3)),
     });
-    world.add(world.create(), PrismaticJoint, { a: ground, b: cart, localAnchorA: [0, 2, 0] });
-    world.add(world.create(), RevoluteJoint, { a: cart, b: pole, localAnchorB: [0, -1, 0] });
+    world.add(world.create(), PrismaticJoint, {
+        a: ground,
+        b: cart,
+        localAnchorA: [0, 1, 0],
+        enableLimit: 1,
+        lowerTranslation: -cartpole.limit,
+        upperTranslation: cartpole.limit,
+    });
+    world.add(world.create(), RevoluteJoint, { a: cart, b: pole, localAnchorB: [0, -0.5, 0] });
     return [ground, cart, pole];
 }
 
 export function cartpoleRows(): SceneRows {
     const bodies = new Float32Array(3 * BODY_FLOATS);
     const joints = new Float32Array(2 * JOINT_FLOATS);
-    const colors = colorJoints(
-        [
-            [0, 1],
-            [1, 2],
-        ],
-        new Set([1, 2]),
-    );
+    // Standard physics reserves color zero for dynamic/dynamic constraints.
+    const colors = [1, 0];
     for (let body = 0; body < 3; body++) {
         const o = body * BODY_FLOATS;
         bodies[o + 7] = 1;
         bodies[o + 23] = 1;
         if (body === 0) continue;
         const pole = body === 2;
-        bodies[o] = pole ? -Math.sin(cartpole.angle) : 0;
-        bodies[o + 1] = 2 + (pole ? Math.cos(cartpole.angle) : 0);
+        bodies[o] = pole ? -0.5 * Math.sin(cartpole.angle) : 0;
+        bodies[o + 1] = 1 + (pole ? 0.5 * Math.cos(cartpole.angle) : 0);
         bodies[o + 6] = pole ? Math.sin(cartpole.angle / 2) : 0;
         bodies[o + 7] = pole ? Math.cos(cartpole.angle / 2) : 1;
         const mass = pole ? cartpole.poleMass : cartpole.cartMass;
-        const [x, y, z] = pole ? cartpole.poleHalfExtents : cartpole.cartHalfExtents;
         bodies[o + 24] = 1 / mass;
-        bodies[o + 40] = 3 / (mass * (y * y + z * z));
-        bodies[o + 45] = 3 / (mass * (x * x + z * z));
-        bodies[o + 50] = 3 / (mass * (x * x + y * y));
+        if (pole) {
+            const r = cartpole.poleRadius;
+            const cm = mass / (1 + (4 * r) / 3),
+                sm = mass - cm;
+            const transverse =
+                (cm * (3 * r * r + 1)) / 12 + 0.4 * sm * r * r + 0.125 * sm * (3 * r + 2);
+            const axial = 0.5 * cm * r * r + 0.4 * sm * r * r;
+            bodies[o + 40] = bodies[o + 50] = 1 / transverse;
+            bodies[o + 45] = 1 / axial;
+        } else {
+            const [x, y, z] = cartpole.cartHalfExtents;
+            bodies[o + 40] = 3 / (mass * (y * y + z * z));
+            bodies[o + 45] = 3 / (mass * (x * x + z * z));
+            bodies[o + 50] = 3 / (mass * (x * x + y * y));
+        }
     }
     const ids = new Uint32Array(joints.buffer);
     for (let j = 0; j < 2; j++) {
         const o = j * JOINT_FLOATS;
         ids.set([j, j + 1, j, colors[j]], o);
-        if (j === 0) joints[o + 5] = 2;
-        else joints[o + 9] = -1;
+        if (j === 0) {
+            joints[o + 5] = 1;
+            joints[o + 59] = 1;
+            joints[o + 60] = -cartpole.limit;
+            joints[o + 61] = cartpole.limit;
+        } else joints[o + 9] = -0.5;
         joints[o + 15] = 1;
         joints[o + 19] = 1;
     }
@@ -93,7 +114,7 @@ export function cartpoleRows(): SceneRows {
         jointCount: 2,
         bodies,
         joints,
-        colors,
+        colors: [0, 1],
         contacts: new Uint32Array(0),
         contactColors: [],
     };

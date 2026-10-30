@@ -14,11 +14,13 @@ export interface Pose {
 }
 
 /** Fixed-scene soft-step batches. Each stage/color dispatch spans every world.
- * No sleeping, continuous collision, or external forces beyond gravity. */
+ * No sleeping or continuous collision. */
 class PhysicsBatch {
     readonly bodies: GPUBuffer;
     readonly joints: GPUBuffer;
     readonly contacts: GPUBuffer;
+    /** One x-force in newtons per world, held over all four substeps. */
+    readonly forces: GPUBuffer;
     private readonly contactCount: number;
     private readonly readback: GPUBuffer;
     private readonly group: GPUBindGroup;
@@ -55,12 +57,16 @@ class PhysicsBatch {
             size: contactBytes,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
+        this.forces = device.createBuffer({
+            size: worldCount * 4,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
         this.readback = device.createBuffer({
             size: bodyBytes,
             usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
         });
         const layout = device.createBindGroupLayout({
-            entries: [0, 1, 2].map((binding) => ({
+            entries: [0, 1, 2, 3].map((binding) => ({
                 binding,
                 visibility: GPUShaderStage.COMPUTE,
                 buffer: { type: "storage" as const },
@@ -68,10 +74,12 @@ class PhysicsBatch {
         });
         this.group = device.createBindGroup({
             layout,
-            entries: [this.bodies, this.joints, this.contacts].map((buffer, binding) => ({
-                binding,
-                resource: { buffer },
-            })),
+            entries: [this.bodies, this.joints, this.contacts, this.forces].map(
+                (buffer, binding) => ({
+                    binding,
+                    resource: { buffer },
+                }),
+            ),
         });
         const module = device.createShaderModule({
             code: solver + contacts,
@@ -107,7 +115,15 @@ class PhysicsBatch {
                     `${entryPoint}/${color}`,
                     device.createComputePipeline({
                         layout: pipelineLayout,
-                        compute: { module, entryPoint, constants: { color } },
+                        compute: {
+                            module,
+                            entryPoint,
+                            constants: {
+                                color,
+                                bodiesPerWorld: scene.bodyCount,
+                                forceBody: scene.bodyCount === 3 ? 1 : 0,
+                            },
+                        },
                     }),
                 );
             }
@@ -136,6 +152,7 @@ class PhysicsBatch {
                 ids[o + 1] += world * bodyCount;
             }
         }
+        this.device.queue.writeBuffer(this.forces, 0, new Float32Array(this.worldCount));
         this.device.queue.writeBuffer(this.bodies, 0, bodies);
         this.device.queue.writeBuffer(this.joints, 0, joints);
         if (contactRows.length) this.device.queue.writeBuffer(this.contacts, 0, contactRows);
@@ -207,12 +224,90 @@ class PhysicsBatch {
         this.joints.destroy();
         this.contacts.destroy();
         this.readback.destroy();
+        this.forces.destroy();
     }
 }
 
 export class CartpoleBatch extends PhysicsBatch {
+    /** Device-written vec4f per world: cart x, pole angle about +z, x velocity, angular velocity. */
+    readonly resetStates: GPUBuffer;
+    /** Device-written u32 per world; nonzero selects a world. encodeReset does not clear it. */
+    readonly resetMask: GPUBuffer;
+    private readonly resetPipeline: GPUComputePipeline;
+    private readonly resetGroup: GPUBindGroup;
+    private readonly templates: GPUBuffer[];
+
     constructor(device: GPUDevice, worldCount: number) {
-        super(device, worldCount, cartpoleRows());
+        const scene = cartpoleRows();
+        super(device, worldCount, scene);
+        const storage = (size: number) =>
+            device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        this.resetStates = storage(worldCount * 16);
+        this.resetMask = storage(worldCount * 4);
+        this.templates = [storage(scene.bodies.byteLength), storage(scene.joints.byteLength)];
+        device.queue.writeBuffer(this.templates[0], 0, scene.bodies);
+        device.queue.writeBuffer(this.templates[1], 0, scene.joints);
+        const module = device.createShaderModule({
+            code: `
+@group(0) @binding(0) var<storage, read_write> bodies: array<f32>;
+@group(0) @binding(1) var<storage, read_write> joints: array<u32>;
+@group(0) @binding(2) var<storage, read> states: array<vec4f>;
+@group(0) @binding(3) var<storage, read> mask: array<u32>;
+@group(0) @binding(4) var<storage, read> initialBodies: array<f32>;
+@group(0) @binding(5) var<storage, read> initialJoints: array<u32>;
+@compute @workgroup_size(64) fn resetWorlds(@builtin(global_invocation_id) id: vec3u) {
+    let w = id.x;
+    if w >= arrayLength(&mask) { return; }
+    if mask[w] == 0u { return; }
+    let s = states[w];
+    let base = w * ${3 * BODY_FLOATS}u;
+    for (var i=0u; i<${3 * BODY_FLOATS}u; i++) { bodies[base+i] = initialBodies[i]; }
+    let cart = base + ${BODY_FLOATS}u;
+    let pole = cart + ${BODY_FLOATS}u;
+    bodies[cart] = s.x; bodies[cart+8u] = s.z;
+    bodies[pole] = s.x-0.5*sin(s.y); bodies[pole+1u] = 1.0+0.5*cos(s.y);
+    bodies[pole+6u] = sin(0.5*s.y); bodies[pole+7u] = cos(0.5*s.y);
+    bodies[pole+8u] = s.z-0.5*cos(s.y)*s.w;
+    bodies[pole+9u] = -0.5*sin(s.y)*s.w; bodies[pole+14u] = s.w;
+    let jb = w * ${2 * JOINT_FLOATS}u;
+    for (var i=0u; i<${2 * JOINT_FLOATS}u; i++) { joints[jb+i] = initialJoints[i]; }
+    for (var j=0u; j<2u; j++) {
+        joints[jb+j*${JOINT_FLOATS}u] += w*3u;
+        joints[jb+j*${JOINT_FLOATS}u+1u] += w*3u;
+    }
+}`,
+        });
+        this.resetPipeline = device.createComputePipeline({
+            layout: "auto",
+            compute: { module, entryPoint: "resetWorlds" },
+        });
+        this.resetGroup = device.createBindGroup({
+            layout: this.resetPipeline.getBindGroupLayout(0),
+            entries: [
+                this.bodies,
+                this.joints,
+                this.resetStates,
+                this.resetMask,
+                ...this.templates,
+            ].map((buffer, binding) => ({ binding, resource: { buffer } })),
+        });
+    }
+
+    /** Reset selected worlds from device state before or after stepping, without readback.
+     * Unselected rows and all forces are untouched; selected joint impulses are cleared. */
+    encodeReset(encoder: GPUCommandEncoder): void {
+        const pass = encoder.beginComputePass({ label: "cartpole subset reset" });
+        pass.setPipeline(this.resetPipeline);
+        pass.setBindGroup(0, this.resetGroup);
+        pass.dispatchWorkgroups(Math.ceil(this.worldCount / 64));
+        pass.end();
+    }
+
+    override dispose(): void {
+        super.dispose();
+        this.resetStates.destroy();
+        this.resetMask.destroy();
+        for (const buffer of this.templates) buffer.destroy();
     }
 }
 
