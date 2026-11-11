@@ -16,17 +16,24 @@ import {
     spawnHumanoid,
 } from "../src";
 import { CONTACT_FLOATS } from "../src/contacts";
-import { conjugate, qmul, swingAngle, twistAngle } from "../src/humanoid";
+import { conjugate, parts, qmul, swingAngle, twistAngle } from "../src/humanoid";
 
 setDefaultTimeout(Math.max(TIMEOUT.gpu, 120_000));
 
-/** Strict parity holds about 65 steps on the M4 Max before float noise, amplified chaotically
- * once the body is on the ground, passes 1e-3; 42 steps reach every limit and the ground. */
+/** A smoke test: whole-rollout parity holds 64 and 76 steps for the two schedules on the M4 Max
+ * before float noise, amplified chaotically once the body is on the ground, passes 1e-3; this
+ * horizon of 42 steps reaches every limit and the ground. */
 const STEPS = 42;
 const BLOCK = 20;
 /** Full-scale torques held for 20 steps then reversed: schedule 0 drives every motor together,
  * schedule 3 alternates their phases. Each drives every hinge into both of its limits. */
 const KINDS = [0, 3];
+/** A two-hinge group's locked twist: ±1 degree about the default pose, held under full torque. */
+const model = humanoidModel();
+const LOCK = 1;
+/** Degrees past its band a lock may let the twist go under full torque; unlocked, it reaches 179. */
+const LOCK_HOLD = 25;
+const locked = (joint: number) => parts[model.joints[joint].b - 1].hinges.length === 2;
 const schedule = (kind: number, step: number) =>
     Float32Array.from({ length: ACTION_COUNT }, (_, m) =>
         (Math.floor((step - 1) / BLOCK) + kind + (kind > 1 ? m : 0)) % 2 === 0 ? 1 : -1,
@@ -93,7 +100,7 @@ for (const count of [1, 1024]) {
         device.addEventListener("uncapturederror", onError);
         device.pushErrorScope("validation");
         const batch = new HumanoidBatch(device, count);
-        const model = humanoidModel();
+
         const bodies = model.bodies.length;
         // Each joint's extremes per schedule: revolute angle, spherical cone and twist.
         const reached = kinds.map(() =>
@@ -172,17 +179,29 @@ for (const count of [1, 1024]) {
             const words = await batch.lifecycle();
             for (let world = 0; world < count; world++)
                 expect(words[world * (words.length / count) + 2]).toBe(0);
-            // Degrees short of each limit: revolute lower and upper; spherical cone, then twist.
+            // Degrees short of each limit, negative once past it: revolute lower and upper;
+            // spherical cone, then twist. A two-hinge group's twist is held against the default
+            // pose's band of ±LOCK degrees, taken from its spring target, not the joint's limits.
+            const deg = (x: number) => (x * 180) / Math.PI;
             const shortfall = reached.map((joints) =>
                 joints.map((r, j) => {
                     const joint = model.joints[j];
-                    const deg = (x: number) => Math.round((x * 180) / Math.PI);
-                    const twist = [deg(r.low - joint.lower), deg(joint.upper - r.high)];
-                    return joint.kind === "revolute" ? twist : [deg(joint.cone - r.cone), ...twist];
+                    if (joint.kind === "revolute")
+                        return [deg(r.low - joint.lower), deg(joint.upper - r.high)];
+                    const rest = twistAngle(joint.target);
+                    const [lower, upper] = locked(j)
+                        ? [rest - LOCK * (Math.PI / 180), rest + LOCK * (Math.PI / 180)]
+                        : [joint.lower, joint.upper];
+                    return [deg(joint.cone - r.cone), deg(r.low - lower), deg(upper - r.high)];
                 }),
             );
+            // Every limit engages; a lock holds its twist within LOCK_HOLD degrees past its band.
             for (const joints of shortfall)
-                for (const s of joints.flat()) expect(s).toBeLessThanOrEqual(1);
+                joints.forEach((s, j) => {
+                    if (locked(j))
+                        for (const x of s.slice(1)) expect(-x).toBeLessThanOrEqual(LOCK_HOLD);
+                    for (const x of s) expect(x).toBeLessThanOrEqual(0);
+                });
             expect(firstGround).toBeGreaterThan(0);
             // Ground and self-contact pairs that touched in world 0.
             expect(touched[0].size).toBeGreaterThan(4);
@@ -199,7 +218,7 @@ for (const count of [1, 1024]) {
                     pairKinds: [...pairKinds].sort(),
                     maxPosition,
                     maxRotation,
-                    shortfall,
+                    shortfall: shortfall.map((joints) => joints.map((s) => s.map(Math.round))),
                     adapter: references[0].app.world.gpu.adapter,
                 }),
             );
