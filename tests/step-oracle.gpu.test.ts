@@ -11,7 +11,7 @@ import {
 import { type BatchRows, CartpoleBatch, RagdollBatch } from "../src";
 import { cartpoleRows } from "../src/cartpole";
 import { ragdollRows } from "../src/ragdoll";
-import type { SceneRows } from "../src/scene";
+import { BODY_FLOATS, type SceneRows } from "../src/scene";
 import {
     BOX3D_SHA,
     cartpoleScene,
@@ -158,6 +158,44 @@ test("ragdoll: every world at every step of the fall equals upstream's step from
             }),
         );
     } finally {
+        batch.dispose();
+        app.dispose();
+    }
+});
+
+test("a stage stop holds the port to upstream within a step", async () => {
+    const { app, device: gpu } = await device();
+    const batch = new CartpoleBatch(gpu, 1);
+    const oracle = await openStepOracle(BOX3D_SHA, cartpoleScene());
+    try {
+        gpu.queue.writeBuffer(batch.forces, 0, Float32Array.from([10]));
+        const before = await batch.rows();
+        const state = portState(cartpoleRows(), before, 0, 10, oracle.initial);
+        for (const stage of ["velocities", "warm", "solve", "positions", "relax"] as const) {
+            gpu.queue.writeBuffer(batch.bodies, 0, before.bodies);
+            gpu.queue.writeBuffer(batch.joints, 0, before.joints);
+            const encoder = gpu.createCommandEncoder();
+            batch.encode(encoder, undefined, { substep: 1, stage });
+            gpu.queue.submit([encoder.finish()]);
+            const rows = new Float32Array((await batch.rows()).bodies.buffer);
+            const upstream = (await oracle.step({ ...state, stop: { substep: 1, stage } })).stage!;
+            upstream.bodies.forEach((b, i) => {
+                if (!b) return;
+                const o = i * BODY_FLOATS;
+                const port = [
+                    ...rows.subarray(o + 8, o + 11),
+                    ...rows.subarray(o + 12, o + 15),
+                    ...rows.subarray(o + 16, o + 19),
+                ];
+                const box3d = [...b.linearVelocity, ...b.angularVelocity, ...b.deltaPosition];
+                for (let k = 0; k < box3d.length; k++)
+                    expect(
+                        Math.abs(port[k] - box3d[k]) / Math.max(1, Math.abs(box3d[k])),
+                    ).toBeLessThanOrEqual(TOLERANCE);
+            });
+        }
+    } finally {
+        oracle.close();
         batch.dispose();
         app.dispose();
     }

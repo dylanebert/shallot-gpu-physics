@@ -24,6 +24,14 @@ export interface BatchRows {
     broad: Uint32Array;
 }
 
+/** Where `encode` may stop within a step, for tests localizing a difference: after this stage of this
+ * substep (0-based), and of this graph color for the colored stages if given. */
+export interface StageStop {
+    substep: number;
+    stage: "velocities" | "warm" | "solve" | "positions" | "relax";
+    color?: number;
+}
+
 export interface Pose {
     position: [number, number, number];
     rotation: [number, number, number, number];
@@ -232,6 +240,7 @@ class PhysicsBatch {
     encode(
         encoder: GPUCommandEncoder,
         timestamps?: (stage: string) => GPUComputePassTimestampWrites,
+        stop?: StageStop,
     ): void {
         const { bodyCount, jointCount, colors, contactColors } = this.scene;
         const dispatch = (name: string, count: number, color = 0) => {
@@ -244,13 +253,26 @@ class PhysicsBatch {
             pass.dispatchWorkgroups(Math.ceil(count / 64));
             pass.end();
         };
-        const coloredStage = (joint: string, contact: string) => {
+        // A stage hook for tests: true once the stop's stage has been encoded.
+        const stopped = (substep: number, stage: StageStop["stage"], color?: number) =>
+            stop !== undefined &&
+            stop.substep === substep &&
+            stop.stage === stage &&
+            (stop.color === undefined || stop.color === color);
+        const coloredStage = (
+            substep: number,
+            stage: StageStop["stage"],
+            joint: string,
+            contact: string,
+        ) => {
             for (const color of colors) {
                 const count = this.colorJoints.get(color)!.count;
                 if (count) dispatch(joint, this.worldCount * count, color);
                 if (contactColors.includes(color))
                     dispatch(contact, this.worldCount * this.contactCount, color);
+                if (stop?.color !== undefined && stopped(substep, stage, color)) return true;
             }
+            return stop?.color === undefined && stopped(substep, stage);
         };
         dispatch("prepareBodies", this.worldCount * bodyCount);
         dispatch("prepareJoints", this.worldCount * jointCount);
@@ -259,10 +281,12 @@ class PhysicsBatch {
         if (this.broadWords) dispatch("updateGraph", this.worldCount);
         for (let substep = 0; substep < 4; substep++) {
             dispatch("velocities", this.worldCount * bodyCount);
-            coloredStage("warmStage", "warmContacts");
-            coloredStage("solveStage", "solveContacts");
+            if (stopped(substep, "velocities")) return;
+            if (coloredStage(substep, "warm", "warmStage", "warmContacts")) return;
+            if (coloredStage(substep, "solve", "solveStage", "solveContacts")) return;
             dispatch("positions", this.worldCount * bodyCount);
-            coloredStage("relaxStage", "relaxContacts");
+            if (stopped(substep, "positions")) return;
+            if (coloredStage(substep, "relax", "relaxStage", "relaxContacts")) return;
         }
         for (const color of contactColors)
             dispatch("restitutionContacts", this.worldCount * this.contactCount, color);
@@ -536,9 +560,10 @@ export class HumanoidBatch extends PhysicsBatch {
     override encode(
         encoder: GPUCommandEncoder,
         timestamps?: (stage: string) => GPUComputePassTimestampWrites,
+        stop?: StageStop,
     ): void {
         this.encodeActions(encoder, timestamps?.("applyActions"));
-        super.encode(encoder, timestamps);
+        super.encode(encoder, timestamps, stop);
     }
 
     /** Encode only the motors: each body row's torque lanes from `actions` and its rotation. */
