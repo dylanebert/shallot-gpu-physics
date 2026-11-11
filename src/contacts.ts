@@ -41,32 +41,60 @@ fn clipSegment(segment: Clip, normal: vec3f, offset: f32) -> Clip {
     }
     return result;
 }
+// Box3D's math_functions.h in its operation order, where manifold inputs are ill-conditioned.
+fn dot3(a: vec3f, b: vec3f) -> f32 { return a.x*b.x+a.y*b.y+a.z*b.z; }
+fn cross3(a: vec3f, b: vec3f) -> vec3f { return vec3f(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x); }
+fn rotateVector(q: vec4f, v: vec3f) -> vec3f { return v+2.0*cross3(q.xyz,cross3(q.xyz,v)+q.w*v); }
+fn invRotateVector(q: vec4f, v: vec3f) -> vec3f { return v+2.0*cross3(q.xyz,cross3(q.xyz,v)-q.w*v); }
+fn invMulQuat(a: vec4f, b: vec4f) -> vec4f {
+    return vec4f(cross3(b.xyz,a.xyz)+a.w*b.xyz-b.w*a.xyz,a.w*b.w+dot3(a.xyz,b.xyz));
+}
+fn matrixFromQuat(q: vec4f) -> mat3x3f {
+    let xx=q.x*q.x; let yy=q.y*q.y; let zz=q.z*q.z; let xy=q.x*q.y; let xz=q.x*q.z; let xw=q.x*q.w;
+    let yz=q.y*q.z; let yw=q.y*q.w; let zw=q.z*q.w;
+    return mat3x3f(vec3f(1.0-2.0*(yy+zz),2.0*(xy+zw),2.0*(xz-yw)),vec3f(2.0*(xy-zw),1.0-2.0*(xx+zz),2.0*(yz+xw)),
+        vec3f(2.0*(xz+yw),2.0*(yz-xw),1.0-2.0*(xx+yy)));
+}
+fn mulMV(m: mat3x3f, a: vec3f) -> vec3f {
+    return vec3f(m[0].x*a.x+m[1].x*a.y+m[2].x*a.z,m[0].y*a.x+m[1].y*a.y+m[2].y*a.z,m[0].z*a.x+m[1].z*a.y+m[2].z*a.z);
+}
+// b3GetLengthAndNormalize: the unit vector in xyz, the length in w.
+fn lengthAndNormalize(a: vec3f) -> vec4f {
+    let lengthSquared=a.x*a.x+a.y*a.y+a.z*a.z;
+    if lengthSquared<=1000.0*1.17549435e-38 { return vec4f(0); }
+    let length=sqrt(lengthSquared); let s=1.0/length;
+    return vec4f(s*a.x,s*a.y,s*a.z,length);
+}
 fn pointSegment(a: vec3f,b: vec3f,p: vec3f) -> vec3f {
     let d=b-a; let alpha=dot(d,p-a);
     if alpha<=0.0 { return a; }
     let denominator=dot(d,d); if alpha>denominator { return b; }
     return a+(alpha/denominator)*d;
 }
-fn segmentDistance(p: vec3f,q: vec3f,r: vec3f,s: vec3f) -> mat2x3f {
-    let d1=q-p; let d2=s-r; let v=p-r;
-    let a=dot(d1,d1); let e=dot(d2,d2); let b=dot(d1,d2);
-    let c=dot(d1,v); let f=dot(d2,v);
-    let den=a*e-b*b; var u=0.0;
-    if den > 1.17549435e-35 { u=clamp((b*f-c*e)/den,0.0,1.0); }
-    var t=(b*u+f)/e;
-    if t<0.0 { t=0.0; u=clamp(-c/a,0.0,1.0); }
-    else if t>1.0 { t=1.0; u=clamp((b-c)/a,0.0,1.0); }
-    return mat2x3f(p+u*d1,r+t*d2);
+// Box3D b3SegmentDistance: closest points of segments p1-q1 and p2-q2.
+fn segmentDistance(p1: vec3f,q1: vec3f,p2: vec3f,q2: vec3f) -> mat2x3f {
+    let d1=q1-p1; let d2=q2-p2; let r=p1-p2;
+    let a=dot3(d1,d1); let b=dot3(d1,d2); let c=dot3(d1,r); let e=dot3(d2,d2); let f=dot3(d2,r);
+    let tiny=100.0*1.1920929e-7;
+    if a<tiny && e<tiny { return mat2x3f(p1,p2); }
+    if a<tiny { return mat2x3f(p1,p2+clamp(f/e,0.0,1.0)*d2); }
+    if e<tiny { return mat2x3f(p1+clamp(-c/a,0.0,1.0)*d1,p2); }
+    let denom=a*e-b*b;
+    var s1=0.0; if denom>1000.0*1.17549435e-38 { s1=clamp((b*f-c*e)/denom,0.0,1.0); }
+    var s2=(b*s1+f)/e;
+    if s2<0.0 { s1=clamp(-c/a,0.0,1.0); s2=0.0; }
+    else if s2>1.0 { s1=clamp((b-c)/a,0.0,1.0); s2=1.0; }
+    return mat2x3f(p1+s1*d1,p2+s2*d2);
 }
 fn perpendicular(n: vec3f) -> vec3f {
     if abs(n.x)>0.5 { return unit(vec3f(n.y,-n.x,0)); }
     return unit(vec3f(0,n.z,-n.y));
 }
-fn preparePoint(c: Contact, point: vec3f, separation: f32, feature: f32, a: Body, b: Body) -> Point {
+fn preparePoint(c: Contact, ra: vec3f, rb: vec3f, separation: f32, feature: f32, a: Body, b: Body) -> Point {
     var p: Point;
-    let ra=point-a.p.xyz; let rb=point-b.p.xyz; let n=c.normal.xyz;
+    let n=c.normal.xyz;
     let an=cross(ra,n); let bn=cross(rb,n);
-    p.ra=vec4f(ra,separation-dot(rb-ra,n));
+    p.ra=vec4f(ra,separation-dot3(rb-ra,n));
     p.rb=vec4f(rb,reciprocal(a.mass.x+b.mass.x+dot(an,inertia(a)*an)+dot(bn,inertia(b)*bn)));
     var old=0.0;
     for(var i=0u;i<c.ids.w;i++) {
@@ -129,36 +157,44 @@ fn segmentSphere(a1: vec3f, a2: vec3f, ra: f32, b: vec3f, rb: f32) -> Local {
     m.positions[0]=0.5*(b-rb*n+closest+ra*n);
     return m;
 }
-// Box3D b3CollideCapsules.
+// Box3D b3CollideCapsules, in segment A's body frame.
 fn capsules(a1: vec3f, a2: vec3f, ra: f32, b1: vec3f, b2: vec3f, rb: f32) -> Local {
     var m: Local;
+    let radius=ra+rb; let maxDistance=radius+0.02; let minDistance=0.01*0.005;
     let result=segmentDistance(a1,a2,b1,b2);
-    let offset=result[1]-result[0]; let distance=length(offset);
-    let radius=ra+rb;
-    if distance<=radius+0.02 && distance>=0.00005 {
-        m.n=offset/distance; m.count=1u;
-        m.positions[0]=0.5*(result[0]+ra*m.n+result[1]-rb*m.n);
-        // SINGLE and the first endpoint both pack to feature id zero in Box3D.
-        m.separations[0]=distance-radius;
-        let ea=unit(a2-a1); let eb=unit(b2-b1);
-        if dot(cross(ea,eb),cross(ea,eb))<0.0025 {
-            var segment=Clip(array<vec4f,2>(vec4f(b1,0),vec4f(b2,65537)),2u);
-            segment=clipSegment(segment,-ea,-dot(ea,a1));
-            segment=clipSegment(segment,ea,dot(ea,a2));
-            if segment.count==2u {
-                let p=segment.vertices[0].xyz; let q=segment.vertices[1].xyz;
-                let cp=pointSegment(a1,a2,p); let cq=pointSegment(a1,a2,q);
-                let d1=length(p-cp); let d2=length(q-cq);
-                if d1<=radius && d2<=radius && min(d1,d2)>=0.00005 {
-                    let n1=(p-cp)/d1; let n2=(q-cq)/d2; m.n=unit(n1+n2); m.count=2u;
-                    m.positions[0]=0.5*(p+ra*n1+cp-rb*m.n);
-                    m.positions[1]=0.5*(q+ra*n2+cq-rb*m.n);
-                    m.separations[0]=d1-radius; m.separations[1]=d2-radius;
-                    m.features[0]=segment.vertices[0].w; m.features[1]=segment.vertices[1].w;
-                }
+    let offset=result[1]-result[0];
+    let distanceSquared=dot3(offset,offset);
+    if distanceSquared>maxDistance*maxDistance || distanceSquared<minDistance*minDistance { return m; }
+    let edgeA=lengthAndNormalize(a2-a1); let edgeB=lengthAndNormalize(b2-b1);
+    if edgeA.w<0.005 || edgeB.w<0.005 { return m; }
+    let axis=cross3(edgeA.xyz,edgeB.xyz);
+    if dot3(axis,axis)<0.05*0.05 {
+        // B clipped to A's side planes; SINGLE and B's first vertex both pack to feature id zero.
+        var segment=Clip(array<vec4f,2>(vec4f(b1,0),vec4f(b2,65537)),2u);
+        segment=clipSegment(segment,-edgeA.xyz,-dot3(edgeA.xyz,a1));
+        if segment.count==2u { segment=clipSegment(segment,edgeA.xyz,dot3(edgeA.xyz,a2)); }
+        if segment.count==2u {
+            let p=segment.vertices[0].xyz; let q=segment.vertices[1].xyz;
+            let cp=pointSegment(a1,a2,p); let cq=pointSegment(a1,a2,q);
+            let d1=sqrt(dot3(p-cp,p-cp)); let d2=sqrt(dot3(q-cq,q-cq));
+            if d1<=radius && d2<=radius {
+                if d1<minDistance || d2<minDistance { return m; }
+                let n1=(1.0/d1)*(p-cp); let n2=(1.0/d2)*(q-cq);
+                let sum=n1+n2; let lengthSquared=dot3(sum,sum);
+                var n=vec3f(0); if lengthSquared>1000.0*1.17549435e-38 { n=(1.0/sqrt(lengthSquared))*sum; }
+                m.n=n; m.count=2u;
+                m.positions[0]=0.5*((p+ra*n1)+cp-rb*n);
+                m.positions[1]=0.5*((q+ra*n2)+cq-rb*n);
+                m.separations[0]=d1-radius; m.separations[1]=d2-radius;
+                m.features[0]=segment.vertices[0].w; m.features[1]=segment.vertices[1].w;
+                return m;
             }
         }
     }
+    let normal=lengthAndNormalize(offset);
+    m.n=normal.xyz; m.count=1u;
+    m.positions[0]=0.5*((result[0]+ra*m.n)+result[1]-rb*m.n);
+    m.separations[0]=normal.w-radius;
     return m;
 }
 @compute @workgroup_size(64) fn prepareContacts(@builtin(global_invocation_id) id: vec3u) {
@@ -173,11 +209,11 @@ fn capsules(a1: vec3f, a2: vec3f, ra: f32, b1: vec3f, b2: vec3f, rb: f32) -> Loc
     }
     let a=bodies[c.ids.x]; let b=bodies[c.ids.y];
     let sa=shapes[c.shapes.x]; let sb=shapes[c.shapes.y];
-    // Shape B in shape A's frame, which is body A's origin frame.
-    let relative=quat(conjugate(a.q),b.q);
-    let origin=rotate(conjugate(a.q),b.p.xyz-a.p.xyz)+a.center.xyz;
-    let b1=origin+rotate(relative,sb.a.xyz-b.center.xyz);
-    let b2=origin+rotate(relative,sb.b.xyz-b.center.xyz);
+    // Shape B in body A's origin frame, as b3InvMulWorldTransforms from origins b3FinalizeBodiesTask derives.
+    let originA=a.p.xyz-rotateVector(a.q,a.center.xyz); let originB=b.p.xyz-rotateVector(b.q,b.center.xyz);
+    let relativeQ=invMulQuat(a.q,b.q); let relativeP=invRotateVector(a.q,originB-originA);
+    let b1=rotateVector(relativeQ,sb.a.xyz)+relativeP;
+    let b2=rotateVector(relativeQ,sb.b.xyz)+relativeP;
     var m: Local;
     if sa.info.y==2u {
         if sb.info.y==0u { m=boxCapsule(sa.b.xyz,b1,b2,sb.a.w); } else { m=boxSphere(sa.b.xyz,b1,sb.a.w); }
@@ -186,17 +222,22 @@ fn capsules(a1: vec3f, a2: vec3f, ra: f32, b1: vec3f, b2: vec3f, rb: f32) -> Loc
     } else {
         m=capsules(sa.a.xyz,sa.b.xyz,sa.a.w,b1,b2,sb.a.w);
     }
-    let count=m.count; let n=rotate(a.q,m.n);
-    var positions: array<vec3f,2>; let separations=m.separations; let features=m.features;
-    for(var k=0u;k<count;k++) { positions[k]=a.p.xyz+rotate(a.q,m.positions[k]-a.center.xyz); }
+    // b3ComputeConvexManifold and b3UpdateContact: anchors from frame A, then from each center of mass.
+    let count=m.count; let matrixA=matrixFromQuat(a.q); let n=mulMV(matrixA,m.n);
+    let centerA=rotateVector(a.q,a.center.xyz); let centerB=rotateVector(b.q,b.center.xyz);
+    var anchorsA: array<vec3f,2>; var anchorsB: array<vec3f,2>; let separations=m.separations; let features=m.features;
+    for(var k=0u;k<count;k++) {
+        let anchor=mulMV(matrixA,m.positions[k]);
+        anchorsA[k]=anchor-centerA; anchorsB[k]=(anchor+(originA-originB))-centerB;
+    }
     c.normal=vec4f(n,0); c.t1=vec4f(perpendicular(n),0); c.t2=vec4f(cross(c.t1.xyz,n),0);
     c.ca=vec4f(0); c.cb=vec4f(0); var weight=0.0;
     for(var k=0u;k<count;k++) {
         // Use prior manifold's feature ids to recover normal impulses.
         var source=old; source.normal=c.normal;
-        let p=preparePoint(source,positions[k],separations[k],features[k],a,b);
+        let p=preparePoint(source,anchorsA[k],anchorsB[k],separations[k],features[k],a,b);
         c.points[k]=p;
-        let w=clamp(2.0-separations[k]/0.02,1e-10,1.0);
+        let w=min(max(2.0-separations[k]*(1.0/0.02),1e-10),1.0);
         c.ca+=vec4f(w*p.ra.xyz,0); c.cb+=vec4f(w*p.rb.xyz,0); weight+=w;
     }
     c.ids.w=count;
@@ -205,7 +246,7 @@ fn capsules(a1: vec3f, a2: vec3f, ra: f32, b1: vec3f, b2: vec3f, rb: f32) -> Loc
         if count>0u && !touching { c.shapes.z|=8u; } else if count==0u && touching { c.shapes.z|=16u; }
     }
     if count==0u { c.storedF=vec4f(0); c.storedR=vec4f(0); contacts[i]=c; return; }
-    c.ca/=weight; c.cb/=weight;
+    let invWeight=1.0/weight; c.ca*=invWeight; c.cb*=invWeight;
     for(var k=0u;k<count;k++) { c.points[k].impulse.w=length(c.points[k].ra.xyz-c.ca.xyz); }
     let ia=inertia(a); let ib=inertia(b); let t1=c.t1.xyz; let t2=c.t2.xyz;
     let a1=cross(c.ca.xyz,t1); let a2=cross(c.ca.xyz,t2);
@@ -244,7 +285,8 @@ fn solveContact(i: u32,useBias: bool) {
         if s>0.0 { bias=s/h; } else if useBias { bias=max(ss.y*ss.x*s,-3.0); ms=ss.y; isc=ss.z; }
         let speed=dot(vb+cross(wb,cp.rb.xyz)-va-cross(wa,cp.ra.xyz),n);
         let old=cp.impulse.x; let impulse=max(old-cp.rb.w*(ms*speed+bias)-isc*old,0.0);
-        cp.impulse.x=impulse; cp.impulse.y+=impulse;
+        // The total counts relax and restitution impulses only, as Box3D's.
+        cp.impulse.x=impulse; if !useBias { cp.impulse.y+=impulse; }
         total+=impulse; lever+=cp.impulse.w*impulse;
         let p=(impulse-old)*n;
         va-=a.mass.x*p; vb+=b.mass.x*p; wa-=ia*cross(cp.ra.xyz,p); wb+=ib*cross(cp.rb.xyz,p);
