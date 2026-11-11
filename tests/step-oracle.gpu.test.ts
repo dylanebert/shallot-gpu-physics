@@ -1,7 +1,7 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
 import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
-import type { StepResult, StepScene } from "box3d-oracle/bin/step.ts";
-import { CartpoleBatch, RagdollBatch } from "../src";
+import type { StepOracle, StepResult, StepScene, StepState } from "box3d-oracle/bin/step.ts";
+import { type BatchRows, CartpoleBatch, RagdollBatch } from "../src";
 import { cartpoleRows } from "../src/cartpole";
 import { ragdollRows } from "../src/ragdoll";
 import type { SceneRows } from "../src/scene";
@@ -24,49 +24,79 @@ const WORLDS = 4;
 // is at most 2e-5 (the ragdoll's joint impulses before ground contact); MuJoCo Warp asserts 5e-4.
 const TOLERANCE = 1e-4;
 
+/** Upstream's result the port's world matches within tolerance, or why none does. A world whose
+ * step upstream reports an ill-conditioned decision for may match upstream with that decision's
+ * other side instead (box3d-oracle's step lane, `illConditioned`). */
+async function match(
+    rows: SceneRows,
+    after: BatchRows,
+    world: number,
+    state: StepState,
+    result: StepResult,
+    oracle: StepOracle,
+): Promise<{ result: StepResult; errors: Errors; flipped: boolean } | string> {
+    const check = (candidate: StepResult) => {
+        const errors: Errors = {};
+        try {
+            compare(rows, after, world, candidate, errors);
+        } catch (error) {
+            return (error as Error).message;
+        }
+        for (const [name, error] of Object.entries(errors))
+            if (!(error <= TOLERANCE)) return `${name} differs by ${error}`;
+        return errors;
+    };
+    const direct = check(result);
+    if (typeof direct !== "string") return { result, errors: direct, flipped: false };
+    const contacts = [...new Set(result.illConditioned.map((d) => d.contact))];
+    for (const flip of [...contacts.map((c) => [c]), ...(contacts.length > 1 ? [contacts] : [])]) {
+        const other = await oracle.step({ ...state, flip });
+        const errors = check(other);
+        if (typeof errors !== "string") return { result: other, errors, flipped: true };
+    }
+    return direct;
+}
+
 async function hold(
     rows: SceneRows,
     scene: StepScene,
     batch: CartpoleBatch | RagdollBatch,
     steps: number,
     force: (step: number, world: number) => number,
-): Promise<Errors> {
+): Promise<{ errors: Errors; illConditioned: number; otherSide: number }> {
     const oracle = await openStepOracle(BOX3D_SHA, scene);
     const errors: Errors = {};
+    let illConditioned = 0,
+        otherSide = 0;
     try {
         compareMass(rows, oracle, errors);
         expect(errors["body mass"]).toBeLessThanOrEqual(TOLERANCE);
-        let previous = Array.from({ length: WORLDS }, () => oracle.initial);
+        const previous = Array.from({ length: WORLDS }, () => oracle.initial);
         for (let step = 1; step <= steps; step++) {
             const forces = Array.from({ length: WORLDS }, (_, w) => force(step, w));
             if (batch instanceof CartpoleBatch)
                 batch.device.queue.writeBuffer(batch.forces, 0, Float32Array.from(forces));
             const before = await batch.rows();
-            const results: Promise<StepResult>[] = [];
-            for (let w = 0; w < WORLDS; w++)
-                results.push(oracle.step(portState(rows, before, w, forces[w], previous[w])));
+            const states = forces.map((f, w) => portState(rows, before, w, f, previous[w]));
+            const results = states.map((state) => oracle.step(state));
             batch.step();
             const after = await batch.rows();
             const upstream = await Promise.all(results);
             for (let w = 0; w < WORLDS; w++) {
-                const stepErrors: Errors = {};
-                try {
-                    compare(rows, after, w, upstream[w], stepErrors);
-                } catch (error) {
-                    throw new Error(`step ${step}, world ${w}: ${(error as Error).message}`);
-                }
-                for (const [name, error] of Object.entries(stepErrors)) {
-                    if (!(error <= TOLERANCE))
-                        throw new Error(`step ${step}, world ${w}: ${name} differs by ${error}`);
+                if (upstream[w].illConditioned.length) illConditioned++;
+                const matched = await match(rows, after, w, states[w], upstream[w], oracle);
+                if (typeof matched === "string")
+                    throw new Error(`step ${step}, world ${w}: ${matched}`);
+                if (matched.flipped) otherSide++;
+                for (const [name, error] of Object.entries(matched.errors))
                     errors[name] = Math.max(errors[name] ?? 0, error);
-                }
+                previous[w] = matched.result;
             }
-            previous = upstream;
         }
     } finally {
         oracle.close();
     }
-    return errors;
+    return { errors, illConditioned, otherSide };
 }
 
 async function device() {
@@ -81,7 +111,7 @@ test("cartpole: every world at every step of the forced schedule equals upstream
     const { app, device: gpu } = await device();
     const batch = new CartpoleBatch(gpu, WORLDS);
     try {
-        const errors = await hold(
+        const held = await hold(
             cartpoleRows(),
             cartpoleScene(),
             batch,
@@ -93,7 +123,7 @@ test("cartpole: every world at every step of the forced schedule equals upstream
                 scene: "cartpole",
                 steps: 600,
                 worlds: WORLDS,
-                errors,
+                ...held,
                 adapter: app.world.gpu.adapter,
             }),
         );
@@ -107,13 +137,13 @@ test("ragdoll: every world at every step of the fall equals upstream's step from
     const { app, device: gpu } = await device();
     const batch = new RagdollBatch(gpu, WORLDS);
     try {
-        const errors = await hold(ragdollRows(), ragdollScene(), batch, 180, () => 0);
+        const held = await hold(ragdollRows(), ragdollScene(), batch, 180, () => 0);
         console.log(
             JSON.stringify({
                 scene: "ragdoll",
                 steps: 180,
                 worlds: WORLDS,
-                errors,
+                ...held,
                 adapter: app.world.gpu.adapter,
             }),
         );
