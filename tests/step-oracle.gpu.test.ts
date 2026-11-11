@@ -2,6 +2,7 @@ import { expect, setDefaultTimeout, test } from "bun:test";
 import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
 import {
     entityOf,
+    familyQuantile,
     type StepOracle,
     type StepResult,
     type StepScene,
@@ -33,6 +34,7 @@ import {
     humanoidScene,
     openStepOracle,
     portState,
+    quantitiesPerStep,
     ragdollScene,
     type Spreads,
 } from "./step-oracle";
@@ -57,8 +59,8 @@ type Matched = {
 };
 
 /** Upstream's result the port's world matches, or why none does. A decision ill-conditioned at this
- * state (box3d-oracle's `unstable`: ten times its margin's spread over the randomly rounded runs, or its local
- * bound, reaches its threshold) may match with that entity's other side; if none does alone, the world's
+ * state (box3d-oracle's `unstable`: its margin's tolerance at k over the randomly rounded runs, or its
+ * local bound, reaches its threshold) may match with that entity's other side; if none does alone, the world's
  * continuous values are excluded for this step and its discrete state still held exactly. */
 async function match(
     rows: SceneRows,
@@ -66,6 +68,7 @@ async function match(
     world: number,
     state: StepState,
     oracle: StepOracle,
+    k: number,
 ): Promise<Matched | string> {
     const check = (candidate: { result: StepResult; spread: Spreads }) => {
         const errors: Errors = {};
@@ -75,6 +78,10 @@ async function match(
             where: "",
             values: 0,
             aboveValues: 0,
+            tested: 0,
+            rejected: 0,
+            aboveTested: 0,
+            aboveRejected: 0,
             worst: {},
         };
         try {
@@ -87,11 +94,11 @@ async function match(
                 return `${name} is ${error} times its tolerance at ${derived.worst[name]}`;
         return { errors, derived };
     };
-    const first = await oracle.stepWithSpread(state);
+    const first = await oracle.stepWithSpread(state, k);
     const unstable = [...new Set(first.unstable.map((d) => d.kind))];
     const direct = check({
         result: first.result,
-        spread: { values: first.spread, vectors: first.vectors },
+        spread: { bounds: first.kept, k },
     });
     if (typeof direct !== "string")
         return {
@@ -103,11 +110,8 @@ async function match(
             unmatched: first.unmatched,
         };
     for (const decision of first.unstable) {
-        const other = await oracle.stepWithSpread({ ...state, flip: [entityOf(decision)] });
-        const checked = check({
-            result: other.result,
-            spread: { values: other.spread, vectors: other.vectors },
-        });
+        const other = await oracle.stepWithSpread({ ...state, flip: [entityOf(decision)] }, k);
+        const checked = check({ result: other.result, spread: { bounds: other.kept, k } });
         if (typeof checked !== "string")
             return {
                 result: other.result,
@@ -119,12 +123,12 @@ async function match(
             };
     }
     // Excluded only where a randomly rounded run took a decision's other side, and then still held to
-    // ten times the spread over every run, those that changed discretely included.
+    // the tolerance over every run, those that changed discretely included.
     const justified = first.unstable.filter((d) => d.otherSideRuns > 0);
     if (justified.length === 0) return direct;
     const bounded = check({
         result: first.result,
-        spread: { values: first.spreadAll, vectors: first.vectorsAll },
+        spread: { bounds: first.all(), k },
     });
     if (typeof bounded === "string") return `${direct}; excluded, ${bounded}`;
     return {
@@ -152,6 +156,15 @@ interface Held {
     /** Compared values, and those whose derived tolerance exceeded the floor. */
     values: number;
     aboveValues: number;
+    /** Compared quantities whose runs normality was tested on and rejected for, falling back to the
+     * range bound; the same among those above the floor. */
+    tested: number;
+    rejected: number;
+    aboveTested: number;
+    aboveRejected: number;
+    /** The schedule's N (quantitiesPerStep times steps and worlds) and its Bonferroni quantile. */
+    quantities: number;
+    k: number;
     maxRatio: number;
     where: string;
 }
@@ -179,6 +192,12 @@ async function hold(
         aboveFloor: 0,
         values: 0,
         aboveValues: 0,
+        tested: 0,
+        rejected: 0,
+        aboveTested: 0,
+        aboveRejected: 0,
+        quantities: 0,
+        k: 0,
         maxRatio: 1,
         where: "",
     };
@@ -194,11 +213,15 @@ async function hold(
             prepare?.(step);
             const before = await batch.rows();
             const states = forces.map((f, w) => portState(rows, before, w, f, previous[w]));
+            if (step === 1) {
+                held.quantities = quantitiesPerStep(rows, before) * steps * WORLDS;
+                held.k = familyQuantile(held.quantities);
+            }
             batch.step();
             const after = await batch.rows();
             tamper?.(step, after);
             for (let w = 0; w < WORLDS; w++) {
-                const matched = await match(rows, after, w, states[w], oracle);
+                const matched = await match(rows, after, w, states[w], oracle, held.k);
                 if (typeof matched === "string")
                     throw new Error(`step ${step}, world ${w}: ${matched}`);
                 for (const kind of matched.unstable)
@@ -217,6 +240,10 @@ async function hold(
                 if (matched.derived.above) held.aboveFloor++;
                 held.values += matched.derived.values;
                 held.aboveValues += matched.derived.aboveValues;
+                held.tested += matched.derived.tested;
+                held.rejected += matched.derived.rejected;
+                held.aboveTested += matched.derived.aboveTested;
+                held.aboveRejected += matched.derived.aboveRejected;
                 if (matched.derived.ratio > held.maxRatio) {
                     held.maxRatio = matched.derived.ratio;
                     held.where = `step ${step}, world ${w}, ${matched.derived.where}`;

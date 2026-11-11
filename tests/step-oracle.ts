@@ -2,15 +2,17 @@
 // box3d-oracle's step lane, and the port's rows after it are compared with upstream's result.
 import {
     type Aabb,
+    type Bound,
+    type Bounds,
     CACHE_WORDS,
     JOINT_IMPULSES,
     openStepOracle,
     rotationAngle,
-    SPREAD_FACTOR,
     type StepOracle,
     type StepResult,
     type StepScene,
     type StepState,
+    tolerance as spreadTolerance,
 } from "box3d-oracle/bin/step.ts";
 import type { BatchRows } from "../src";
 import { BROAD_HEADER } from "../src/broadphase";
@@ -358,26 +360,46 @@ export type Errors = Record<string, number>;
 
 export class StepMismatch extends Error {}
 
-/** The continuous tolerance: a quantity passes within SPREAD_FACTOR times upstream's spread at that
- * state (box3d-oracle's stepWithSpread) or FLOOR relative to the larger of one and its magnitude,
- * whichever is larger. Both fixed before the ragdoll was run against them. */
+/** The continuous tolerance: a quantity passes within its tolerance over upstream's randomly rounded
+ * runs at that state (box3d-oracle's stepWithSpread and `tolerance` at the scene's family quantile k)
+ * or FLOOR relative to the larger of one and its magnitude, whichever is larger. FLOOR was fixed before
+ * the ragdoll was run against it. */
 export const FLOOR = 1e-4;
 
-/** Upstream's spreads at a state: per scalar value, and per vector or rotation quantity (box3d-oracle's
- * `quantities`), the bound on the largest norm of a randomly rounded run's change or its largest angle. */
+/** Upstream's bounds at a state and the quantile k their tolerance takes (box3d-oracle's
+ * familyQuantile of the quantities the scene's schedule compares). */
 export interface Spreads {
-    values: Map<string, number>;
-    vectors: Map<string, number>;
+    bounds: Bounds;
+    k: number;
+}
+
+/** The quantities `compare` can hold in one world-step of a scene, every contact touching with its
+ * most points, counting each component of a vector: the N of a schedule's Bonferroni quantile is this
+ * times its steps and worlds. */
+export function quantitiesPerStep(scene: SceneRows, rows: BatchRows): number {
+    const r = worldRows(scene, rows, 0);
+    let n = 0;
+    for (let i = 0; i < scene.bodyCount; i++) if (r.bodies[i * BODY_FLOATS + 24] !== 0) n += 12;
+    for (let j = 0; j < scene.jointCount; j++)
+        n += JOINT_IMPULSES[JOINT_KINDS[r.joints[j * JOINT_FLOATS + 2]]].length;
+    if (!scene.dynamicContacts) return n;
+    const points = (CONTACT_FLOATS - 52) / 16;
+    return n + 6 * r.shapeCount + r.contactCount * (3 + points * 9 + 3 + 1 + 3 + 3);
 }
 const JOINT_KINDS = ["prismatic", "revolute", "spherical", "filter"] as const;
 
-/** Where the derived tolerance exceeded the floor: its largest ratio to the floor and where. */
+/** Where the derived tolerance exceeded the floor: its largest ratio to the floor and where; and the
+ * normality test's outcome over the quantities compared and over those above the floor. */
 export interface Derived {
     above: boolean;
     ratio: number;
     where: string;
     values: number;
     aboveValues: number;
+    tested: number;
+    rejected: number;
+    aboveTested: number;
+    aboveRejected: number;
     /** Per quantity, where its largest error over tolerance was and that tolerance. */
     worst: Record<string, string>;
 }
@@ -390,18 +412,33 @@ export function compare(
     world: number,
     result: StepResult,
     errors: Errors,
-    spread: Spreads = { values: new Map(), vectors: new Map() },
-    derived: Derived = { above: false, ratio: 1, where: "", values: 0, aboveValues: 0, worst: {} },
+    spread: Spreads = { bounds: { values: new Map(), vectors: new Map() }, k: 0 },
+    derived: Derived = {
+        above: false,
+        ratio: 1,
+        where: "",
+        values: 0,
+        aboveValues: 0,
+        tested: 0,
+        rejected: 0,
+        aboveTested: 0,
+        aboveRejected: 0,
+        worst: {},
+    },
 ): void {
     const r = worldRows(scene, rows, world);
-    // One compared quantity against max(SPREAD_FACTOR times its spread, FLOOR times max(1, |x|)).
-    const hold = (name: string, at: string, error: number, magnitude: number, of: number) => {
+    // One compared quantity against max(its tolerance at k, FLOOR times max(1, |x|)).
+    const hold = (name: string, at: string, error: number, magnitude: number, of?: Bound) => {
         const floor = FLOOR * Math.max(1, magnitude);
-        const fromSpread = SPREAD_FACTOR * of;
+        const fromSpread = of ? spreadTolerance(of, spread.k) : 0;
         derived.values++;
+        if (of?.tested) derived.tested++;
+        if (of?.tested && !of.normal) derived.rejected++;
         if (fromSpread > floor) {
             derived.above = true;
             derived.aboveValues++;
+            if (of?.tested) derived.aboveTested++;
+            if (of?.tested && !of.normal) derived.aboveRejected++;
             if (fromSpread / floor > derived.ratio) {
                 derived.ratio = fromSpread / floor;
                 derived.where = at;
@@ -412,19 +449,19 @@ export function compare(
         if (!(e <= (errors[name] ?? 0))) {
             errors[name] = Number.isNaN(e) ? Infinity : e;
             derived.worst[name] =
-                `${at}, tolerance ${tolerance.toExponential(2)}${fromSpread > floor ? " (derived)" : " (floor)"}`;
+                `${at}, tolerance ${tolerance.toExponential(2)}${fromSpread > floor ? ` (derived, ${of?.normal ? `CNH, sigma ${of.sigma.toExponential(2)}, mean ${of.mean.toExponential(2)}` : "range"})` : " (floor)"}`;
         }
     };
-    // A vector by its error's Euclidean norm against the bound on a randomly rounded run's change norm.
+    // A vector by its error's Euclidean norm against its tolerance.
     const vector = (name: string, key: string, port: ArrayLike<number>, box3d: ArrayLike<number>) =>
         hold(
             name,
             key,
             Math.hypot(...Array.from(box3d, (x, k) => port[k] - x)),
             Math.hypot(...Array.from(box3d)),
-            spread.vectors.get(key) ?? 0,
+            spread.bounds.vectors.get(key),
         );
-    // A rotation by the angle between port and upstream against the bound on a run's angle.
+    // A rotation by the angle between port and upstream against its tolerance.
     const rotation = (
         name: string,
         key: string,
@@ -436,7 +473,7 @@ export function compare(
             key,
             rotationAngle(Array.from(port), Array.from(box3d)),
             1,
-            spread.vectors.get(key) ?? 0,
+            spread.bounds.vectors.get(key),
         );
     const track = (
         name: string,
@@ -453,7 +490,7 @@ export function compare(
                 at,
                 Math.abs(sign * port[k] - box3d[k]),
                 Math.abs(box3d[k]),
-                spread.values.get(at) ?? 0,
+                spread.bounds.values.get(at),
             );
         }
     };
