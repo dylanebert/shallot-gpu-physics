@@ -71,8 +71,8 @@ export function spawnCartpole(world: World): number[] {
 export function cartpoleRows(): SceneRows {
     const bodies = new Float32Array(3 * BODY_FLOATS);
     const joints = new Float32Array(2 * JOINT_FLOATS);
-    // Standard physics reserves color zero for dynamic/dynamic constraints.
-    const colors = [1, 0];
+    // Box3D gives a joint to a static body the last free color, 22, and a dynamic pair the first.
+    const colors = [22, 0];
     for (let body = 0; body < 3; body++) {
         const o = body * BODY_FLOATS;
         bodies[o + 7] = 1;
@@ -120,7 +120,7 @@ export function cartpoleRows(): SceneRows {
         jointCount: 2,
         bodies,
         joints,
-        colors: [0, 1],
+        colors: [0, 22],
         contacts: new Uint32Array(0),
         shapes: new Float32Array(0),
         contactColors: [],

@@ -16,6 +16,14 @@ export {
 export { spawnRagdoll } from "./ragdoll";
 export { BODY_LAYOUT, colorJoints } from "./scene";
 
+/** World-major rows as `PhysicsBatch.rows` reads them, as raw 32-bit words. */
+export interface BatchRows {
+    bodies: Uint32Array;
+    joints: Uint32Array;
+    contacts: Uint32Array;
+    broad: Uint32Array;
+}
+
 export interface Pose {
     position: [number, number, number];
     rotation: [number, number, number, number];
@@ -64,7 +72,7 @@ class PhysicsBatch {
         });
         this.joints = device.createBuffer({
             size: jointBytes,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
         });
         this.contacts = device.createBuffer({
             size: contactBytes,
@@ -282,6 +290,40 @@ class PhysicsBatch {
         } finally {
             this.readback.unmap();
         }
+    }
+
+    /** Every world's body, joint, contact and contact lifecycle rows, the state one step reads
+     * besides forces. Lifecycle rows are empty for scenes whose contacts keep their colors. */
+    async rows(): Promise<BatchRows> {
+        const buffers = [this.bodies, this.joints, this.contacts, this.broad];
+        const sizes = [
+            this.bodies.size,
+            this.joints.size,
+            this.worldCount * this.contactCount * CONTACT_FLOATS * 4,
+            this.worldCount * this.broadWords * 4,
+        ];
+        const readback = this.device.createBuffer({
+            size: Math.max(
+                4,
+                sizes.reduce((a, b) => a + b, 0),
+            ),
+            usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+        });
+        const encoder = this.device.createCommandEncoder();
+        let offset = 0;
+        buffers.forEach((buffer, i) => {
+            if (sizes[i]) encoder.copyBufferToBuffer(buffer, 0, readback, offset, sizes[i]);
+            offset += sizes[i];
+        });
+        this.device.queue.submit([encoder.finish()]);
+        await readback.mapAsync(GPUMapMode.READ);
+        const words = new Uint32Array(readback.getMappedRange().slice(0));
+        readback.destroy();
+        const [bodies, joints, contacts, broad] = sizes.map((size, i) => {
+            const start = sizes.slice(0, i).reduce((a, b) => a + b, 0) / 4;
+            return words.slice(start, start + size / 4);
+        });
+        return { bodies, joints, contacts, broad };
     }
 
     /** World-major poses, in scene body order. */
@@ -523,17 +565,7 @@ export class HumanoidBatch extends PhysicsBatch {
 
     /** Per-world contact lifecycle words; word 2 is nonzero once a contact overflowed Box3D's colors. */
     async lifecycle(): Promise<Uint32Array> {
-        const readback = this.device.createBuffer({
-            size: this.broad.size,
-            usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-        });
-        const encoder = this.device.createCommandEncoder();
-        encoder.copyBufferToBuffer(this.broad, 0, readback, 0, this.broad.size);
-        this.device.queue.submit([encoder.finish()]);
-        await readback.mapAsync(GPUMapMode.READ);
-        const words = new Uint32Array(readback.getMappedRange()).slice();
-        readback.destroy();
-        return words;
+        return (await this.rows()).broad;
     }
 
     override dispose(): void {

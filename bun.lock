@@ -8,10 +8,11 @@
         "@biomejs/biome": "^2.5.13",
         "@dylanebert/shallot": "0.10.3",
         "@types/bun": "^1.4.3",
+        "box3d-oracle": "file:/Users/dylan.ebert/.worktrees/kex/box3d-oracle/rl-humanoid",
         "webgpu": "^0.6.2",
       },
       "peerDependencies": {
-        "@dylanebert/shallot": "^0.10.1-next.5",
+        "@dylanebert/shallot": "^0.10.3",
       },
     },
   },
@@ -105,6 +106,8 @@
     "@webgpu/types": ["@webgpu/types@0.1.74", "", {}, "sha512-lgiI4hbuLcI9unnm2cL/tvCaQU45dp0xcLWJh5uB/9MBGvIA4F8XIk7nSiBeg+K4xWGYwgZKn80LmERI5CxoTA=="],
 
     "ast-kit": ["ast-kit@2.2.0", "", { "dependencies": { "@babel/parser": "^7.28.5", "pathe": "^2.0.3" } }, "sha512-m1Q/RaVOnTp9JxPX+F+Zn7IcLYMzM8kZofDImfsKZd8MbR+ikdOzTeztStWqfrqIxZnYWryyI9ePm3NGjnZgGw=="],
+
+    "box3d-oracle": ["box3d-oracle@file:../../box3d-oracle/rl-humanoid", {}],
 
     "bun-types": ["bun-types@1.4.3", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-tinRJNGOmUN+tEAsn2y2e942n9JHRHR42iUYzDH75NmhJqVBokGSQkkfSFdNWwsANIdrK6ACH9t01M452YyTwg=="],
 

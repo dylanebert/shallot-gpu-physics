@@ -39,8 +39,8 @@ interface Bone {
 }
 export const bones = table as Bone[];
 const f = Math.fround;
-const radians = (degrees: number) => f(degrees * f(0.01745329251));
-const normalized = (q: Q4): Q4 => {
+export const radians = (degrees: number) => f(degrees * f(0.01745329251));
+export const normalized = (q: Q4): Q4 => {
     const length = Math.hypot(...q);
     return q.map((x) => f(x / length)) as Q4;
 };
