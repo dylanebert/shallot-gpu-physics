@@ -3,7 +3,9 @@
 import {
     type Aabb,
     CACHE_WORDS,
+    JOINT_IMPULSES,
     openStepOracle,
+    rotationAngle,
     SPREAD_FACTOR,
     type StepOracle,
     type StepResult,
@@ -361,6 +363,14 @@ export class StepMismatch extends Error {}
  * whichever is larger. Both fixed before the ragdoll was run against them. */
 export const FLOOR = 1e-4;
 
+/** Upstream's spreads at a state: per scalar value, and per vector or rotation quantity (box3d-oracle's
+ * `quantities`), the largest norm of a perturbed run's change or the largest perturbed angle. */
+export interface Spreads {
+    values: Map<string, number>;
+    vectors: Map<string, number>;
+}
+const JOINT_KINDS = ["prismatic", "revolute", "spherical", "filter"] as const;
+
 /** Where the derived tolerance exceeded the floor: its largest ratio to the floor and where. */
 export interface Derived {
     above: boolean;
@@ -380,10 +390,54 @@ export function compare(
     world: number,
     result: StepResult,
     errors: Errors,
-    spread: Map<string, number> = new Map(),
+    spread: Spreads = { values: new Map(), vectors: new Map() },
     derived: Derived = { above: false, ratio: 1, where: "", values: 0, aboveValues: 0, worst: {} },
 ): void {
     const r = worldRows(scene, rows, world);
+    // One compared quantity against max(SPREAD_FACTOR times its spread, FLOOR times max(1, |x|)).
+    const hold = (name: string, at: string, error: number, magnitude: number, of: number) => {
+        const floor = FLOOR * Math.max(1, magnitude);
+        const fromSpread = SPREAD_FACTOR * of;
+        derived.values++;
+        if (fromSpread > floor) {
+            derived.above = true;
+            derived.aboveValues++;
+            if (fromSpread / floor > derived.ratio) {
+                derived.ratio = fromSpread / floor;
+                derived.where = at;
+            }
+        }
+        const tolerance = Math.max(floor, fromSpread);
+        const e = error / tolerance;
+        if (!(e <= (errors[name] ?? 0))) {
+            errors[name] = Number.isNaN(e) ? Infinity : e;
+            derived.worst[name] =
+                `${at}, tolerance ${tolerance.toExponential(2)}${fromSpread > floor ? " (derived)" : " (floor)"}`;
+        }
+    };
+    // A vector by its error's Euclidean norm against the largest norm of a perturbed run's change.
+    const vector = (name: string, key: string, port: ArrayLike<number>, box3d: ArrayLike<number>) =>
+        hold(
+            name,
+            key,
+            Math.hypot(...Array.from(box3d, (x, k) => port[k] - x)),
+            Math.hypot(...Array.from(box3d)),
+            spread.vectors.get(key) ?? 0,
+        );
+    // A rotation by the angle between port and upstream against the largest perturbed angle.
+    const rotation = (
+        name: string,
+        key: string,
+        port: ArrayLike<number>,
+        box3d: ArrayLike<number>,
+    ) =>
+        hold(
+            name,
+            key,
+            rotationAngle(Array.from(port), Array.from(box3d)),
+            1,
+            spread.vectors.get(key) ?? 0,
+        );
     const track = (
         name: string,
         key: string,
@@ -393,25 +447,14 @@ export function compare(
         suffix?: string,
     ) => {
         for (let k = 0; k < box3d.length; k++) {
-            const floor = FLOOR * Math.max(1, Math.abs(box3d[k]));
             const at = `${key}.${suffix ?? k}`;
-            const fromSpread = SPREAD_FACTOR * (spread.get(at) ?? 0);
-            derived.values++;
-            if (fromSpread > floor) {
-                derived.above = true;
-                derived.aboveValues++;
-                if (fromSpread / floor > derived.ratio) {
-                    derived.ratio = fromSpread / floor;
-                    derived.where = at;
-                }
-            }
-            const tolerance = Math.max(floor, fromSpread);
-            const e = Math.abs(sign * port[k] - box3d[k]) / tolerance;
-            if (!(e <= (errors[name] ?? 0))) {
-                errors[name] = Number.isNaN(e) ? Infinity : e;
-                derived.worst[name] =
-                    `${at}, tolerance ${tolerance.toExponential(2)}${fromSpread > floor ? " (derived)" : " (floor)"}`;
-            }
+            hold(
+                name,
+                at,
+                Math.abs(sign * port[k] - box3d[k]),
+                Math.abs(box3d[k]),
+                spread.values.get(at) ?? 0,
+            );
         }
     };
     // A scalar's spread key has no component index.
@@ -428,24 +471,15 @@ export function compare(
     result.bodies.forEach((b, i) => {
         const row = r.bodies.subarray(i * BODY_FLOATS, (i + 1) * BODY_FLOATS);
         if (row[24] === 0) return;
-        const q = row.subarray(4, 8);
-        const sign =
-            q[0] * b.rotation[0] +
-                q[1] * b.rotation[1] +
-                q[2] * b.rotation[2] +
-                q[3] * b.rotation[3] <
-            0
-                ? -1
-                : 1;
-        track("body center", `bodies.${i}.center`, row.subarray(0, 3), b.center);
-        track("body rotation", `bodies.${i}.rotation`, q, b.rotation, sign);
-        track(
+        vector("body center", `bodies.${i}.center`, row.subarray(0, 3), b.center);
+        rotation("body rotation", `bodies.${i}.rotation`, row.subarray(4, 8), b.rotation);
+        vector(
             "body linear velocity",
             `bodies.${i}.linearVelocity`,
             row.subarray(8, 11),
             b.linearVelocity,
         );
-        track(
+        vector(
             "body angular velocity",
             `bodies.${i}.angularVelocity`,
             row.subarray(12, 15),
@@ -455,13 +489,24 @@ export function compare(
     result.joints.forEach((j, i) => {
         const o = i * JOINT_FLOATS;
         exact(`joint ${i} color`, r.joints[o + 3], j.color);
-        const lanes = JOINT_LANES[r.joints[o + 2]];
-        track(
-            `joint impulses`,
-            `joints.${i}.impulses`,
-            lanes.map((lane) => (lane < 0 ? 0 : r.jointFloats[o + lane])),
-            j.impulses,
-        );
+        const kind = r.joints[o + 2];
+        const port = JOINT_LANES[kind].map((lane) => (lane < 0 ? 0 : r.jointFloats[o + lane]));
+        // Named as JOINT_IMPULSES names them: "base.x" members form one vector, the rest are scalars.
+        const names: readonly string[] = JOINT_IMPULSES[JOINT_KINDS[kind]];
+        const groups = new Map<string, number[]>();
+        names.forEach((name, k) => {
+            const dot = name.indexOf(".");
+            if (dot < 0)
+                track1("joint impulses", `joints.${i}.impulses.${k}`, port[k], j.impulses[k]);
+            else groups.set(name.slice(0, dot), [...(groups.get(name.slice(0, dot)) ?? []), k]);
+        });
+        for (const [base, members] of groups)
+            vector(
+                "joint impulses",
+                `joints.${i}.impulses.${base}`,
+                members.map((k) => port[k]),
+                members.map((k) => j.impulses[k]),
+            );
     });
     if (!scene.dynamicContacts) {
         exact("contacts", [], result.contacts);
@@ -475,8 +520,8 @@ export function compare(
     );
     result.fatAabbs.forEach((a, s) => {
         const o = BROAD_HEADER + 8 * s;
-        track("fat AABB", `fatAabbs.${s}.lower`, r.broadFloats.subarray(o, o + 3), a.lower);
-        track("fat AABB", `fatAabbs.${s}.upper`, r.broadFloats.subarray(o + 4, o + 7), a.upper);
+        vector("fat AABB", `fatAabbs.${s}.lower`, r.broadFloats.subarray(o, o + 3), a.lower);
+        vector("fat AABB", `fatAabbs.${s}.upper`, r.broadFloats.subarray(o + 4, o + 7), a.upper);
     });
     const live = liveContacts(r);
     exact(
@@ -504,16 +549,16 @@ export function compare(
             m.points.map((p) => p.featureId),
         );
         const key = `contacts.${c.id}.manifold`;
-        track("contact normal", `${key}.normal`, x.subarray(o + 12, o + 15), m.normal);
+        vector("contact normal", `${key}.normal`, x.subarray(o + 12, o + 15), m.normal);
         m.points.forEach((p, k) => {
             const po = o + 52 + 16 * k;
-            track(
+            vector(
                 "contact anchor A",
                 `${key}.points.${k}.anchorA`,
                 x.subarray(po, po + 3),
                 p.anchorA,
             );
-            track(
+            vector(
                 "contact anchor B",
                 `${key}.points.${k}.anchorB`,
                 x.subarray(po + 4, po + 7),
@@ -533,14 +578,14 @@ export function compare(
                 p.totalNormalImpulse,
             );
         });
-        track(
+        vector(
             "contact friction impulse",
             `${key}.frictionImpulse`,
             x.subarray(o + 44, o + 47),
             m.frictionImpulse,
         );
         track1("contact twist impulse", `${key}.twistImpulse`, x[o + 47], m.twistImpulse);
-        track(
+        vector(
             "contact rolling impulse",
             `${key}.rollingImpulse`,
             x.subarray(o + 48, o + 51),
