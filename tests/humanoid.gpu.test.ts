@@ -1,0 +1,230 @@
+import { expect, setDefaultTimeout, test } from "bun:test";
+import {
+    StandardPhysicsPlugin,
+    StepPhysicsSystem,
+    Transform,
+    type World,
+} from "@dylanebert/shallot";
+import { TIMEOUT } from "@dylanebert/shallot/testing";
+import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
+import {
+    ACTION_COUNT,
+    applyHumanoidActions,
+    HumanoidBatch,
+    humanoidModel,
+    type Pose,
+    spawnHumanoid,
+} from "../src";
+import { CONTACT_FLOATS } from "../src/contacts";
+import { conjugate, qmul, swingAngle, twistAngle } from "../src/humanoid";
+
+setDefaultTimeout(Math.max(TIMEOUT.gpu, 120_000));
+
+/** Strict parity holds about 65 steps on the M4 Max before float noise, amplified chaotically
+ * once the body is on the ground, passes 1e-3; 42 steps reach every limit and the ground. */
+const STEPS = 42;
+const BLOCK = 20;
+/** Full-scale torques held for 20 steps then reversed: schedule 0 drives every motor together,
+ * schedule 3 alternates their phases. Each drives every hinge into both of its limits. */
+const KINDS = [0, 3];
+const schedule = (kind: number, step: number) =>
+    Float32Array.from({ length: ACTION_COUNT }, (_, m) =>
+        (Math.floor((step - 1) / BLOCK) + kind + (kind > 1 ? m : 0)) % 2 === 0 ? 1 : -1,
+    );
+
+function error(a: Pose, b: Pose): [number, number] {
+    const position = Math.hypot(...a.position.map((v, i) => v - b.position[i]));
+    const sign = a.rotation.reduce((s, v, i) => s + v * b.rotation[i], 0) < 0 ? -1 : 1;
+    const delta = Math.hypot(...a.rotation.map((v, i) => v - sign * b.rotation[i]));
+    const sum = Math.hypot(...a.rotation.map((v, i) => v + sign * b.rotation[i]));
+    return [position, 4 * Math.atan2(delta, sum)];
+}
+async function firstWorldContacts(device: GPUDevice, batch: HumanoidBatch) {
+    const size = (batch.contacts.size / batch.worldCount) | 0;
+    const readback = device.createBuffer({
+        size,
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(batch.contacts, 0, readback, 0, size);
+    device.queue.submit([encoder.finish()]);
+    await readback.mapAsync(GPUMapMode.READ);
+    const rows = new Uint32Array(readback.getMappedRange()).slice();
+    readback.destroy();
+    return rows;
+}
+function poses(world: World, entities: number[]): Pose[] {
+    const t = world.storage(Transform);
+    return entities.map((e) => ({
+        position: [t.translation.x.get(e), t.translation.y.get(e), t.translation.z.get(e)],
+        rotation: [
+            t.rotation.x.get(e),
+            t.rotation.y.get(e),
+            t.rotation.z.get(e),
+            t.rotation.w.get(e),
+        ],
+    }));
+}
+
+for (const count of [1, 1024]) {
+    test(`${count} humanoids: every body agrees with standard physics for ${STEPS} steps of a torque schedule through joint limits and ground contact`, async () => {
+        const kinds = count === 1 ? KINDS.slice(0, 1) : KINDS;
+        const references = await Promise.all(
+            kinds.map(async () => {
+                let entities: number[] = [];
+                const app = await openGpuApp({
+                    defaults: false,
+                    plugins: [StandardPhysicsPlugin, { name: "humanoid GPU test", gpu: {} }],
+                    setup(world) {
+                        entities = spawnHumanoid(world);
+                    },
+                });
+                // Materialize the reference bodies before applying the first torques.
+                for (const system of StandardPhysicsPlugin.systems!) {
+                    if (system === StepPhysicsSystem) break;
+                    system.update?.(app.world);
+                }
+                return { app, entities };
+            }),
+        );
+        const device = references[0].app.world.gpu.device;
+        const errors: string[] = [];
+        const onError = (event: GPUUncapturedErrorEvent) => errors.push(event.error.message);
+        device.addEventListener("uncapturederror", onError);
+        device.pushErrorScope("validation");
+        const batch = new HumanoidBatch(device, count);
+        const model = humanoidModel();
+        const bodies = model.bodies.length;
+        // Each joint's extremes per schedule: revolute angle, spherical cone and twist.
+        const reached = kinds.map(() =>
+            model.joints.map(() => ({ low: Infinity, high: -Infinity, cone: 0 })),
+        );
+        const touched = [new Set<number>(), new Set<number>()];
+        const pairKinds = new Set<string>();
+        let maxPosition = 0,
+            maxRotation = 0,
+            firstGround = 0;
+        try {
+            const constructionError = await device.popErrorScope();
+            if (constructionError) throw new Error(constructionError.message);
+            device.pushErrorScope("validation");
+            const initial = await batch.poses();
+            let firstStep: Pose[] = [];
+            for (let step = 1; step <= STEPS; step++) {
+                const actions = new Float32Array(count * ACTION_COUNT);
+                for (let world = 0; world < count; world++)
+                    actions.set(schedule(kinds[world % kinds.length], step), world * ACTION_COUNT);
+                device.queue.writeBuffer(batch.actions, 0, actions);
+                references.forEach(({ app, entities }, k) => {
+                    applyHumanoidActions(app.world, entities, schedule(kinds[k], step));
+                    app.world.tick();
+                });
+                batch.step();
+                const gpu = await batch.poses();
+                const rows = await firstWorldContacts(device, batch);
+                for (let r = 0; r < rows.length / CONTACT_FLOATS; r++)
+                    if (rows[r * CONTACT_FLOATS + 3]) {
+                        const ground = rows[r * CONTACT_FLOATS] === 0;
+                        touched[ground ? 0 : 1].add(r);
+                        pairKinds.add(
+                            [rows[r * CONTACT_FLOATS + 4], rows[r * CONTACT_FLOATS + 5]]
+                                .map((shape) => model.shapes[shape].kind)
+                                .join("/"),
+                        );
+                    }
+                if (step === 1) firstStep = gpu;
+                const expected = references.map(({ app, entities }) => poses(app.world, entities));
+                expected.forEach((reference, k) => {
+                    model.joints.forEach((joint, j) => {
+                        const rel = qmul(
+                            conjugate(qmul(reference[joint.a].rotation, joint.frameA)),
+                            qmul(reference[joint.b].rotation, joint.frameB),
+                        );
+                        const r = reached[k][j];
+                        r.low = Math.min(r.low, twistAngle(rel));
+                        r.high = Math.max(r.high, twistAngle(rel));
+                        r.cone = Math.max(r.cone, swingAngle(rel));
+                    });
+                });
+                if (!firstGround && expected[0].some((p, b) => b > 0 && p.position[1] < 0.15))
+                    firstGround = step;
+                expect(gpu.length).toBe(count * bodies);
+                for (let world = 0; world < count; world++)
+                    for (let body = 0; body < bodies; body++) {
+                        const target = expected[world % kinds.length][body];
+                        const [position, rotation] = error(gpu[world * bodies + body], target);
+                        maxPosition = Math.max(maxPosition, position);
+                        maxRotation = Math.max(maxRotation, rotation);
+                        if (!(position <= 1e-3 && rotation <= 1e-3))
+                            throw new Error(
+                                JSON.stringify({
+                                    step,
+                                    world,
+                                    body,
+                                    position,
+                                    rotation,
+                                    gpu: gpu[world * bodies + body],
+                                    reference: target,
+                                }),
+                            );
+                    }
+            }
+            const words = await batch.lifecycle();
+            for (let world = 0; world < count; world++)
+                expect(words[world * (words.length / count) + 2]).toBe(0);
+            // Degrees short of each limit: revolute lower and upper; spherical cone, then twist.
+            const shortfall = reached.map((joints) =>
+                joints.map((r, j) => {
+                    const joint = model.joints[j];
+                    const deg = (x: number) => Math.round((x * 180) / Math.PI);
+                    const twist = [deg(r.low - joint.lower), deg(joint.upper - r.high)];
+                    return joint.kind === "revolute" ? twist : [deg(joint.cone - r.cone), ...twist];
+                }),
+            );
+            for (const joints of shortfall)
+                for (const s of joints.flat()) expect(s).toBeLessThanOrEqual(1);
+            expect(firstGround).toBeGreaterThan(0);
+            // Ground and self-contact pairs that touched in world 0.
+            expect(touched[0].size).toBeGreaterThan(4);
+            expect(touched[1].size).toBeGreaterThan(4);
+            // Capsule and sphere pairs, against each other and the ground box (kind 2).
+            expect([...pairKinds].sort()).toEqual(["0/0", "0/1", "1/1", "2/0", "2/1"]);
+            console.log(
+                JSON.stringify({
+                    worlds: count,
+                    steps: STEPS,
+                    firstGround,
+                    groundPairs: touched[0].size,
+                    selfPairs: touched[1].size,
+                    pairKinds: [...pairKinds].sort(),
+                    maxPosition,
+                    maxRotation,
+                    shortfall,
+                    adapter: references[0].app.world.gpu.adapter,
+                }),
+            );
+            batch.reset();
+            expect(await batch.poses()).toEqual(initial);
+            device.queue.writeBuffer(
+                batch.actions,
+                0,
+                Float32Array.from(
+                    { length: count * ACTION_COUNT },
+                    (_, i) =>
+                        schedule(kinds[Math.floor(i / ACTION_COUNT) % kinds.length], 1)[
+                            i % ACTION_COUNT
+                        ],
+                ),
+            );
+            batch.step();
+            expect(await batch.poses()).toEqual(firstStep);
+            const validationError = await device.popErrorScope();
+            if (validationError) throw new Error(validationError.message);
+            expect(errors).toEqual([]);
+        } finally {
+            batch.dispose();
+            device.removeEventListener("uncapturederror", onError);
+            for (const { app } of references) app.dispose();
+        }
+    });
+}

@@ -1,14 +1,23 @@
 // Derived from Box3D manifold.c, distance.c and contact_solver.c and Shallot
 // contact_wide.rs. Copyright (c) 2026 Erin Catto. MIT: ../LICENSE-BOX3D.
-export const CONTACT_FLOATS = 76;
+export const CONTACT_FLOATS = 84;
+export const SHAPE_FLOATS = 12;
+export const SHAPE_KIND = { capsule: 0, sphere: 1, box: 2 } as const;
 export const contacts = /* wgsl */ `
 struct Point {
     ra: vec4f, rb: vec4f,
     impulse: vec4f, // normal, total normal, incoming speed, lever arm
     stored: vec4f, // persisted normal impulse, feature id
 }
+struct Shape {
+    info: vec4u, // body, kind (0 capsule, 1 sphere, 2 box)
+    a: vec4f, // capsule center 1 or sphere center, radius
+    b: vec4f, // capsule center 2, sphere center or box half extents
+}
 struct Contact {
     ids: vec4u, // endpoints, color, point count
+    shapes: vec4u, // scene shape indices
+    material: vec4f, // friction, rolling resistance, restitution
     normal: vec4f, t1: vec4f, t2: vec4f,
     ca: vec4f, cb: vec4f, tm: vec4f,
     friction: vec4f, // tangent impulse xy, twist mass, twist impulse
@@ -17,6 +26,7 @@ struct Contact {
     points: array<Point,2>,
 }
 @group(0) @binding(2) var<storage,read_write> contacts: array<Contact>;
+@group(0) @binding(4) var<storage,read> shapes: array<Shape>;
 struct Clip { vertices: array<vec4f,2>, count: u32 }
 fn clipSegment(segment: Clip, normal: vec3f, offset: f32) -> Clip {
     var result: Clip;
@@ -32,7 +42,10 @@ fn clipSegment(segment: Clip, normal: vec3f, offset: f32) -> Clip {
     return result;
 }
 fn pointSegment(a: vec3f,b: vec3f,p: vec3f) -> vec3f {
-    let d=b-a; return a+clamp(dot(p-a,d)/dot(d,d),0.0,1.0)*d;
+    let d=b-a; let alpha=dot(d,p-a);
+    if alpha<=0.0 { return a; }
+    let denominator=dot(d,d); if alpha>denominator { return b; }
+    return a+(alpha/denominator)*d;
 }
 fn segmentDistance(p: vec3f,q: vec3f,r: vec3f,s: vec3f) -> mat2x3f {
     let d1=q-p; let d2=s-r; let v=p-r;
@@ -63,69 +76,119 @@ fn preparePoint(c: Contact, point: vec3f, separation: f32, feature: f32, a: Body
     p.stored=vec4f(old,feature,separation,0);
     return p;
 }
-@compute @workgroup_size(64) fn prepareContacts(@builtin(global_invocation_id) id: vec3u) {
-    let i=id.x; if i>=arrayLength(&contacts) { return; }
-    var c=contacts[i]; let old=c;
-    let a=bodies[c.ids.x]; let b=bodies[c.ids.y];
-    let b1=b.p.xyz+rotate(b.q,b.cap1.xyz-b.center.xyz);
-    let b2=b.p.xyz+rotate(b.q,b.cap2.xyz-b.center.xyz);
-    var n=vec3f(0); var count=0u;
-    var positions: array<vec3f,2>; var separations: array<f32,2>; var features: array<f32,2>;
-    if a.mass.x==0.0 {
-        // The ground hull is a box; this bounded scene reaches only its top face.
-        // Transform capsule endpoints into the box frame and clip its face's side planes.
-        let p=rotate(conjugate(a.q),b1-a.p.xyz);
-        let q=rotate(conjugate(a.q),b2-a.p.xyz);
-        let ext=a.cap1.xyz;
-        var segment=Clip(array<vec4f,2>(vec4f(p,0),vec4f(q,65537)),2u);
-        segment=clipSegment(segment,X,ext.x); segment=clipSegment(segment,-X,ext.x);
-        segment=clipSegment(segment,Z,ext.z); segment=clipSegment(segment,-Z,ext.z);
-        let cp=segment.vertices[0].xyz; let cq=segment.vertices[1].xyz;
-        if segment.count==2u && min(cp.y,cq.y)-ext.y<=b.cap1.w+0.02 {
-            n=rotate(a.q,Y); count=2u;
-            let s1=cp.y-ext.y; let s2=cq.y-ext.y;
-            positions[0]=a.p.xyz+rotate(a.q,cp-0.5*(b.cap1.w+s1)*Y);
-            positions[1]=a.p.xyz+rotate(a.q,cq-0.5*(b.cap1.w+s2)*Y);
-            separations[0]=s1-b.cap1.w; separations[1]=s2-b.cap1.w;
-            features[0]=segment.vertices[0].w; features[1]=segment.vertices[1].w;
-        }
+struct Local {
+    n: vec3f, count: u32,
+    positions: array<vec3f,2>, separations: array<f32,2>, features: array<f32,2>,
+}
+// Box3D b3CollideHullAndCapsule for a box, as this scene reaches it: the capsule over its top face.
+// Inputs and outputs are in the box's frame; the face's side planes clip the capsule segment.
+fn boxCapsule(ext: vec3f, p: vec3f, q: vec3f, r: f32) -> Local {
+    var m: Local;
+    var segment=Clip(array<vec4f,2>(vec4f(p,0),vec4f(q,65537)),2u);
+    segment=clipSegment(segment,X,ext.x); segment=clipSegment(segment,-X,ext.x);
+    segment=clipSegment(segment,Z,ext.z); segment=clipSegment(segment,-Z,ext.z);
+    let cp=segment.vertices[0].xyz; let cq=segment.vertices[1].xyz;
+    if segment.count==2u && min(cp.y,cq.y)-ext.y<=r+0.02 {
+        m.n=Y; m.count=2u;
+        let s1=cp.y-ext.y; let s2=cq.y-ext.y;
+        m.positions[0]=cp-0.5*(r+s1)*Y; m.positions[1]=cq-0.5*(r+s2)*Y;
+        m.separations[0]=s1-r; m.separations[1]=s2-r;
+        m.features[0]=segment.vertices[0].w; m.features[1]=segment.vertices[1].w;
+    }
+    return m;
+}
+// Box3D b3CollideHullAndSphere for a box: the closest box point, or the least deep face.
+fn boxSphere(ext: vec3f, c: vec3f, r: f32) -> Local {
+    var m: Local;
+    let closest=clamp(c,-ext,ext); let distance=length(c-closest);
+    if distance>r+0.02 { return m; }
+    m.count=1u;
+    if distance>100.0*1.1920929e-7 {
+        m.n=(c-closest)/distance; m.separations[0]=distance-r;
+        m.positions[0]=0.5*(closest+c-r*m.n);
     } else {
-        let a1=a.cap1.xyz;
-        let a2=a.cap2.xyz;
-        let relative=quat(conjugate(a.q),b.q);
-        let origin=rotate(conjugate(a.q),b.p.xyz-a.p.xyz)+a.center.xyz;
-        let b1=origin+rotate(relative,b.cap1.xyz-b.center.xyz);
-        let b2=origin+rotate(relative,b.cap2.xyz-b.center.xyz);
-        let result=segmentDistance(a1,a2,b1,b2);
-        let offset=result[1]-result[0]; let distance=length(offset);
-        let radius=a.cap1.w+b.cap1.w;
-        if distance<=radius+0.02 && distance>=0.00005 {
-            n=offset/distance; count=1u;
-            positions[0]=0.5*(result[0]+a.cap1.w*n+result[1]-b.cap1.w*n);
-            // SINGLE and the first endpoint both pack to feature id zero in Box3D.
-            separations[0]=distance-radius; features[0]=0.0;
-            let ea=unit(a2-a1); let eb=unit(b2-b1);
-            if dot(cross(ea,eb),cross(ea,eb))<0.0025 {
-                var segment=Clip(array<vec4f,2>(vec4f(b1,0),vec4f(b2,65537)),2u);
-                segment=clipSegment(segment,-ea,-dot(ea,a1));
-                segment=clipSegment(segment,ea,dot(ea,a2));
-                if segment.count==2u {
-                    let p=segment.vertices[0].xyz; let q=segment.vertices[1].xyz;
-                    let cp=pointSegment(a1,a2,p); let cq=pointSegment(a1,a2,q);
-                    let d1=length(p-cp); let d2=length(q-cq);
-                    if d1<=radius && d2<=radius && min(d1,d2)>=0.00005 {
-                        let n1=(p-cp)/d1; let n2=(q-cq)/d2; n=unit(n1+n2); count=2u;
-                        positions[0]=0.5*(p+a.cap1.w*n1+cp-b.cap1.w*n);
-                        positions[1]=0.5*(q+a.cap1.w*n2+cq-b.cap1.w*n);
-                        separations[0]=d1-radius; separations[1]=d2-radius;
-                        features[0]=segment.vertices[0].w; features[1]=segment.vertices[1].w;
-                    }
+        var best=-3.4028234e38; var normal=X;
+        let faces=array<vec3f,6>(X,-X,Y,-Y,Z,-Z);
+        for (var k=0u; k<6u; k++) {
+            let face=faces[k]; let s=dot(face,c)-dot(abs(face),ext);
+            if s>best { best=s; normal=face; }
+        }
+        m.n=normal; m.separations[0]=best-r; m.positions[0]=0.5*(c+c-r*normal);
+    }
+    return m;
+}
+// Box3D b3CollideSpheres and b3CollideCapsuleAndSphere: center b against segment a1-a2.
+fn segmentSphere(a1: vec3f, a2: vec3f, ra: f32, b: vec3f, rb: f32) -> Local {
+    var m: Local;
+    let closest=pointSegment(a1,a2,b); let offset=b-closest;
+    let distanceSq=dot(offset,offset); let radius=ra+rb;
+    if distanceSq>(radius+0.02)*(radius+0.02) { return m; }
+    let distance=sqrt(distanceSq); var n=Y;
+    if distance*distance>1000.0*1.17549435e-38 { n=offset/distance; }
+    m.n=n; m.count=1u; m.separations[0]=distance-radius;
+    m.positions[0]=0.5*(b-rb*n+closest+ra*n);
+    return m;
+}
+// Box3D b3CollideCapsules.
+fn capsules(a1: vec3f, a2: vec3f, ra: f32, b1: vec3f, b2: vec3f, rb: f32) -> Local {
+    var m: Local;
+    let result=segmentDistance(a1,a2,b1,b2);
+    let offset=result[1]-result[0]; let distance=length(offset);
+    let radius=ra+rb;
+    if distance<=radius+0.02 && distance>=0.00005 {
+        m.n=offset/distance; m.count=1u;
+        m.positions[0]=0.5*(result[0]+ra*m.n+result[1]-rb*m.n);
+        // SINGLE and the first endpoint both pack to feature id zero in Box3D.
+        m.separations[0]=distance-radius;
+        let ea=unit(a2-a1); let eb=unit(b2-b1);
+        if dot(cross(ea,eb),cross(ea,eb))<0.0025 {
+            var segment=Clip(array<vec4f,2>(vec4f(b1,0),vec4f(b2,65537)),2u);
+            segment=clipSegment(segment,-ea,-dot(ea,a1));
+            segment=clipSegment(segment,ea,dot(ea,a2));
+            if segment.count==2u {
+                let p=segment.vertices[0].xyz; let q=segment.vertices[1].xyz;
+                let cp=pointSegment(a1,a2,p); let cq=pointSegment(a1,a2,q);
+                let d1=length(p-cp); let d2=length(q-cq);
+                if d1<=radius && d2<=radius && min(d1,d2)>=0.00005 {
+                    let n1=(p-cp)/d1; let n2=(q-cq)/d2; m.n=unit(n1+n2); m.count=2u;
+                    m.positions[0]=0.5*(p+ra*n1+cp-rb*m.n);
+                    m.positions[1]=0.5*(q+ra*n2+cq-rb*m.n);
+                    m.separations[0]=d1-radius; m.separations[1]=d2-radius;
+                    m.features[0]=segment.vertices[0].w; m.features[1]=segment.vertices[1].w;
                 }
             }
         }
-        n=rotate(a.q,n);
-        for(var k=0u;k<count;k++) { positions[k]=a.p.xyz+rotate(a.q,positions[k]-a.center.xyz); }
     }
+    return m;
+}
+@compute @workgroup_size(64) fn prepareContacts(@builtin(global_invocation_id) id: vec3u) {
+    let i=id.x; if i>=arrayLength(&contacts) { return; }
+    var c=contacts[i]; let old=c;
+    if dynamicContacts {
+        // Box3D destroys a contact whose fat AABBs separate; it computes no manifold.
+        if (c.shapes.z&1u)==0u { return; }
+        if !fatOverlap(broadBase(i/contactsPerWorld),c.shapes.x,c.shapes.y) {
+            c.shapes.z|=4u; c.ids.w=0u; contacts[i]=c; return;
+        }
+    }
+    let a=bodies[c.ids.x]; let b=bodies[c.ids.y];
+    let sa=shapes[c.shapes.x]; let sb=shapes[c.shapes.y];
+    // Shape B in shape A's frame, which is body A's origin frame.
+    let relative=quat(conjugate(a.q),b.q);
+    let origin=rotate(conjugate(a.q),b.p.xyz-a.p.xyz)+a.center.xyz;
+    let b1=origin+rotate(relative,sb.a.xyz-b.center.xyz);
+    let b2=origin+rotate(relative,sb.b.xyz-b.center.xyz);
+    var m: Local;
+    if sa.info.y==2u {
+        if sb.info.y==0u { m=boxCapsule(sa.b.xyz,b1,b2,sb.a.w); } else { m=boxSphere(sa.b.xyz,b1,sb.a.w); }
+    } else if sb.info.y==1u {
+        m=segmentSphere(sa.a.xyz,sa.b.xyz,sa.a.w,b1,sb.a.w);
+    } else {
+        m=capsules(sa.a.xyz,sa.b.xyz,sa.a.w,b1,b2,sb.a.w);
+    }
+    let count=m.count; let n=rotate(a.q,m.n);
+    var positions: array<vec3f,2>; let separations=m.separations; let features=m.features;
+    for(var k=0u;k<count;k++) { positions[k]=a.p.xyz+rotate(a.q,m.positions[k]-a.center.xyz); }
     c.normal=vec4f(n,0); c.t1=vec4f(perpendicular(n),0); c.t2=vec4f(cross(c.t1.xyz,n),0);
     c.ca=vec4f(0); c.cb=vec4f(0); var weight=0.0;
     for(var k=0u;k<count;k++) {
@@ -137,6 +200,10 @@ fn preparePoint(c: Contact, point: vec3f, separation: f32, feature: f32, a: Body
         c.ca+=vec4f(w*p.ra.xyz,0); c.cb+=vec4f(w*p.rb.xyz,0); weight+=w;
     }
     c.ids.w=count;
+    if dynamicContacts {
+        let touching=(c.shapes.z&2u)!=0u;
+        if count>0u && !touching { c.shapes.z|=8u; } else if count==0u && touching { c.shapes.z|=16u; }
+    }
     if count==0u { c.storedF=vec4f(0); c.storedR=vec4f(0); contacts[i]=c; return; }
     c.ca/=weight; c.cb/=weight;
     for(var k=0u;k<count;k++) { c.points[k].impulse.w=length(c.points[k].ra.xyz-c.ca.xyz); }
@@ -184,8 +251,7 @@ fn solveContact(i: u32,useBias: bool) {
         c.points[k]=cp;
     }
     if !useBias {
-        let friction=sqrt(a.material.x*b.material.x);
-        let rollingResistance=max(a.material.y,b.material.y)*max(a.cap1.w,b.cap1.w);
+        let friction=c.material.x; let rollingResistance=c.material.y;
         if rollingResistance>0.0 {
             let old=c.rolling.xyz; var impulse=old-inverse(ia+ib)*(wb-wa);
             let maxImpulse=rollingResistance*total;
@@ -209,7 +275,7 @@ fn solveContact(i: u32,useBias: bool) {
 fn restituteContact(i: u32) {
     var c=contacts[i]; if c.ids.w==0u { return; }
     let a=bodies[c.ids.x]; let b=bodies[c.ids.y];
-    let restitution=max(a.material.z,b.material.z); if restitution==0.0 { return; }
+    let restitution=c.material.z; if restitution==0.0 { return; }
     let ia=inertia(a); let ib=inertia(b);
     var va=a.v.xyz; var vb=b.v.xyz; var wa=a.w.xyz; var wb=b.w.xyz;
     for(var k=0u;k<c.ids.w;k++) {

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { colorJoints } from "../src";
+import { NO_ID } from "../src/broadphase";
 import { CONTACT_FLOATS } from "../src/contacts";
 import { bones, ragdollRows } from "../src/ragdoll";
 import { JOINT_FLOATS } from "../src/scene";
@@ -30,31 +31,27 @@ test("static endpoints do not prevent disjoint dynamic bodies sharing a color", 
     ).toEqual([0, 0, 1, 1]);
 });
 
-test("ragdoll joint/contact colors own disjoint dynamic bodies and honor human.c filters", () => {
+test("ragdoll joints own disjoint dynamic bodies; contact rows honor human.c filters and enter uncolored", () => {
     const scene = ragdollRows();
     const joints = new Uint32Array(scene.joints.buffer);
     const used = new Map<number, Set<number>>();
-    const claim = (color: number, a: number, b: number) => {
-        const occupied = used.get(color) ?? new Set<number>();
-        for (const body of [a, b])
-            if (body !== 0) {
-                expect(occupied.has(body)).toBe(false);
-                occupied.add(body);
-            }
-        used.set(color, occupied);
-        expect(scene.colors.includes(color)).toBe(true);
-    };
     expect(scene.bodyCount).toBe(15);
     expect(scene.jointCount).toBe(14);
     expect(scene.contacts.length / CONTACT_FLOATS).toBe(89);
-    for (let o = 0; o < joints.length; o += JOINT_FLOATS)
-        claim(joints[o + 3], joints[o], joints[o + 1]);
+    for (let o = 0; o < joints.length; o += JOINT_FLOATS) {
+        const occupied = used.get(joints[o + 3]) ?? new Set<number>();
+        for (const body of [joints[o], joints[o + 1]]) {
+            expect(occupied.has(body)).toBe(false);
+            occupied.add(body);
+        }
+        used.set(joints[o + 3], occupied);
+        expect(scene.colors.includes(joints[o + 3])).toBe(true);
+    }
     for (let o = 0; o < scene.contacts.length; o += CONTACT_FLOATS) {
         const a = scene.contacts[o],
-            b = scene.contacts[o + 1],
-            color = scene.contacts[o + 2];
-        claim(color, a, b);
-        expect(scene.contactColors.includes(color)).toBe(true);
+            b = scene.contacts[o + 1];
+        expect(scene.contacts[o + 2]).toBe(NO_ID);
+        expect(a).toBeLessThan(b);
         if (a === 0) continue;
         expect(bones[a - 1].parent).not.toBe(b - 1);
         expect(bones[b - 1].parent).not.toBe(a - 1);

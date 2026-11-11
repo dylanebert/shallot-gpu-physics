@@ -9,7 +9,8 @@ struct Body {
     mass: vec4f, // inverse mass in x; remaining lanes reserved
     ix: vec4f, iy: vec4f, iz: vec4f,
     localX: vec4f, localY: vec4f, localZ: vec4f, center: vec4f,
-    cap1: vec4f, cap2: vec4f, material: vec4f,
+    torque: vec4f, // world N·m held over every substep of the step
+    reserved0: vec4f, reserved1: vec4f,
 }
 struct Joint {
     ids: vec4u, // endpoints, kind (0 prismatic, 1 revolute, 2 spherical, 3 filter), color
@@ -22,6 +23,7 @@ struct Joint {
     limits: vec4f, // lower twist, upper twist, cone, unused
     spring: vec4f, motor: vec4f, bounds: vec4f,
     axisZ: vec4f, swingAxis: vec4f, twistAxis: vec4f,
+    goal: vec4f, // spherical spring rotation of frame B relative to frame A
 }
 @group(0) @binding(0) var<storage, read_write> bodies: array<Body>;
 @group(0) @binding(1) var<storage, read_write> joints: array<Joint>;
@@ -59,7 +61,19 @@ fn solve2(xx: f32, xy: f32, yy: f32, b: vec2f) -> vec2f {
 fn reciprocal(x: f32) -> f32 { if x>0.0 { return 1.0/x; } return 0.0; }
 fn unit(v: vec3f) -> vec3f { let m = length(v); if m>0.0 { return v/m; } return vec3f(0); }
 fn capped(v: vec3f, cap: f32) -> vec3f { let m=length(v); if m>cap { return v*(cap/m); } return v; }
-fn twist(q: vec4f) -> f32 { let sign=select(1.0,-1.0,q.w<0.0); return 2.0*atan2(sign*q.z,sign*q.w); }
+// b3Atan2: Box3D's minimax approximation, not the platform atan2.
+fn atan2b(y: f32, x: f32) -> f32 {
+    if x==0.0 && y==0.0 { return 0.0; }
+    let ax=abs(x); let ay=abs(y); let a=min(ay,ax)/max(ay,ax);
+    let s=a*a; let c=s*a; let q=s*s;
+    var r=0.024840285*q+0.18681418; let t=-0.094097948*q-0.33213072;
+    r=r*s+t; r=r*c+a;
+    if ay>ax { r=1.57079637-r; }
+    if x<0.0 { r=3.14159274-r; }
+    if y<0.0 { r=-r; }
+    return r;
+}
+fn twist(q: vec4f) -> f32 { let sign=select(1.0,-1.0,q.w<0.0); return 2.0*atan2b(sign*q.z,sign*q.w); }
 fn limitImpulse(c: f32, speed: f32, mass: f32, old: f32, useBias: bool) -> f32 {
     var s=vec3f(0,1,0); var bias=0.0;
     if c>0.0 { bias=c/h; } else if useBias { s=softness(); bias=s.x*c; }
@@ -112,9 +126,15 @@ fn saveVelocity(i: u32, v: vec3f, w: vec3f) {
         }
     }
     if bodies[i].mass.x == 0.0 { return; }
+    bodies[i].w += vec4f(h * (inertia(bodies[i]) * bodies[i].torque.xyz), 0);
     let b = bodies[i];
     let q = quat(b.dq,b.q);
     let il = inverse(mat3x3f(b.localX.xyz,b.localY.xyz,b.localZ.xyz));
+    // b3UpdateIsotropicInertia: no gyroscopic torque within Shallot's default tolerance of 0.2.
+    let mean = (il[0].x+il[1].y+il[2].z)/3.0;
+    let d = vec3f(il[0].x,il[1].y,il[2].z)-mean;
+    let deviation = dot(d,d)+2.0*(il[1].x*il[1].x+il[2].x*il[2].x+il[2].y*il[2].y);
+    if 2.0*deviation <= 3.0*0.2*0.2*mean*mean { return; }
     let omega = rotate(conjugate(q),b.w.xyz);
     let iw = il*omega;
     let residual = h*cross(omega,iw);
@@ -205,7 +225,10 @@ fn solve(i: u32, useBias: bool) {
             let ss = soft(j.options.x,j.options.y);
             let rotationMass = inverse(isum);
             if j.ids.z == 2u {
-                let c = rotate(qa,2.0*rel.xyz);
+                // b3DeltaQuatToRotation(rel, target), negated and rotated by qa.
+                let source = select(rel,-rel,dot(rel,j.goal)<0.0);
+                let rotation = 2.0*quat(j.goal-source,conjugate(source)).xyz;
+                let c = -rotate(qa,rotation);
                 let impulse = -ss.y*(rotationMass*(wb-wa+ss.x*c))-ss.z*j.spring.xyz;
                 j.spring = vec4f(j.spring.xyz+impulse,0);
                 wa -= ia*impulse; wb += ib*impulse;
@@ -230,7 +253,7 @@ fn solve(i: u32, useBias: bool) {
             let du = limitImpulse(j.limits.y-angle,dot(wa-wb,axis.xyz),axis.w,j.bounds.y,useBias);
             j.bounds.y += du; wa += du*(ia*axis.xyz); wb -= du*(ib*axis.xyz);
             if j.ids.z == 2u {
-                let angle = 2.0*atan2(length(rel.xy),length(rel.zw));
+                let angle = 2.0*atan2b(length(rel.xy),length(rel.zw));
                 let axis = j.swingAxis;
                 let ds = limitImpulse(j.limits.z-angle,dot(wa-wb,axis.xyz),axis.w,j.bounds.z,useBias);
                 j.bounds.z += ds; wa += ds*(ia*axis.xyz); wb -= ds*(ib*axis.xyz);

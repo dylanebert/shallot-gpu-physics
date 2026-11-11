@@ -9,7 +9,7 @@ export const BODY_LAYOUT = Object.freeze({
     linearVelocity: 8,
     angularVelocity: 12,
 });
-export const JOINT_FLOATS = 88;
+export const JOINT_FLOATS = 92;
 export interface SceneRows {
     gravity: readonly [number, number, number];
     bodyCount: number;
@@ -17,8 +17,14 @@ export interface SceneRows {
     colors: number[];
     bodies: Float32Array;
     joints: Float32Array;
+    /** Contact rows, one per candidate shape pair; material lanes are float32. */
     contacts: Uint32Array;
+    /** Scene-local shape rows shared by every world. */
+    shapes: Float32Array;
     contactColors: number[];
+    /** Contacts enter colors as they touch, as Box3D's constraint graph adds them;
+     * otherwise each row keeps the color it was built with. */
+    dynamicContacts?: boolean;
 }
 /** Greedy coloring: static endpoints do not occupy a color. */
 export function colorJoints(

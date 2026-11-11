@@ -122,6 +122,7 @@ export function cartpoleRows(): SceneRows {
         joints,
         colors: [0, 1],
         contacts: new Uint32Array(0),
+        shapes: new Float32Array(0),
         contactColors: [],
     };
 }

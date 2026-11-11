@@ -1,10 +1,18 @@
+import { BROAD_HEADER, broadphase, broadStride, NO_ID } from "./broadphase";
 import { cartpoleRows } from "./cartpole";
-import { CONTACT_FLOATS, contacts } from "./contacts";
+import { CONTACT_FLOATS, contacts, SHAPE_FLOATS, SHAPE_KIND } from "./contacts";
+import { ACTION_COUNT, humanoidActionShader, humanoidRows } from "./humanoid";
 import { ragdollRows } from "./ragdoll";
-import { BODY_FLOATS, JOINT_FLOATS, readPose, type SceneRows } from "./scene";
+import { BODY_FLOATS, JOINT_FLOATS, readPose, rotate, type SceneRows } from "./scene";
 import { solver } from "./solver";
 
 export { cartpole, spawnCartpole } from "./cartpole";
+export {
+    ACTION_COUNT,
+    applyHumanoidActions,
+    humanoidModel,
+    spawnHumanoid,
+} from "./humanoid";
 export { spawnRagdoll } from "./ragdoll";
 export { BODY_LAYOUT, colorJoints } from "./scene";
 
@@ -21,6 +29,10 @@ class PhysicsBatch {
     readonly contacts: GPUBuffer;
     /** One x-force in newtons per world, held over all four substeps. */
     readonly forces: GPUBuffer;
+    private readonly shapes: GPUBuffer;
+    /** Per-world contact lifecycle state for scenes whose contacts color as they touch. */
+    protected readonly broad: GPUBuffer;
+    protected readonly broadWords: number;
     private readonly contactCount: number;
     private readonly readback: GPUBuffer;
     private readonly group: GPUBindGroup;
@@ -56,31 +68,50 @@ class PhysicsBatch {
         });
         this.contacts = device.createBuffer({
             size: contactBytes,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
         });
         this.forces = device.createBuffer({
             size: worldCount * 4,
             usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
+        this.broadWords = scene.dynamicContacts
+            ? broadStride(scene.shapes.length / SHAPE_FLOATS, this.contactCount)
+            : 0;
+        this.broad = device.createBuffer({
+            size: Math.max(16, worldCount * this.broadWords * 4),
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        this.shapes = device.createBuffer({
+            size: Math.max(16, scene.shapes.byteLength),
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        device.queue.writeBuffer(this.shapes, 0, scene.shapes);
         this.readback = device.createBuffer({
             size: bodyBytes,
             usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
         });
         const layout = device.createBindGroupLayout({
-            entries: [0, 1, 2, 3].map((binding) => ({
+            entries: [0, 1, 2, 3, 4, 5].map((binding) => ({
                 binding,
                 visibility: GPUShaderStage.COMPUTE,
-                buffer: { type: "storage" as const },
+                buffer: {
+                    type: binding === 4 ? ("read-only-storage" as const) : ("storage" as const),
+                },
             })),
         });
         this.group = device.createBindGroup({
             layout,
-            entries: [this.bodies, this.joints, this.contacts, this.forces].map(
-                (buffer, binding) => ({
-                    binding,
-                    resource: { buffer },
-                }),
-            ),
+            entries: [
+                this.bodies,
+                this.joints,
+                this.contacts,
+                this.forces,
+                this.shapes,
+                this.broad,
+            ].map((buffer, binding) => ({
+                binding,
+                resource: { buffer },
+            })),
         });
         const jointIds = new Uint32Array(scene.joints.buffer);
         const jointOrder: number[] = [];
@@ -94,6 +125,7 @@ class PhysicsBatch {
             code:
                 solver +
                 contacts +
+                broadphase +
                 `\nconst jointOrder = array<u32, ${jointOrder.length}>(${jointOrder.map((j) => `${j}u`).join(",")});`,
             label: "Box3D soft-step stages",
         });
@@ -113,6 +145,7 @@ class PhysicsBatch {
             "relaxContacts",
             "restitutionContacts",
             "storeContacts",
+            ...(scene.dynamicContacts ? ["updatePairs", "updateGraph", "finalizeShapes"] : []),
         ]) {
             const jointColored = entryPoint.endsWith("Stage");
             const contactColored = [
@@ -141,6 +174,9 @@ class PhysicsBatch {
                                 gravityZ: scene.gravity[2],
                                 bodiesPerWorld: scene.bodyCount,
                                 forceBody: scene.bodyCount === 3 ? 1 : 0,
+                                shapesPerWorld: Math.max(1, scene.shapes.length / SHAPE_FLOATS),
+                                contactsPerWorld: Math.max(1, this.contactCount),
+                                dynamicContacts: scene.dynamicContacts ? 1 : 0,
                             },
                         },
                     }),
@@ -172,6 +208,13 @@ class PhysicsBatch {
             }
         }
         this.device.queue.writeBuffer(this.forces, 0, new Float32Array(this.worldCount));
+        if (this.broadWords) {
+            const template = initialBroad(this.scene, this.broadWords);
+            const broad = new Uint32Array(this.worldCount * this.broadWords);
+            for (let world = 0; world < this.worldCount; world++)
+                broad.set(template, world * this.broadWords);
+            this.device.queue.writeBuffer(this.broad, 0, broad);
+        }
         this.device.queue.writeBuffer(this.bodies, 0, bodies);
         this.device.queue.writeBuffer(this.joints, 0, joints);
         if (contactRows.length) this.device.queue.writeBuffer(this.contacts, 0, contactRows);
@@ -203,7 +246,9 @@ class PhysicsBatch {
         };
         dispatch("prepareBodies", this.worldCount * bodyCount);
         dispatch("prepareJoints", this.worldCount * jointCount);
+        if (this.broadWords) dispatch("updatePairs", this.worldCount);
         if (this.contactCount) dispatch("prepareContacts", this.worldCount * this.contactCount);
+        if (this.broadWords) dispatch("updateGraph", this.worldCount);
         for (let substep = 0; substep < 4; substep++) {
             dispatch("velocities", this.worldCount * bodyCount);
             coloredStage("warmStage", "warmContacts");
@@ -216,6 +261,8 @@ class PhysicsBatch {
         if (this.contactCount) dispatch("storeContacts", this.worldCount * this.contactCount);
         // Joint impulses are accumulated directly in their persistent rows.
         dispatch("finalize", this.worldCount * bodyCount);
+        if (this.broadWords)
+            dispatch("finalizeShapes", (this.worldCount * this.scene.shapes.length) / SHAPE_FLOATS);
     }
 
     step(): void {
@@ -251,6 +298,8 @@ class PhysicsBatch {
         this.contacts.destroy();
         this.readback.destroy();
         this.forces.destroy();
+        this.shapes.destroy();
+        this.broad.destroy();
     }
 }
 
@@ -341,4 +390,199 @@ export class RagdollBatch extends PhysicsBatch {
     constructor(device: GPUDevice, worldCount: number) {
         super(device, worldCount, ragdollRows());
     }
+}
+
+/** Playground's HumanoidWalk model translated onto Box3D; see `spawnHumanoid`. */
+export class HumanoidBatch extends PhysicsBatch {
+    /** Device-written f32 actions per world, in humanoid.xml's actuator order, clamped to ±1
+     * and held until rewritten. Each step's motor torques come from them. */
+    readonly actions: GPUBuffer;
+    /** Device-written u32 per world; nonzero selects a world. encodeReset does not clear it. */
+    readonly resetMask: GPUBuffer;
+    private readonly actionPipeline: GPUComputePipeline;
+    private readonly actionGroup: GPUBindGroup;
+    private readonly resetPipeline: GPUComputePipeline;
+    private readonly resetGroup: GPUBindGroup;
+    private readonly template: GPUBuffer;
+
+    constructor(device: GPUDevice, worldCount: number) {
+        const scene = humanoidRows();
+        super(device, worldCount, scene);
+        const storage = (size: number) =>
+            device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        this.actions = storage(worldCount * ACTION_COUNT * 4);
+        this.resetMask = storage(worldCount * 4);
+        const broad = initialBroad(scene, this.broadWords);
+        // One world's bodies, joints, contacts and lifecycle words, in that order.
+        const sections = [scene.bodies, scene.joints, scene.contacts, broad].map(
+            (rows) => new Uint32Array(rows.buffer, rows.byteOffset, rows.length),
+        );
+        const starts = sections.map((_, k) =>
+            sections.slice(0, k).reduce((n, r) => n + r.length, 0),
+        );
+        const template = new Uint32Array(starts[3] + broad.length);
+        sections.forEach((rows, k) => {
+            template.set(rows, starts[k]);
+        });
+        this.template = storage(template.byteLength);
+        device.queue.writeBuffer(this.template, 0, template);
+        this.actionPipeline = device.createComputePipeline({
+            layout: "auto",
+            compute: {
+                module: device.createShaderModule({
+                    code: humanoidActionShader(),
+                    label: "humanoid motors",
+                }),
+                entryPoint: "applyActions",
+            },
+        });
+        this.actionGroup = device.createBindGroup({
+            layout: this.actionPipeline.getBindGroupLayout(0),
+            entries: [this.bodies, this.actions].map((buffer, binding) => ({
+                binding,
+                resource: { buffer },
+            })),
+        });
+        const { bodyCount, jointCount } = scene;
+        const contactCount = scene.contacts.length / CONTACT_FLOATS;
+        const module = device.createShaderModule({
+            label: "humanoid subset reset",
+            code: /* wgsl */ `
+@group(0) @binding(0) var<storage, read_write> bodies: array<u32>;
+@group(0) @binding(1) var<storage, read_write> joints: array<u32>;
+@group(0) @binding(2) var<storage, read_write> contacts: array<u32>;
+@group(0) @binding(3) var<storage, read_write> broad: array<u32>;
+@group(0) @binding(4) var<storage, read> mask: array<u32>;
+@group(0) @binding(5) var<storage, read> initial: array<u32>;
+@compute @workgroup_size(64) fn resetWorlds(@builtin(global_invocation_id) id: vec3u) {
+    let w = id.x;
+    if w >= arrayLength(&mask) { return; }
+    if mask[w] == 0u { return; }
+    let offset = w * ${bodyCount}u;
+    let b = w * ${bodyCount * BODY_FLOATS}u;
+    for (var i = 0u; i < ${bodyCount * BODY_FLOATS}u; i++) { bodies[b + i] = initial[i]; }
+    let j = w * ${jointCount * JOINT_FLOATS}u;
+    for (var i = 0u; i < ${jointCount * JOINT_FLOATS}u; i++) {
+        joints[j + i] = initial[${starts[1]}u + i] + select(0u, offset, i % ${JOINT_FLOATS}u < 2u);
+    }
+    let c = w * ${contactCount * CONTACT_FLOATS}u;
+    for (var i = 0u; i < ${contactCount * CONTACT_FLOATS}u; i++) {
+        contacts[c + i] = initial[${starts[2]}u + i] + select(0u, offset, i % ${CONTACT_FLOATS}u < 2u);
+    }
+    let s = w * ${this.broadWords}u;
+    for (var i = 0u; i < ${this.broadWords}u; i++) { broad[s + i] = initial[${starts[3]}u + i]; }
+}`,
+        });
+        this.resetPipeline = device.createComputePipeline({
+            layout: "auto",
+            compute: { module, entryPoint: "resetWorlds" },
+        });
+        this.resetGroup = device.createBindGroup({
+            layout: this.resetPipeline.getBindGroupLayout(0),
+            entries: [
+                this.bodies,
+                this.joints,
+                this.contacts,
+                this.broad,
+                this.resetMask,
+                this.template,
+            ].map((buffer, binding) => ({ binding, resource: { buffer } })),
+        });
+    }
+
+    /** Encode one 60 Hz step: this step's motor torques from `actions`, then the soft step. */
+    override encode(
+        encoder: GPUCommandEncoder,
+        timestamps?: (stage: string) => GPUComputePassTimestampWrites,
+    ): void {
+        const pass = encoder.beginComputePass({
+            label: "applyActions/0",
+            timestampWrites: timestamps?.("applyActions"),
+        });
+        pass.setPipeline(this.actionPipeline);
+        pass.setBindGroup(0, this.actionGroup);
+        pass.dispatchWorkgroups(Math.ceil(this.worldCount / 64));
+        pass.end();
+        super.encode(encoder, timestamps);
+    }
+
+    /** Return selected worlds to the default pose, at rest and with no contacts, without
+     * readback. Unselected worlds' rows and all actions are untouched. */
+    encodeReset(encoder: GPUCommandEncoder): void {
+        const pass = encoder.beginComputePass({ label: "humanoid subset reset" });
+        pass.setPipeline(this.resetPipeline);
+        pass.setBindGroup(0, this.resetGroup);
+        pass.dispatchWorkgroups(Math.ceil(this.worldCount / 64));
+        pass.end();
+    }
+
+    /** Per-world contact lifecycle words; word 2 is nonzero once a contact overflowed Box3D's colors. */
+    async lifecycle(): Promise<Uint32Array> {
+        const readback = this.device.createBuffer({
+            size: this.broad.size,
+            usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+        });
+        const encoder = this.device.createCommandEncoder();
+        encoder.copyBufferToBuffer(this.broad, 0, readback, 0, this.broad.size);
+        this.device.queue.submit([encoder.finish()]);
+        await readback.mapAsync(GPUMapMode.READ);
+        const words = new Uint32Array(readback.getMappedRange()).slice();
+        readback.destroy();
+        return words;
+    }
+
+    override dispose(): void {
+        super.dispose();
+        this.actions.destroy();
+        this.resetMask.destroy();
+        this.template.destroy();
+    }
+}
+
+/** One world's contact lifecycle state before its first step: Box3D's fat AABBs at shape
+ * creation, joint colors' bodies, no contacts. */
+function initialBroad(scene: SceneRows, words: number): Uint32Array {
+    const state = new Uint32Array(words);
+    const floats = new Float32Array(state.buffer);
+    const shapeCount = scene.shapes.length / SHAPE_FLOATS;
+    const contactCount = scene.contacts.length / CONTACT_FLOATS;
+    const shapeIds = new Uint32Array(scene.shapes.buffer, scene.shapes.byteOffset);
+    const jointIds = new Uint32Array(scene.joints.buffer, scene.joints.byteOffset);
+    const dynamic = (body: number) => scene.bodies[body * BODY_FLOATS + 24] > 0;
+    for (let j = 0; j < scene.jointCount; j++) {
+        const [a, b, , color] = jointIds.subarray(j * JOINT_FLOATS, j * JOINT_FLOATS + 4);
+        for (const body of [a, b]) if (dynamic(body)) state[4 + color] |= 1 << body;
+    }
+    const speculative = 0.02;
+    for (let s = 0; s < shapeCount; s++) {
+        const o = s * SHAPE_FLOATS;
+        const body = shapeIds[o] * BODY_FLOATS;
+        const p = scene.bodies.subarray(body, body + 3);
+        const q = Array.from(scene.bodies.subarray(body + 4, body + 8));
+        const center = rotate(q, scene.bodies.subarray(body + 52, body + 55));
+        const origin = [0, 1, 2].map((k) => p[k] - center[k]);
+        let lower: number[], upper: number[];
+        if (shapeIds[o + 1] === SHAPE_KIND.box) {
+            // A static box: its rotated extents, inflated by the speculative distance twice.
+            const ext = scene.shapes.subarray(o + 8, o + 11);
+            const axes = [rotate(q, [1, 0, 0]), rotate(q, [0, 1, 0]), rotate(q, [0, 0, 1])];
+            const half = [0, 1, 2].map((k) =>
+                axes.reduce((sum, axis, i) => sum + Math.abs(axis[k]) * ext[i], 0),
+            );
+            lower = origin.map((v, k) => v - half[k] - 2 * speculative);
+            upper = origin.map((v, k) => v + half[k] + 2 * speculative);
+        } else {
+            const r = scene.shapes[o + 7],
+                margin = scene.shapes[o + 11];
+            const p1 = rotate(q, scene.shapes.subarray(o + 4, o + 7)).map((v, k) => v + origin[k]);
+            const p2 = rotate(q, scene.shapes.subarray(o + 8, o + 11)).map((v, k) => v + origin[k]);
+            lower = p1.map((v, k) => Math.min(v, p2[k]) - r - speculative - margin);
+            upper = p1.map((v, k) => Math.max(v, p2[k]) + r + speculative + margin);
+        }
+        floats.set(lower, BROAD_HEADER + 8 * s);
+        floats.set(upper, BROAD_HEADER + 8 * s + 4);
+    }
+    const rows = BROAD_HEADER + 8 * shapeCount + contactCount;
+    state.fill(NO_ID, rows, rows + contactCount);
+    return state;
 }

@@ -12,7 +12,9 @@ import {
     Transform,
     type World,
 } from "@dylanebert/shallot";
-import { CONTACT_FLOATS } from "./contacts";
+import { PhysicsWorldDefinition } from "@dylanebert/shallot/standard/physics";
+import { NO_ID } from "./broadphase";
+import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "./contacts";
 import table from "./human.json";
 import { BODY_FLOATS, colorJoints, JOINT_FLOATS, rotate, type SceneRows } from "./scene";
 
@@ -43,9 +45,13 @@ const normalized = (q: Q4): Q4 => {
     return q.map((x) => f(x / length)) as Q4;
 };
 
-/** human.c at (0,2,0), over a box whose upper face is y=0.
+/** human.c at (0,2,0), over a box whose upper face is y=0. Turns off continuous collision and
+ * contact recycling, which the port does not have.
  * Returned order is ground followed by human.c's fourteen bones. */
 export function spawnRagdoll(world: World, observeContacts = false): number[] {
+    const definition = world.resource(PhysicsWorldDefinition);
+    definition.enableContinuous = false;
+    definition.contactRecycleDistance = 0;
     const ground = world.create();
     world.add(ground, Transform, { translation: [0, -1, 0] });
     world.add(ground, Body);
@@ -116,26 +122,11 @@ export function ragdollRows(): SceneRows {
     const joints = new Float32Array(jointCount * JOINT_FLOATS);
     const endpoints: [number, number][] = bones.slice(1).map((bone, i) => [bone.parent + 1, i + 2]);
     endpoints.push([7, 9]);
-    // Public ECS authoring synchronizes by component kind: Filter, Revolute,
-    // then Spherical; within a kind, ascending entity id. Match its graph colors.
-    const order = [
-        jointCount - 1,
-        ...bones.slice(1).flatMap((b, i) => (b.joint === "revolute" ? [i] : [])),
-        ...bones.slice(1).flatMap((b, i) => (b.joint === "spherical" ? [i] : [])),
-    ];
-    const assigned = colorJoints(
-        order.map((i) => endpoints[i]),
-        new Set(bones.map((_, i) => i + 1)),
-    );
-    const colors: number[] = [];
-    order.forEach((index, i) => {
-        colors[index] = assigned[i];
-    });
+    // Box3D colors joints as they are created, which public ECS authoring does in spawn order.
+    const colors = colorJoints(endpoints, new Set(bones.map((_, i) => i + 1)));
     bodies[1] = -1;
     bodies[7] = 1;
     bodies[23] = 1;
-    bodies.set([20, 1, 20, 0.25], 56);
-    bodies[64] = 0.6;
     for (let i = 0; i < bones.length; i++) {
         const bone = bones[i];
         const o = (i + 1) * BODY_FLOATS;
@@ -148,7 +139,6 @@ export function ragdollRows(): SceneRows {
         );
         bodies[o + 23] = 1;
         bodies.set(center, o + 52);
-        bodies.set([...bone.cap1, bone.radius, ...bone.cap2, 0, 0.6, 0.2, 0, 0], o + 56);
         const d = bone.cap2.map((v, k) => v - bone.cap1[k]);
         const height = Math.hypot(...d),
             r = bone.radius;
@@ -177,6 +167,7 @@ export function ragdollRows(): SceneRows {
         joints.set(normalized(bone.lfaQ!), o + 12);
         joints.set(normalized(bone.lfbQ!), o + 16);
         joints.set([1, 0.7, 5 * bone.friction, 1], o + 56);
+        joints[o + 91] = 1;
         joints.set(
             [
                 radians(bone.twistDeg![0]),
@@ -196,26 +187,28 @@ export function ragdollRows(): SceneRows {
                 if (bones[a - 1].negGroup && bones[b - 1].negGroup) continue;
                 if (a === 7 && b === 9) continue;
             }
-            // Use the higher-id capsule as primary for this scene's fixed rows;
-            // hull/capsule keeps the hull primary.
-            pairs.push(a === 0 ? [a, b] : [b, a]);
+            // Pair-key order, shape A the lower id; the ground hull is shape zero.
+            pairs.push([a, b]);
         }
-    const occupied = Array.from({ length: 23 }, () => new Set<number>());
-    endpoints.forEach(([a, b], i) => {
-        occupied[colors[i]].add(a);
-        occupied[colors[i]].add(b);
-    });
-    const contactColors = pairs.map(([a, b]) => {
-        const color =
-            a === 0 ? 22 : occupied.findIndex((used, i) => i < 20 && !used.has(a) && !used.has(b));
-        if (color < 0) throw new Error("scene requires serial overflow");
-        if (a !== 0) occupied[color].add(a);
-        occupied[color].add(b);
-        return color;
-    });
     const contacts = new Uint32Array(pairs.length * CONTACT_FLOATS);
+    const materials = new Float32Array(contacts.buffer);
+    const contactColors = Array.from({ length: 23 }, (_, i) => i);
+    // Box3D's rolling radius for a hull is a quarter of its inner radius, here 1.
+    const radius = (body: number) => (body === 0 ? 0.25 : bones[body - 1].radius);
     pairs.forEach(([a, b], i) => {
-        contacts.set([a, b, contactColors[i], 0], i * CONTACT_FLOATS);
+        contacts.set([a, b, NO_ID, 0, a, b, 0, 0], i * CONTACT_FLOATS);
+        materials.set([0.6, f(0.2 * f(Math.max(radius(a), radius(b))))], i * CONTACT_FLOATS + 8);
+    });
+    const shapes = new Float32Array(bodyCount * SHAPE_FLOATS);
+    const shapeIds = new Uint32Array(shapes.buffer);
+    shapeIds.set([0, SHAPE_KIND.box], 0);
+    shapes.set([20, 1, 20], 8);
+    bones.forEach((bone, i) => {
+        const o = (i + 1) * SHAPE_FLOATS;
+        shapeIds.set([i + 1, SHAPE_KIND.capsule], o);
+        const length = Math.hypot(...bone.cap2.map((v, k) => v - bone.cap1[k]));
+        const margin = Math.min(0.05, 0.125 * (0.5 * length + bone.radius));
+        shapes.set([...bone.cap1, bone.radius, ...bone.cap2, margin], o + 4);
     });
     return {
         gravity: [0, -10, 0],
@@ -225,6 +218,8 @@ export function ragdollRows(): SceneRows {
         joints,
         colors: [...new Set([...colors, ...contactColors])].sort((a, b) => a - b),
         contacts,
-        contactColors: [...new Set(contactColors)].sort((a, b) => a - b),
+        shapes,
+        contactColors,
+        dynamicContacts: true,
     };
 }
