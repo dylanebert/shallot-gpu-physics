@@ -57,7 +57,7 @@ type Matched = {
 };
 
 /** Upstream's result the port's world matches, or why none does. A decision ill-conditioned at this
- * state (box3d-oracle's `unstable`: ten times its margin's spread over the perturbed runs, or its local
+ * state (box3d-oracle's `unstable`: ten times its margin's spread over the randomly rounded runs, or its local
  * bound, reaches its threshold) may match with that entity's other side; if none does alone, the world's
  * continuous values are excluded for this step and its discrete state still held exactly. */
 async function match(
@@ -118,8 +118,8 @@ async function match(
                 unmatched: first.unmatched,
             };
     }
-    // Excluded only where a perturbed run took a decision's other side, and then still held to ten
-    // times the spread over every perturbed run, those that changed discretely included.
+    // Excluded only where a randomly rounded run took a decision's other side, and then still held to
+    // ten times the spread over every run, those that changed discretely included.
     const justified = first.unstable.filter((d) => d.otherSideRuns > 0);
     if (justified.length === 0) return direct;
     const bounded = check({
@@ -145,7 +145,7 @@ interface Held {
     excluded: Record<string, number>;
     excludedSteps: number;
     otherSide: number;
-    /** Decision occurrences present in only one of a baseline and a perturbed run, summed. */
+    /** Decision occurrences present in only one of a baseline and a randomly rounded run, summed. */
     unmatched: number;
     /** World-steps whose derived tolerance exceeded the floor somewhere, and the largest ratio. */
     aboveFloor: number;

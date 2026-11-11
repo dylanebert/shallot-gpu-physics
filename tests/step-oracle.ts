@@ -364,7 +364,7 @@ export class StepMismatch extends Error {}
 export const FLOOR = 1e-4;
 
 /** Upstream's spreads at a state: per scalar value, and per vector or rotation quantity (box3d-oracle's
- * `quantities`), the largest norm of a perturbed run's change or the largest perturbed angle. */
+ * `quantities`), the bound on the largest norm of a randomly rounded run's change or its largest angle. */
 export interface Spreads {
     values: Map<string, number>;
     vectors: Map<string, number>;
@@ -415,7 +415,7 @@ export function compare(
                 `${at}, tolerance ${tolerance.toExponential(2)}${fromSpread > floor ? " (derived)" : " (floor)"}`;
         }
     };
-    // A vector by its error's Euclidean norm against the largest norm of a perturbed run's change.
+    // A vector by its error's Euclidean norm against the bound on a randomly rounded run's change norm.
     const vector = (name: string, key: string, port: ArrayLike<number>, box3d: ArrayLike<number>) =>
         hold(
             name,
@@ -424,7 +424,7 @@ export function compare(
             Math.hypot(...Array.from(box3d)),
             spread.vectors.get(key) ?? 0,
         );
-    // A rotation by the angle between port and upstream against the largest perturbed angle.
+    // A rotation by the angle between port and upstream against the bound on a run's angle.
     const rotation = (
         name: string,
         key: string,
