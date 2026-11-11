@@ -8,6 +8,7 @@ import {
     type StepState,
 } from "box3d-oracle/bin/step.ts";
 import { type BatchRows, CartpoleBatch, RagdollBatch } from "../src";
+import { PhysicsBatch } from "../src/batch";
 import { cartpoleRows } from "../src/cartpole";
 import { ragdollRows } from "../src/ragdoll";
 import { BODY_FLOATS, type SceneRows } from "../src/scene";
@@ -119,7 +120,7 @@ interface Held {
 async function hold(
     rows: SceneRows,
     scene: StepScene,
-    batch: CartpoleBatch | RagdollBatch,
+    batch: PhysicsBatch,
     steps: number,
     force: (step: number, world: number) => number,
     /** For tests that perturb the port's rows after a step, before they are held. */
@@ -269,7 +270,7 @@ const perturbations: [string, string, string, string][] = [
 for (const [name, , from, to] of perturbations) {
     test(`ragdoll: ${name} goes red at the floor`, async () => {
         const { app, device: gpu } = await device();
-        const batch = new RagdollBatch(gpu, WORLDS, {
+        const batch = new PhysicsBatch(gpu, WORLDS, ragdollRows(), {
             shader: (code) => {
                 if (code.split(from).length !== 2)
                     throw new Error(`perturbation site is not unique: ${from}`);
