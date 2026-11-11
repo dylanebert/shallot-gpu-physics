@@ -35,6 +35,7 @@ const WORLDS = 4;
 const EXCLUSION_GUARD = 0.01;
 
 type Matched = {
+    unmatched: number;
     result: StepResult;
     errors: Errors;
     derived: Derived;
@@ -78,12 +79,26 @@ async function match(
     const unstable = [...new Set(first.unstable.map((d) => d.kind))];
     const direct = check(first);
     if (typeof direct !== "string")
-        return { result: first.result, ...direct, flipped: false, excluded: false, unstable };
+        return {
+            result: first.result,
+            ...direct,
+            flipped: false,
+            excluded: false,
+            unstable,
+            unmatched: first.unmatched,
+        };
     for (const decision of first.unstable) {
         const other = await oracle.stepWithSpread({ ...state, flip: [entityOf(decision)] });
         const checked = check(other);
         if (typeof checked !== "string")
-            return { result: other.result, ...checked, flipped: true, excluded: false, unstable };
+            return {
+                result: other.result,
+                ...checked,
+                flipped: true,
+                excluded: false,
+                unstable,
+                unmatched: first.unmatched,
+            };
     }
     // Excluded only where a perturbed run took a decision's other side, and then still held to ten
     // times the spread over every perturbed run, those that changed discretely included.
@@ -97,6 +112,7 @@ async function match(
         flipped: false,
         excluded: true,
         unstable: [...new Set(justified.map((d) => d.kind))],
+        unmatched: first.unmatched,
     };
 }
 
@@ -108,6 +124,8 @@ interface Held {
     excluded: Record<string, number>;
     excludedSteps: number;
     otherSide: number;
+    /** Decision occurrences present in only one of a baseline and a perturbed run, summed. */
+    unmatched: number;
     /** World-steps whose derived tolerance exceeded the floor somewhere, and the largest ratio. */
     aboveFloor: number;
     /** Compared values, and those whose derived tolerance exceeded the floor. */
@@ -133,6 +151,7 @@ async function hold(
         excluded: {},
         excludedSteps: 0,
         otherSide: 0,
+        unmatched: 0,
         aboveFloor: 0,
         values: 0,
         aboveValues: 0,
@@ -169,6 +188,7 @@ async function hold(
                         );
                 }
                 if (matched.flipped) held.otherSide++;
+                held.unmatched += matched.unmatched;
                 if (matched.derived.above) held.aboveFloor++;
                 held.values += matched.derived.values;
                 held.aboveValues += matched.derived.aboveValues;
