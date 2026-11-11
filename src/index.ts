@@ -26,6 +26,11 @@ export interface BatchRows {
 
 /** Where `encode` may stop within a step, for tests localizing a difference: after this stage of this
  * substep (0-based), and of this graph color for the colored stages if given. */
+/** For tests that perturb a stage: rewrites the soft-step WGSL before it compiles. */
+export interface BatchOptions {
+    shader?: (code: string) => string;
+}
+
 export interface StageStop {
     substep: number;
     stage: "velocities" | "warm" | "solve" | "positions" | "relax";
@@ -59,6 +64,7 @@ class PhysicsBatch {
         readonly device: GPUDevice,
         readonly worldCount: number,
         private readonly scene: SceneRows,
+        options: BatchOptions = {},
     ) {
         this.contactCount = scene.contacts.length / CONTACT_FLOATS;
         if (!Number.isSafeInteger(worldCount) || worldCount < 1)
@@ -138,11 +144,12 @@ class PhysicsBatch {
             this.colorJoints.set(color, { offset, count: jointOrder.length - offset });
         }
         const module = device.createShaderModule({
-            code:
+            code: (options.shader ?? ((code: string) => code))(
                 solver +
-                contacts +
-                broadphase +
-                `\nconst jointOrder = array<u32, ${jointOrder.length}>(${jointOrder.map((j) => `${j}u`).join(",")});`,
+                    contacts +
+                    broadphase +
+                    `\nconst jointOrder = array<u32, ${jointOrder.length}>(${jointOrder.map((j) => `${j}u`).join(",")});`,
+            ),
             label: "Box3D soft-step stages",
         });
         const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
@@ -453,8 +460,8 @@ export class CartpoleBatch extends PhysicsBatch {
 }
 
 export class RagdollBatch extends PhysicsBatch {
-    constructor(device: GPUDevice, worldCount: number) {
-        super(device, worldCount, ragdollRows());
+    constructor(device: GPUDevice, worldCount: number, options?: BatchOptions) {
+        super(device, worldCount, ragdollRows(), options);
     }
 }
 

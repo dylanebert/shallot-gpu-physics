@@ -53,10 +53,7 @@ async function match(
     state: StepState,
     oracle: StepOracle,
 ): Promise<Matched | string> {
-    const check = (
-        candidate: { result: StepResult; spread: Map<string, number> },
-        continuous = true,
-    ) => {
+    const check = (candidate: { result: StepResult; spread: Map<string, number> }) => {
         const errors: Errors = {};
         const derived: Derived = {
             above: false,
@@ -71,10 +68,9 @@ async function match(
         } catch (error) {
             return (error as Error).message;
         }
-        if (continuous)
-            for (const [name, error] of Object.entries(errors))
-                if (!(error <= 1))
-                    return `${name} is ${error} times its tolerance at ${derived.worst[name]}`;
+        for (const [name, error] of Object.entries(errors))
+            if (!(error <= 1))
+                return `${name} is ${error} times its tolerance at ${derived.worst[name]}`;
         return { errors, derived };
     };
     const first = await oracle.stepWithSpread(state);
@@ -82,22 +78,24 @@ async function match(
     const direct = check(first);
     if (typeof direct !== "string")
         return { result: first.result, ...direct, flipped: false, excluded: false, unstable };
-    if (first.unstable.length === 0) return direct;
     for (const decision of first.unstable) {
         const other = await oracle.stepWithSpread({ ...state, flip: [entityOf(decision)] });
         const checked = check(other);
         if (typeof checked !== "string")
             return { result: other.result, ...checked, flipped: true, excluded: false, unstable };
     }
-    const discrete = check(first, false);
-    if (typeof discrete === "string") return discrete;
+    // Excluded only where a perturbed run took a decision's other side, and then still held to ten
+    // times the spread over every perturbed run, those that changed discretely included.
+    const justified = first.unstable.filter((d) => d.otherSideRuns > 0);
+    if (justified.length === 0) return direct;
+    const bounded = check({ result: first.result, spread: first.spreadAll });
+    if (typeof bounded === "string") return `${direct}; excluded, ${bounded}`;
     return {
         result: first.result,
-        errors: {},
-        derived: discrete.derived,
+        ...bounded,
         flipped: false,
         excluded: true,
-        unstable,
+        unstable: [...new Set(justified.map((d) => d.kind))],
     };
 }
 
@@ -124,6 +122,8 @@ async function hold(
     batch: CartpoleBatch | RagdollBatch,
     steps: number,
     force: (step: number, world: number) => number,
+    /** For tests that perturb the port's rows after a step, before they are held. */
+    tamper?: (step: number, after: BatchRows) => void,
 ): Promise<Held> {
     const oracle = await openStepOracle(BOX3D_SHA, scene);
     const held: Held = {
@@ -151,6 +151,7 @@ async function hold(
             const states = forces.map((f, w) => portState(rows, before, w, f, previous[w]));
             batch.step();
             const after = await batch.rows();
+            tamper?.(step, after);
             for (let w = 0; w < WORLDS; w++) {
                 const matched = await match(rows, after, w, states[w], oracle);
                 if (typeof matched === "string")
@@ -210,6 +211,7 @@ test("cartpole: every world at every step of the forced schedule equals upstream
                 steps: 600,
                 worlds: WORLDS,
                 ...held,
+                aboveFloorFraction: held.aboveValues / held.values,
                 adapter: app.world.gpu.adapter,
             }),
         );
@@ -230,9 +232,87 @@ test("ragdoll: every world at every step of the fall equals upstream's step from
                 steps: 180,
                 worlds: WORLDS,
                 ...held,
+                // The named limit: where upstream's own spread exceeds the floor, a port difference
+                // inside it is legitimate and not held tighter.
+                aboveFloorFraction: held.aboveValues / held.values,
                 adapter: app.world.gpu.adapter,
             }),
         );
+    } finally {
+        batch.dispose();
+        app.dispose();
+    }
+});
+
+// The derived tolerance and exclusions must not forgive a real port difference: each perturbed port
+// stage goes red at the floor, and a gross readback error at an excluded step goes red too.
+const perturbations: [string, string, string, string][] = [
+    [
+        "joint warm start's linear impulse scaled by 0.99",
+        "solver",
+        "        p = j.linear.xyz;",
+        "        p = 0.99*j.linear.xyz;",
+    ],
+    [
+        "contact friction cap scaled by 0.99",
+        "contacts",
+        "let cap=friction*total;",
+        "let cap=0.99*friction*total;",
+    ],
+    [
+        "ground contacts' friction cap scaled by 0.99",
+        "contacts",
+        "let cap=friction*total;",
+        "let cap=select(1.0,0.99,a.mass.x==0.0)*friction*total;",
+    ],
+];
+for (const [name, , from, to] of perturbations) {
+    test(`ragdoll: ${name} goes red at the floor`, async () => {
+        const { app, device: gpu } = await device();
+        const batch = new RagdollBatch(gpu, WORLDS, {
+            shader: (code) => {
+                if (code.split(from).length !== 2)
+                    throw new Error(`perturbation site is not unique: ${from}`);
+                return code.replace(from, to);
+            },
+        });
+        try {
+            const red = await hold(ragdollRows(), ragdollScene(), batch, 180, () => 0).then(
+                () => "",
+                (error: Error) => error.message,
+            );
+            console.log(JSON.stringify({ perturbation: name, red }));
+            expect(red).toContain("(floor)");
+        } finally {
+            batch.dispose();
+            app.dispose();
+        }
+    });
+}
+
+test("ragdoll: 100 m/s on body 10 at step 157, where rolling is unstable, goes red", async () => {
+    const { app, device: gpu } = await device();
+    const batch = new RagdollBatch(gpu, WORLDS);
+    const rows = ragdollRows();
+    try {
+        const red = await hold(
+            rows,
+            ragdollScene(),
+            batch,
+            157,
+            () => 0,
+            (step, after) => {
+                if (step !== 157) return;
+                const f = new Float32Array(after.bodies.buffer);
+                for (let w = 0; w < WORLDS; w++)
+                    f[(w * rows.bodyCount + 10) * BODY_FLOATS + 8] += 100;
+            },
+        ).then(
+            () => "",
+            (error: Error) => error.message,
+        );
+        console.log(JSON.stringify({ perturbation: "100 m/s at step 157", red }));
+        expect(red).toContain("step 157");
     } finally {
         batch.dispose();
         app.dispose();
