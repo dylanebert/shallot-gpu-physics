@@ -305,7 +305,6 @@ export const swingAngle = (q: readonly number[]) =>
     2 * Math.atan2(Math.hypot(q[0], q[1]), Math.hypot(q[2], q[3]));
 
 type M3 = number[][];
-const outer = (a: V3): M3 => a.map((x) => a.map((y) => x * y));
 const madd = (a: M3, b: M3, s = 1): M3 => a.map((row, i) => row.map((x, j) => x + s * b[i][j]));
 const eye = (s: number): M3 => [0, 1, 2].map((i) => [0, 1, 2].map((j) => (i === j ? s : 0)));
 function invert(m: M3): M3 {
@@ -340,24 +339,149 @@ const mjQuat = (q?: Q4): Q4 => {
     return [q[1] / length, q[2] / length, q[3] / length, q[0] / length];
 };
 
-/** Box3D capsule and sphere mass properties (b3ComputeCapsuleMass, b3ComputeSphereMass),
- * equal to MuJoCo's for its geom density. */
-function geomMass(g: Geom): { mass: number; center: V3; inertia: M3 } {
-    const r = g.radius;
-    const sphere = DENSITY * (4 / 3) * Math.PI * r ** 3;
-    if (!g.to) return { mass: sphere, center: g.from, inertia: eye(0.4 * sphere * r * r) };
-    const d = sub(g.to, g.from),
-        h = Math.hypot(...d);
-    const cylinder = DENSITY * Math.PI * r * r * h;
-    const transverse =
-        (cylinder * (3 * r * r + h * h)) / 12 +
-        0.4 * sphere * r * r +
-        0.125 * sphere * (3 * r + 2 * h) * h;
-    const axial = 0.5 * cylinder * r * r + 0.4 * sphere * r * r;
+const r32 = Math.fround;
+type F3 = [number, number, number];
+/** Column-major 3x3, as b3Matrix3. */
+type C3 = [F3, F3, F3];
+const add32 = (a: F3, b: F3): F3 => [r32(a[0] + b[0]), r32(a[1] + b[1]), r32(a[2] + b[2])];
+const mulSV32 = (s: number, a: F3): F3 => [r32(s * a[0]), r32(s * a[1]), r32(s * a[2])];
+const mulAdd32 = (a: F3, s: number, b: F3): F3 => [
+    r32(a[0] + r32(s * b[0])),
+    r32(a[1] + r32(s * b[1])),
+    r32(a[2] + r32(s * b[2])),
+];
+const dot32 = (a: F3, b: F3) => r32(r32(r32(a[0] * b[0]) + r32(a[1] * b[1])) + r32(a[2] * b[2]));
+const cross32 = (a: F3, b: F3): F3 => [
+    r32(r32(a[1] * b[2]) - r32(a[2] * b[1])),
+    r32(r32(a[2] * b[0]) - r32(a[0] * b[2])),
+    r32(r32(a[0] * b[1]) - r32(a[1] * b[0])),
+];
+const diag32 = (x: number, y: number, z: number): C3 => [
+    [x, 0, 0],
+    [0, y, 0],
+    [0, 0, z],
+];
+const addMM32 = (a: C3, b: C3): C3 => [add32(a[0], b[0]), add32(a[1], b[1]), add32(a[2], b[2])];
+const mulMV32 = (m: C3, a: F3): F3 =>
+    [0, 1, 2].map((k) =>
+        r32(r32(r32(m[0][k] * a[0]) + r32(m[1][k] * a[1])) + r32(m[2][k] * a[2])),
+    ) as F3;
+const mulMM32 = (a: C3, b: C3): C3 => [mulMV32(a, b[0]), mulMV32(a, b[1]), mulMV32(a, b[2])];
+const transpose32 = (m: C3): C3 => [
+    [m[0][0], m[1][0], m[2][0]],
+    [m[0][1], m[1][1], m[2][1]],
+    [m[0][2], m[1][2], m[2][2]],
+];
+/** b3RotateVector in float32. */
+function rotate32(q: readonly number[], v: F3): F3 {
+    const qv: F3 = [q[0], q[1], q[2]];
+    const t2 = mulAdd32(cross32(qv, v), q[3], v);
+    return mulAdd32(v, 2, cross32(qv, t2));
+}
+/** b3MakeMatrixFromQuat. */
+function matrix32(q: readonly number[]): C3 {
+    const [x, y, z, w] = q;
+    const [xx, yy, zz] = [r32(x * x), r32(y * y), r32(z * z)];
+    const [xy, xz, xw] = [r32(x * y), r32(x * z), r32(x * w)];
+    const [yz, yw, zw] = [r32(y * z), r32(y * w), r32(z * w)];
+    return [
+        [r32(1 - r32(2 * r32(yy + zz))), r32(2 * r32(xy + zw)), r32(2 * r32(xz - yw))],
+        [r32(2 * r32(xy - zw)), r32(1 - r32(2 * r32(xx + zz))), r32(2 * r32(yz + xw))],
+        [r32(2 * r32(xz + yw)), r32(2 * r32(yz - xw)), r32(1 - r32(2 * r32(xx + yy)))],
+    ];
+}
+/** B3_PI as Box3D's float literal rounds it. */
+const PI32 = r32(Math.PI);
+/** b3ComputeCapsuleMass and b3ComputeSphereMass in float32, in Box3D's operation order. */
+function geomMass32(g: Geom): { mass: number; center: F3; inertia: C3 } {
+    const r = r32(g.radius);
+    const c1 = g.from.map(r32) as F3;
+    const sphereMass = r32(r32(r32(r32(r32(r32(4 / 3) * PI32) * r) * r) * r) * DENSITY);
+    if (!g.to) {
+        const i = r32(r32(r32(0.4 * sphereMass) * r) * r);
+        return { mass: sphereMass, center: c1, inertia: diag32(i, i, i) };
+    }
+    const c2 = g.to.map(r32) as F3;
+    const d: F3 = [r32(c2[0] - c1[0]), r32(c2[1] - c1[1]), r32(c2[2] - c1[2])];
+    const h = r32(Math.sqrt(dot32(d, d)));
+    const cylinderMass = r32(r32(r32(r32(PI32 * r) * r) * h) * DENSITY);
+    const ixx = r32(r32(cylinderMass * r32(r32(r32(3 * r) * r) + r32(h * h))) / 12);
+    const iyy = r32(r32(r32(0.5 * cylinderMass) * r) * r);
+    const is = r32(r32(r32(0.4 * sphereMass) * r) * r);
+    const inertia = addMM32(diag32(ixx, iyy, ixx), diag32(is, is, is));
+    const steiner = r32(r32(r32(0.125 * sphereMass) * r32(r32(3 * r) + r32(2 * h))) * h);
+    inertia[0][0] = r32(inertia[0][0] + steiner);
+    inertia[2][2] = r32(inertia[2][2] + steiner);
+    let rotation: C3 = diag32(1, 1, 1);
+    if (r32(h * h) > 1000 * 1.17549435e-38) {
+        const ls = dot32(d, d);
+        const s = ls > 1000 * 1.17549435e-38 ? r32(1 / r32(Math.sqrt(ls))) : 0;
+        const direction = mulSV32(s, d);
+        // b3ComputeQuatBetweenUnitVectors(y, direction), normalized at the end.
+        const y: F3 = [0, 1, 0];
+        const m: F3 = [0, 1, 2].map((k) => r32(r32(0.5 * y[k]) + r32(0.5 * direction[k]))) as F3;
+        const tolerance = r32(100 * 1.1920929e-7);
+        let q: number[];
+        if (dot32(m, m) > r32(tolerance * tolerance)) q = [...cross32(y, m), dot32(y, m)];
+        else q = [0, y[2], -y[1], 0];
+        const lq = r32(
+            r32(r32(r32(q[0] * q[0]) + r32(q[1] * q[1])) + r32(q[2] * q[2])) + r32(q[3] * q[3]),
+        );
+        const sq = lq > 1000 * 1.17549435e-38 ? r32(1 / r32(Math.sqrt(lq))) : 0;
+        rotation = matrix32(q.map((x) => r32(sq * x)));
+    }
     return {
-        mass: cylinder + sphere,
-        center: scale(add(g.from, g.to), 0.5),
-        inertia: madd(eye(transverse), outer(unit(d)), axial - transverse),
+        mass: r32(sphereMass + cylinderMass),
+        center: mulSV32(0.5, add32(c1, c2)),
+        inertia: mulMM32(rotation, mulMM32(inertia, transpose32(rotation))),
+    };
+}
+/** b3UpdateBodyMassData in float32: shapes in Box3D's body list order, newest first. */
+function box3dMass(geoms: readonly Geom[]) {
+    const masses = geoms.map(geomMass32).reverse();
+    let mass = 0;
+    let center: F3 = [0, 0, 0];
+    for (const m of masses) {
+        mass = r32(mass + m.mass);
+        center = mulAdd32(center, m.mass, m.center);
+    }
+    const invMass = r32(1 / mass);
+    center = mulSV32(invMass, center);
+    let inertia = diag32(0, 0, 0);
+    for (const m of masses) {
+        const [x, y, z] = [0, 1, 2].map((k) => r32(center[k] - m.center[k]));
+        const ixy = r32(r32(-m.mass * x) * y),
+            ixz = r32(r32(-m.mass * x) * z),
+            iyz = r32(r32(-m.mass * y) * z);
+        const steiner: C3 = [
+            [r32(m.mass * r32(r32(y * y) + r32(z * z))), ixy, ixz],
+            [ixy, r32(m.mass * r32(r32(x * x) + r32(z * z))), iyz],
+            [ixz, iyz, r32(m.mass * r32(r32(x * x) + r32(y * y)))],
+        ];
+        inertia = addMM32(inertia, addMM32(m.inertia, steiner));
+    }
+    // b3InvertT: columns are the cofactor rows over the determinant.
+    const det = dot32(inertia[0], cross32(inertia[1], inertia[2]));
+    const invDet = r32(1 / det);
+    const columns: C3 = [
+        mulSV32(invDet, cross32(inertia[1], inertia[2])),
+        mulSV32(invDet, cross32(inertia[2], inertia[0])),
+        mulSV32(invDet, cross32(inertia[0], inertia[1])),
+    ];
+    return {
+        mass,
+        center,
+        // Box3D's stored local inertia, i00, i01, i02, i11, i12, i22.
+        inertia: [
+            inertia[0][0],
+            inertia[1][0],
+            inertia[2][0],
+            inertia[1][1],
+            inertia[2][1],
+            inertia[2][2],
+        ],
+        // Row-major, as the model's matrices: entry [row][col] is column col's row.
+        inverseInertia: [0, 1, 2].map((row) => [0, 1, 2].map((col) => columns[col][row])),
     };
 }
 
@@ -368,6 +492,8 @@ export interface HumanoidBody {
     center: V3;
     /** Inverse inertia about the center, body frame. */
     inverseInertia: M3;
+    /** Box3D's stored local inertia: i00, i01, i02, i11, i12, i22. */
+    inertia: number[];
 }
 export interface HumanoidJoint {
     kind: "revolute" | "spherical";
@@ -429,30 +555,18 @@ export function humanoidModel() {
             mass: 0,
             center: [0, 0, 0],
             inverseInertia: eye(0),
+            inertia: [],
         },
     ];
     parts.forEach((part, i) => {
-        const masses = part.geoms.map(geomMass);
-        const mass = masses.reduce((s, m) => s + m.mass, 0);
-        const center = scale(
-            masses.reduce((s, m) => add(s, scale(m.center, m.mass)), [0, 0, 0] as V3),
-            1 / mass,
-        );
-        let inertia = eye(0);
-        for (const m of masses) {
-            const r = sub(m.center, center);
-            inertia = madd(
-                madd(madd(inertia, m.inertia), eye(m.mass * dot(r, r))),
-                outer(r),
-                -m.mass,
-            );
-        }
+        const { mass, center, inverseInertia, inertia } = box3dMass(part.geoms);
         bodies.push({
             position: rotate(UP, worldPoses[i].position),
             rotation: qmul(UP, worldPoses[i].rotation),
             mass,
             center,
-            inverseInertia: invert(inertia),
+            inverseInertia,
+            inertia,
         });
     });
     const worldInverseInertia = (body: number) =>
@@ -819,10 +933,9 @@ export function humanoidRows(): SceneRows {
     const bodies = new Float32Array(bodyCount * BODY_FLOATS);
     model.bodies.forEach((body, i) => {
         const o = i * BODY_FLOATS;
-        bodies.set(
-            [...add(body.position, rotate(body.rotation, body.center)), 0, ...body.rotation],
-            o,
-        );
+        // b3TransformWorldPoint of the center from the authored float32 pose, as Box3D places it.
+        const r = rotate32(body.rotation.map(r32), body.center as F3);
+        bodies.set([...body.position.map((p, k) => r32(r32(p) + r[k])), 0, ...body.rotation], o);
         bodies[o + 23] = 1;
         bodies[o + 24] = body.mass > 0 ? 1 / body.mass : 0;
         for (let col = 0; col < 3; col++)
