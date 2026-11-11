@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { nextState, type StepScene } from "box3d-oracle/bin/step.ts";
+import { entityOf, nextState, type StepScene } from "box3d-oracle/bin/step.ts";
 import {
     BOX3D_SHA,
     cartpoleScene,
@@ -30,6 +30,21 @@ for (const [name, scene, steps] of [
                 expect(native.at(-1)!.contacts.some((c) => c.touching && c.shapeA === 0)).toBe(
                     true,
                 );
+            // Sentinel: each joint limit reported ill-conditioned changes upstream's step when flipped.
+            for (const kind of ["revolute-lower", "twist-lower"]) {
+                const step = native.findIndex(
+                    (r, k) => k > 0 && r.illConditioned.some((d) => d.kind === kind),
+                );
+                if (step < 0) continue;
+                const decision = native[step].illConditioned.find((d) => d.kind === kind)!;
+                const flipped = await oracle.step({
+                    ...nextState(native[step - 1]),
+                    flip: [entityOf(decision)],
+                });
+                const changed =
+                    JSON.stringify(flipped.bodies) !== JSON.stringify(native[step].bodies);
+                expect({ kind, changed }).toEqual({ kind, changed: true });
+            }
         } finally {
             oracle.close();
         }

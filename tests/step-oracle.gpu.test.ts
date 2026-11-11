@@ -1,6 +1,13 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
 import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
-import type { StepOracle, StepResult, StepScene, StepState } from "box3d-oracle/bin/step.ts";
+import {
+    type Entity,
+    entityOf,
+    type StepOracle,
+    type StepResult,
+    type StepScene,
+    type StepState,
+} from "box3d-oracle/bin/step.ts";
 import { type BatchRows, CartpoleBatch, RagdollBatch } from "../src";
 import { cartpoleRows } from "../src/cartpole";
 import { ragdollRows } from "../src/ragdoll";
@@ -48,8 +55,9 @@ async function match(
     };
     const direct = check(result);
     if (typeof direct !== "string") return { result, errors: direct, flipped: false };
-    const contacts = [...new Set(result.illConditioned.map((d) => d.contact))];
-    for (const flip of [...contacts.map((c) => [c]), ...(contacts.length > 1 ? [contacts] : [])]) {
+    const keys = [...new Set(result.illConditioned.map((d) => JSON.stringify(entityOf(d))))];
+    const entities: Entity[] = keys.map((key) => JSON.parse(key));
+    for (const flip of [...entities.map((e) => [e]), ...(entities.length > 1 ? [entities] : [])]) {
         const other = await oracle.step({ ...state, flip });
         const errors = check(other);
         if (typeof errors !== "string") return { result: other, errors, flipped: true };
@@ -63,11 +71,12 @@ async function hold(
     batch: CartpoleBatch | RagdollBatch,
     steps: number,
     force: (step: number, world: number) => number,
-): Promise<{ errors: Errors; illConditioned: number; otherSide: number }> {
+): Promise<{ errors: Errors; reported: Record<string, number>; otherSide: number }> {
     const oracle = await openStepOracle(BOX3D_SHA, scene);
     const errors: Errors = {};
-    let illConditioned = 0,
-        otherSide = 0;
+    // World-steps with an ill-conditioned decision, per branch.
+    const reported: Record<string, number> = {};
+    let otherSide = 0;
     try {
         compareMass(rows, oracle, errors);
         expect(errors["body mass"]).toBeLessThanOrEqual(TOLERANCE);
@@ -83,7 +92,8 @@ async function hold(
             const after = await batch.rows();
             const upstream = await Promise.all(results);
             for (let w = 0; w < WORLDS; w++) {
-                if (upstream[w].illConditioned.length) illConditioned++;
+                for (const kind of new Set(upstream[w].illConditioned.map((d) => d.kind)))
+                    reported[kind] = (reported[kind] ?? 0) + 1;
                 const matched = await match(rows, after, w, states[w], upstream[w], oracle);
                 if (typeof matched === "string")
                     throw new Error(`step ${step}, world ${w}: ${matched}`);
@@ -96,7 +106,7 @@ async function hold(
     } finally {
         oracle.close();
     }
-    return { errors, illConditioned, otherSide };
+    return { errors, reported, otherSide };
 }
 
 async function device() {
