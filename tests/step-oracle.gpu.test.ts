@@ -3,10 +3,12 @@ import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
 import {
     entityOf,
     familyQuantile,
+    type Spread,
     type StepOracle,
     type StepResult,
     type StepScene,
     type StepState,
+    type Unstable,
 } from "box3d-oracle/bin/step.ts";
 import { ACTION_COUNT, type BatchRows, CartpoleBatch, HumanoidBatch, RagdollBatch } from "../src";
 import { PhysicsBatch } from "../src/batch";
@@ -28,11 +30,13 @@ import {
     cartpoleScene,
     compare,
     compareMass,
+    compareResults,
     type Derived,
     type Errors,
     FLOOR,
     humanoidScene,
     openStepOracle,
+    portResult,
     portState,
     quantitiesPerStep,
     ragdollScene,
@@ -42,7 +46,10 @@ import {
 // `bun run test` holds each scene over a short schedule; `bun run qualify-oracle` (QUALIFY_ORACLE=1)
 // over its full one with every probe, about an hour under the 299-run spread, its printed JSON
 // recorded in the commit that changes the port, the oracle or the statistics. Each schedule has its
-// own N and k. Building the step lane fetches official Box3D once into box3d-oracle's cache.
+// own N and k. qualify-oracle also runs the null run: at every world-step an independent randomly
+// rounded step (box3d-oracle's independentRun, seeded outside the bounds' runs) is held in the port's
+// place, and its reds, false reds on rounding alone, are counted, not failed: box3d-oracle's bounds
+// guarantee per quantity, not over a schedule, so this measures what they cannot promise. Building the step lane fetches official Box3D once into box3d-oracle's cache.
 const QUALIFY = process.env.QUALIFY_ORACLE === "1";
 const schedule = (short: number, full: number) => (QUALIFY ? full : short);
 setDefaultTimeout(QUALIFY ? 7_200_000 : 600_000);
@@ -67,12 +74,35 @@ type Matched = {
  * state (box3d-oracle's `unstable`: its margin's tolerance at k over the randomly rounded runs, or its
  * local bound, reaches its threshold) may match with that entity's other side; if none does alone, the world's
  * continuous values are excluded for this step and its discrete state still held exactly. */
+/** A world-step's upstream spreads, the flipped ones computed once on demand and shared between the
+ * port and the null run. */
+interface Upstream {
+    state: StepState;
+    first: Spread;
+    flipped: (decision: Unstable) => Promise<Spread>;
+}
+
+function upstream(oracle: StepOracle, state: StepState, first: Spread, k: number): Upstream {
+    const cache = new Map<string, Promise<Spread>>();
+    return {
+        state,
+        first,
+        flipped: (decision) => {
+            const key = `${decision.kind} ${decision.id}`;
+            let other = cache.get(key);
+            if (!other)
+                cache.set(
+                    key,
+                    (other = oracle.stepWithSpread({ ...state, flip: [entityOf(decision)] }, k)),
+                );
+            return other;
+        },
+    };
+}
+
 async function match(
-    rows: SceneRows,
-    after: BatchRows,
-    world: number,
-    state: StepState,
-    oracle: StepOracle,
+    compareTo: (result: StepResult, errors: Errors, spread: Spreads, derived: Derived) => void,
+    { first, flipped }: Upstream,
     k: number,
 ): Promise<Matched | string> {
     const check = (candidate: { result: StepResult; spread: Spreads }) => {
@@ -90,7 +120,7 @@ async function match(
             worst: {},
         };
         try {
-            compare(rows, after, world, candidate.result, errors, candidate.spread, derived);
+            compareTo(candidate.result, errors, candidate.spread, derived);
         } catch (error) {
             return (error as Error).message;
         }
@@ -99,7 +129,6 @@ async function match(
                 return `${name} is ${error} times its tolerance at ${derived.worst[name]}`;
         return { errors, derived };
     };
-    const first = await oracle.stepWithSpread(state, k);
     const unstable = [...new Set(first.unstable.map((d) => d.kind))];
     const direct = check({
         result: first.result,
@@ -115,7 +144,7 @@ async function match(
             unmatched: first.unmatched,
         };
     for (const decision of first.unstable) {
-        const other = await oracle.stepWithSpread({ ...state, flip: [entityOf(decision)] }, k);
+        const other = await flipped(decision);
         const checked = check({ result: other.result, spread: { bounds: other.kept, k } });
         if (typeof checked !== "string")
             return {
@@ -170,6 +199,15 @@ interface Held {
     /** The schedule's N (quantitiesPerStep times steps and worlds) and its Bonferroni quantile. */
     quantities: number;
     k: number;
+    /** The null run's world-steps, reds (the first 20 named), exclusions, flips and largest errors. */
+    null: {
+        worldSteps: number;
+        reds: number;
+        at: string[];
+        excluded: number;
+        flipped: number;
+        errors: Errors;
+    };
     maxRatio: number;
     where: string;
 }
@@ -185,6 +223,8 @@ async function hold(
     /** Before a step's state is read: the humanoid writes its actions and encodes its motors, so
      * the rows carry the torques the step applies. */
     prepare?: (step: number) => void,
+    /** Also hold an independent randomly rounded run in the port's place at every world-step. */
+    nullRun = false,
 ): Promise<Held> {
     const oracle = await openStepOracle(BOX3D_SHA, scene);
     const held: Held = {
@@ -203,6 +243,7 @@ async function hold(
         aboveRejected: 0,
         quantities: 0,
         k: 0,
+        null: { worldSteps: 0, reds: 0, at: [], excluded: 0, flipped: 0, errors: {} },
         maxRatio: 1,
         where: "",
     };
@@ -226,7 +267,39 @@ async function hold(
             const after = await batch.rows();
             tamper?.(step, after);
             for (let w = 0; w < WORLDS; w++) {
-                const matched = await match(rows, after, w, states[w], oracle, held.k);
+                const [first, stand] = await Promise.all([
+                    oracle.stepWithSpread(states[w], held.k),
+                    nullRun ? oracle.independentRun(states[w]) : undefined,
+                ]);
+                const up = upstream(oracle, states[w], first, held.k);
+                const matched = await match(
+                    (result, errors, spread, derived) =>
+                        compare(rows, after, w, result, errors, spread, derived),
+                    up,
+                    held.k,
+                );
+                // The null run: an independent randomly rounded step standing in for the port, held
+                // as the port is. A red here is one the oracle raises on upstream's rounding alone.
+                if (stand) {
+                    const { meta } = portResult(rows, after, w);
+                    const nulled = await match(
+                        (result, errors, spread, derived) =>
+                            compareResults(meta, stand, result, errors, spread, derived),
+                        up,
+                        held.k,
+                    );
+                    held.null.worldSteps++;
+                    if (typeof nulled === "string") {
+                        held.null.reds++;
+                        if (held.null.at.length < 20)
+                            held.null.at.push(`step ${step}, world ${w}: ${nulled}`);
+                    } else {
+                        if (nulled.excluded) held.null.excluded++;
+                        if (nulled.flipped) held.null.flipped++;
+                        for (const [name, error] of Object.entries(nulled.errors))
+                            held.null.errors[name] = Math.max(held.null.errors[name] ?? 0, error);
+                    }
+                }
                 if (typeof matched === "string")
                     throw new Error(`step ${step}, world ${w}: ${matched}`);
                 for (const kind of matched.unstable)
@@ -282,6 +355,9 @@ test("cartpole: every world at every step of the forced schedule equals upstream
             batch,
             schedule(60, 600),
             (step, w) => (step <= 150 ? 10 : -10) * (w % 2 === 0 ? 1 : -1),
+            undefined,
+            undefined,
+            QUALIFY,
         );
         console.log(
             JSON.stringify({
@@ -303,7 +379,16 @@ test("ragdoll: every world at every step of the fall equals upstream's step from
     const { app, device: gpu } = await device();
     const batch = new RagdollBatch(gpu, WORLDS);
     try {
-        const held = await hold(ragdollRows(), ragdollScene(), batch, schedule(30, 180), () => 0);
+        const held = await hold(
+            ragdollRows(),
+            ragdollScene(),
+            batch,
+            schedule(30, 180),
+            () => 0,
+            undefined,
+            undefined,
+            QUALIFY,
+        );
         console.log(
             JSON.stringify({
                 scene: "ragdoll",
@@ -329,8 +414,6 @@ const humanoidActions = (step: number, world: number) =>
         (Math.floor((step - 1) / 20) + (world % 2 === 0 ? 0 : 3 + m)) % 2 === 0 ? 1 : -1,
     );
 
-// The full hold stays a todo until the unit's stage 5 promotes it; qualify-oracle runs it with --todo.
-// Under the 299-run spread it holds (box3d-oracle c5a97e6, 0d014c0's message).
 async function holdHumanoid(steps: number) {
     const { app, device: gpu } = await device();
     const batch = new HumanoidBatch(gpu, WORLDS);
@@ -396,6 +479,7 @@ async function holdHumanoid(steps: number) {
                 batch.encodeActions(encoder);
                 gpu.queue.submit([encoder.finish()]);
             },
+            QUALIFY,
         );
         // Degrees short of each limit, negative once past it; a lock's band is the default pose's
         // twist ±1 degree, from its spring target.
@@ -438,12 +522,8 @@ async function holdHumanoid(steps: number) {
     }
 }
 
-if (QUALIFY)
-    test.todo("humanoid: every world at every step of 1500 torque-driven steps equals upstream's step from the port's state", () =>
-        holdHumanoid(1500));
-else
-    test("humanoid: every world at every step of 30 torque-driven steps equals upstream's step from the port's state", () =>
-        holdHumanoid(30));
+test(`humanoid: every world at every step of ${schedule(30, 1500)} torque-driven steps equals upstream's step from the port's state`, () =>
+    holdHumanoid(schedule(30, 1500)));
 
 // The derived tolerance and exclusions must not forgive a real port difference: each perturbed port
 // stage goes red at the floor, and a gross readback error at an excluded step goes red too.

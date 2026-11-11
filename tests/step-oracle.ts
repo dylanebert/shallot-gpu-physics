@@ -404,6 +404,118 @@ export interface Derived {
     worst: Record<string, string>;
 }
 
+/** What `compareResults` reads of a world beyond its results: which bodies are dynamic (static ones
+ * are not compared), its joints' kinds, and whether it carries contact lifecycle state. */
+export interface WorldMeta {
+    dynamic: boolean[];
+    jointKinds: (typeof JOINT_KINDS)[number][];
+    dynamicContacts: boolean;
+}
+
+/** One world's rows after a step as a step result, as compare reads them: every live contact, by id,
+ * with its manifold, its point count zero unless touching. Body origins are not compared. */
+export function portResult(
+    scene: SceneRows,
+    rows: BatchRows,
+    world: number,
+): { meta: WorldMeta; result: StepResult } {
+    const r = worldRows(scene, rows, world);
+    const v3 = (a: ArrayLike<number>, o: number): V3 => [a[o], a[o + 1], a[o + 2]];
+    const bodies = Array.from({ length: scene.bodyCount }, (_, i) => {
+        const o = i * BODY_FLOATS;
+        const b = r.bodies;
+        return {
+            origin: [0, 0, 0] as V3,
+            center: v3(b, o),
+            rotation: [b[o + 4], b[o + 5], b[o + 6], b[o + 7]] as [number, number, number, number],
+            linearVelocity: v3(b, o + 8),
+            angularVelocity: v3(b, o + 12),
+        };
+    });
+    const joints = Array.from({ length: scene.jointCount }, (_, j) => {
+        const o = j * JOINT_FLOATS;
+        return {
+            color: r.joints[o + 3],
+            impulses: JOINT_LANES[r.joints[o + 2]].map((lane) =>
+                lane < 0 ? 0 : r.jointFloats[o + lane],
+            ),
+        };
+    });
+    const meta: WorldMeta = {
+        dynamic: bodies.map((_, i) => r.bodies[i * BODY_FLOATS + 24] !== 0),
+        jointKinds: joints.map((_, j) => JOINT_KINDS[r.joints[j * JOINT_FLOATS + 2]]),
+        dynamicContacts: scene.dynamicContacts === true,
+    };
+    const result: StepResult = {
+        bodies,
+        joints,
+        fatAabbs: [],
+        pool: { next: 0, free: [] },
+        contacts: [],
+        illConditioned: [],
+        near: [],
+        decisions: [],
+    };
+    if (!scene.dynamicContacts) return { meta, result };
+    const stack = BROAD_HEADER + 8 * r.shapeCount;
+    result.pool = {
+        next: r.broad[0],
+        free: Array.from(r.broad.subarray(stack, stack + r.broad[1])),
+    };
+    result.fatAabbs = Array.from({ length: r.shapeCount }, (_, s) => {
+        const o = BROAD_HEADER + 8 * s;
+        return { lower: v3(r.broadFloats, o), upper: v3(r.broadFloats, o + 4) };
+    });
+    result.contacts = liveContacts(r).map((c) => {
+        const o = c * CONTACT_FLOATS;
+        const w = r.contacts,
+            x = r.contactFloats;
+        const touching = (w[o + 6] & 2) !== 0;
+        return {
+            id: w[o + 7],
+            shapeA: w[o + 4],
+            shapeB: w[o + 5],
+            touching,
+            color: w[o + 2] === NONE ? -1 : w[o + 2],
+            cache: [],
+            manifold: {
+                normal: v3(x, o + 12),
+                points: Array.from({ length: touching ? w[o + 3] : 0 }, (_, k) => {
+                    const po = o + 52 + 16 * k;
+                    return {
+                        featureId: x[po + 13],
+                        anchorA: v3(x, po),
+                        anchorB: v3(x, po + 4),
+                        separation: x[po + 14],
+                        normalImpulse: x[po + 12],
+                        totalNormalImpulse: x[po + 9],
+                    };
+                }),
+                frictionImpulse: v3(x, o + 44),
+                twistImpulse: x[o + 47],
+                rollingImpulse: v3(x, o + 48),
+                friction: x[o + 8],
+                restitution: x[o + 10],
+                rollingResistance: x[o + 9],
+            },
+        };
+    });
+    return { meta, result };
+}
+
+const emptyDerived = (): Derived => ({
+    above: false,
+    ratio: 1,
+    where: "",
+    values: 0,
+    aboveValues: 0,
+    tested: 0,
+    rejected: 0,
+    aboveTested: 0,
+    aboveRejected: 0,
+    worst: {},
+});
+
 /** Compares the port's rows after a step with upstream's result: discrete state exactly, continuous
  * state into `errors` as each quantity's largest error over its tolerance (passing at most 1). */
 export function compare(
@@ -413,20 +525,21 @@ export function compare(
     result: StepResult,
     errors: Errors,
     spread: Spreads = { bounds: { values: new Map(), vectors: new Map() }, k: 0 },
-    derived: Derived = {
-        above: false,
-        ratio: 1,
-        where: "",
-        values: 0,
-        aboveValues: 0,
-        tested: 0,
-        rejected: 0,
-        aboveTested: 0,
-        aboveRejected: 0,
-        worst: {},
-    },
+    derived: Derived = emptyDerived(),
 ): void {
-    const r = worldRows(scene, rows, world);
+    const { meta, result: port } = portResult(scene, rows, world);
+    compareResults(meta, port, result, errors, spread, derived);
+}
+
+/** Compares a port's step result, or any stand-in for one, with upstream's, as compare does. */
+export function compareResults(
+    meta: WorldMeta,
+    port: StepResult,
+    result: StepResult,
+    errors: Errors,
+    spread: Spreads = { bounds: { values: new Map(), vectors: new Map() }, k: 0 },
+    derived: Derived = emptyDerived(),
+): void {
     // One compared quantity against max(its tolerance at k, FLOOR times max(1, |x|)).
     const hold = (name: string, at: string, error: number, magnitude: number, of?: Bound) => {
         const floor = FLOOR * Math.max(1, magnitude);
@@ -453,184 +566,142 @@ export function compare(
         }
     };
     // A vector by its error's Euclidean norm against its tolerance.
-    const vector = (name: string, key: string, port: ArrayLike<number>, box3d: ArrayLike<number>) =>
+    const vector = (name: string, key: string, at: ArrayLike<number>, box3d: ArrayLike<number>) =>
         hold(
             name,
             key,
-            Math.hypot(...Array.from(box3d, (x, k) => port[k] - x)),
+            Math.hypot(...Array.from(box3d, (x, k) => at[k] - x)),
             Math.hypot(...Array.from(box3d)),
             spread.bounds.vectors.get(key),
         );
     // A rotation by the angle between port and upstream against its tolerance.
-    const rotation = (
-        name: string,
-        key: string,
-        port: ArrayLike<number>,
-        box3d: ArrayLike<number>,
-    ) =>
+    const rotation = (name: string, key: string, at: ArrayLike<number>, box3d: ArrayLike<number>) =>
         hold(
             name,
             key,
-            rotationAngle(Array.from(port), Array.from(box3d)),
+            rotationAngle(Array.from(at), Array.from(box3d)),
             1,
             spread.bounds.vectors.get(key),
         );
-    const track = (
-        name: string,
-        key: string,
-        port: ArrayLike<number>,
-        box3d: ArrayLike<number>,
-        sign = 1,
-        suffix?: string,
-    ) => {
-        for (let k = 0; k < box3d.length; k++) {
-            const at = `${key}.${suffix ?? k}`;
-            hold(
-                name,
-                at,
-                Math.abs(sign * port[k] - box3d[k]),
-                Math.abs(box3d[k]),
-                spread.bounds.values.get(at),
-            );
-        }
-    };
-    // A scalar's spread key has no component index.
-    const track1 = (name: string, key: string, port: number, box3d: number) => {
-        const k = key.lastIndexOf(".");
-        track(name, key.slice(0, k), [port], [box3d], 1, key.slice(k + 1));
-    };
-    const exact = (name: string, port: unknown, box3d: unknown) => {
-        if (JSON.stringify(port) !== JSON.stringify(box3d))
+    const scalar = (name: string, key: string, at: number, box3d: number) =>
+        hold(name, key, Math.abs(at - box3d), Math.abs(box3d), spread.bounds.values.get(key));
+    const exact = (name: string, at: unknown, box3d: unknown) => {
+        if (JSON.stringify(at) !== JSON.stringify(box3d))
             throw new StepMismatch(
-                `${name}: port ${JSON.stringify(port)}, Box3D ${JSON.stringify(box3d)}`,
+                `${name}: port ${JSON.stringify(at)}, Box3D ${JSON.stringify(box3d)}`,
             );
     };
     result.bodies.forEach((b, i) => {
-        const row = r.bodies.subarray(i * BODY_FLOATS, (i + 1) * BODY_FLOATS);
-        if (row[24] === 0) return;
-        vector("body center", `bodies.${i}.center`, row.subarray(0, 3), b.center);
-        rotation("body rotation", `bodies.${i}.rotation`, row.subarray(4, 8), b.rotation);
+        if (!meta.dynamic[i]) return;
+        const p = port.bodies[i];
+        vector("body center", `bodies.${i}.center`, p.center, b.center);
+        rotation("body rotation", `bodies.${i}.rotation`, p.rotation, b.rotation);
         vector(
             "body linear velocity",
             `bodies.${i}.linearVelocity`,
-            row.subarray(8, 11),
+            p.linearVelocity,
             b.linearVelocity,
         );
         vector(
             "body angular velocity",
             `bodies.${i}.angularVelocity`,
-            row.subarray(12, 15),
+            p.angularVelocity,
             b.angularVelocity,
         );
     });
     result.joints.forEach((j, i) => {
-        const o = i * JOINT_FLOATS;
-        exact(`joint ${i} color`, r.joints[o + 3], j.color);
-        const kind = r.joints[o + 2];
-        const port = JOINT_LANES[kind].map((lane) => (lane < 0 ? 0 : r.jointFloats[o + lane]));
+        exact(`joint ${i} color`, port.joints[i].color, j.color);
+        const at = port.joints[i].impulses;
         // Named as JOINT_IMPULSES names them: "base.x" members form one vector, the rest are scalars.
-        const names: readonly string[] = JOINT_IMPULSES[JOINT_KINDS[kind]];
+        const names: readonly string[] = JOINT_IMPULSES[meta.jointKinds[i]];
         const groups = new Map<string, number[]>();
         names.forEach((name, k) => {
             const dot = name.indexOf(".");
             if (dot < 0)
-                track1("joint impulses", `joints.${i}.impulses.${k}`, port[k], j.impulses[k]);
+                scalar("joint impulses", `joints.${i}.impulses.${k}`, at[k], j.impulses[k]);
             else groups.set(name.slice(0, dot), [...(groups.get(name.slice(0, dot)) ?? []), k]);
         });
         for (const [base, members] of groups)
             vector(
                 "joint impulses",
                 `joints.${i}.impulses.${base}`,
-                members.map((k) => port[k]),
+                members.map((k) => at[k]),
                 members.map((k) => j.impulses[k]),
             );
     });
-    if (!scene.dynamicContacts) {
+    if (!meta.dynamicContacts) {
         exact("contacts", [], result.contacts);
         return;
     }
-    const stack = BROAD_HEADER + 8 * r.shapeCount;
-    exact(
-        "contact id pool",
-        { next: r.broad[0], free: Array.from(r.broad.subarray(stack, stack + r.broad[1])) },
-        result.pool,
-    );
+    exact("contact id pool", port.pool, result.pool);
     result.fatAabbs.forEach((a, s) => {
-        const o = BROAD_HEADER + 8 * s;
-        vector("fat AABB", `fatAabbs.${s}.lower`, r.broadFloats.subarray(o, o + 3), a.lower);
-        vector("fat AABB", `fatAabbs.${s}.upper`, r.broadFloats.subarray(o + 4, o + 7), a.upper);
+        vector("fat AABB", `fatAabbs.${s}.lower`, port.fatAabbs[s].lower, a.lower);
+        vector("fat AABB", `fatAabbs.${s}.upper`, port.fatAabbs[s].upper, a.upper);
     });
-    const live = liveContacts(r);
     exact(
         "contact pairs",
-        live.map((c) => [
-            r.contacts[c * CONTACT_FLOATS + 7],
-            r.contacts[c * CONTACT_FLOATS + 4],
-            r.contacts[c * CONTACT_FLOATS + 5],
-        ]),
+        port.contacts.map((c) => [c.id, c.shapeA, c.shapeB]),
         result.contacts.map((c) => [c.id, c.shapeA, c.shapeB]),
     );
-    result.contacts.forEach((c, k) => {
-        const o = live[k] * CONTACT_FLOATS;
-        const w = r.contacts,
-            x = r.contactFloats;
-        const touching = (w[o + 6] & 2) !== 0;
-        exact(`contact ${c.id} touching`, touching, c.touching);
-        exact(`contact ${c.id} color`, w[o + 2] === NONE ? -1 : w[o + 2], c.color);
+    result.contacts.forEach((c, n) => {
+        const pc = port.contacts[n];
+        exact(`contact ${c.id} touching`, pc.touching, c.touching);
+        exact(`contact ${c.id} color`, pc.color, c.color);
         const m = c.manifold;
-        exact(`contact ${c.id} point count`, touching ? w[o + 3] : 0, m?.points.length ?? 0);
-        if (!m) return;
+        const pm = pc.manifold;
+        exact(`contact ${c.id} point count`, pm?.points.length ?? 0, m?.points.length ?? 0);
+        if (!m || !pm) return;
         exact(
             `contact ${c.id} feature ids`,
-            Array.from({ length: w[o + 3] }, (_, p) => x[o + 52 + 16 * p + 13]),
+            pm.points.map((p) => p.featureId),
             m.points.map((p) => p.featureId),
         );
         const key = `contacts.${c.id}.manifold`;
-        vector("contact normal", `${key}.normal`, x.subarray(o + 12, o + 15), m.normal);
+        vector("contact normal", `${key}.normal`, pm.normal, m.normal);
         m.points.forEach((p, k) => {
-            const po = o + 52 + 16 * k;
-            vector(
-                "contact anchor A",
-                `${key}.points.${k}.anchorA`,
-                x.subarray(po, po + 3),
-                p.anchorA,
+            const pp = pm.points[k];
+            vector("contact anchor A", `${key}.points.${k}.anchorA`, pp.anchorA, p.anchorA);
+            vector("contact anchor B", `${key}.points.${k}.anchorB`, pp.anchorB, p.anchorB);
+            scalar(
+                "contact separation",
+                `${key}.points.${k}.separation`,
+                pp.separation,
+                p.separation,
             );
-            vector(
-                "contact anchor B",
-                `${key}.points.${k}.anchorB`,
-                x.subarray(po + 4, po + 7),
-                p.anchorB,
-            );
-            track1("contact separation", `${key}.points.${k}.separation`, x[po + 14], p.separation);
-            track1(
+            scalar(
                 "contact normal impulse",
                 `${key}.points.${k}.normalImpulse`,
-                x[po + 12],
+                pp.normalImpulse,
                 p.normalImpulse,
             );
-            track1(
+            scalar(
                 "contact total normal impulse",
                 `${key}.points.${k}.totalNormalImpulse`,
-                x[po + 9],
+                pp.totalNormalImpulse,
                 p.totalNormalImpulse,
             );
         });
         vector(
             "contact friction impulse",
             `${key}.frictionImpulse`,
-            x.subarray(o + 44, o + 47),
+            pm.frictionImpulse,
             m.frictionImpulse,
         );
-        track1("contact twist impulse", `${key}.twistImpulse`, x[o + 47], m.twistImpulse);
+        scalar("contact twist impulse", `${key}.twistImpulse`, pm.twistImpulse, m.twistImpulse);
         vector(
             "contact rolling impulse",
             `${key}.rollingImpulse`,
-            x.subarray(o + 48, o + 51),
+            pm.rollingImpulse,
             m.rollingImpulse,
         );
-        track1("contact materials", `${key}.friction`, x[o + 8], m.friction);
-        track1("contact materials", `${key}.rollingResistance`, x[o + 9], m.rollingResistance);
-        track1("contact materials", `${key}.restitution`, x[o + 10], m.restitution);
+        scalar("contact materials", `${key}.friction`, pm.friction, m.friction);
+        scalar(
+            "contact materials",
+            `${key}.rollingResistance`,
+            pm.rollingResistance,
+            m.rollingResistance,
+        );
+        scalar("contact materials", `${key}.restitution`, pm.restitution, m.restitution);
     });
 }
 
