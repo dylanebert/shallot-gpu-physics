@@ -17,7 +17,9 @@ import {
     cartpoleScene,
     compare,
     compareMass,
+    type Derived,
     type Errors,
+    FLOOR,
     openStepOracle,
     portState,
     ragdollScene,
@@ -27,42 +29,61 @@ import {
 setDefaultTimeout(600_000);
 
 const WORLDS = 4;
-// Relative to the larger of one and Box3D's magnitude. The port's float noise from an exact shared state
-// is at most 2e-5 (the ragdoll's joint impulses before ground contact); MuJoCo Warp asserts 5e-4.
-const TOLERANCE = 1e-4;
 
 /** Upstream's result the port's world matches within tolerance, or why none does. A world whose
  * step upstream reports an ill-conditioned decision for may match upstream with that decision's
  * other side instead (box3d-oracle's step lane, `illConditioned`). */
+/** Upstream's result the port's world matches within tolerance, or why none does. A world whose
+ * step upstream reports an ill-conditioned decision for may match upstream with that decision's
+ * other side instead (box3d-oracle's step lane, `illConditioned`). Each candidate carries its spread. */
 async function match(
     rows: SceneRows,
     after: BatchRows,
     world: number,
     state: StepState,
-    result: StepResult,
     oracle: StepOracle,
-): Promise<{ result: StepResult; errors: Errors; flipped: boolean } | string> {
-    const check = (candidate: StepResult) => {
+): Promise<
+    | { result: StepResult; errors: Errors; derived: Derived; flipped: boolean; reported: string[] }
+    | string
+> {
+    const check = (candidate: { result: StepResult; spread: Map<string, number> }) => {
         const errors: Errors = {};
+        const derived: Derived = { above: false, ratio: 1, where: "" };
         try {
-            compare(rows, after, world, candidate, errors);
+            compare(rows, after, world, candidate.result, errors, candidate.spread, derived);
         } catch (error) {
             return (error as Error).message;
         }
         for (const [name, error] of Object.entries(errors))
-            if (!(error <= TOLERANCE)) return `${name} differs by ${error}`;
-        return errors;
+            if (!(error <= 1)) return `${name} is ${error} times its tolerance`;
+        return { errors, derived };
     };
-    const direct = check(result);
-    if (typeof direct !== "string") return { result, errors: direct, flipped: false };
-    const keys = [...new Set(result.illConditioned.map((d) => JSON.stringify(entityOf(d))))];
+    const first = await oracle.stepWithSpread(state);
+    const reported = [...new Set(first.result.illConditioned.map((d) => d.kind))];
+    const direct = check(first);
+    if (typeof direct !== "string")
+        return { result: first.result, ...direct, flipped: false, reported };
+    const keys = [...new Set(first.result.illConditioned.map((d) => JSON.stringify(entityOf(d))))];
     const entities: Entity[] = keys.map((key) => JSON.parse(key));
     for (const flip of [...entities.map((e) => [e]), ...(entities.length > 1 ? [entities] : [])]) {
-        const other = await oracle.step({ ...state, flip });
-        const errors = check(other);
-        if (typeof errors !== "string") return { result: other, errors, flipped: true };
+        const other = await oracle.stepWithSpread({ ...state, flip });
+        const checked = check(other);
+        if (typeof checked !== "string")
+            return { result: other.result, ...checked, flipped: true, reported };
     }
     return direct;
+}
+
+interface Held {
+    /** Each quantity's largest error over its tolerance. */
+    errors: Errors;
+    /** World-steps with an ill-conditioned decision, per branch. */
+    reported: Record<string, number>;
+    otherSide: number;
+    /** World-steps whose derived tolerance exceeded the floor somewhere, and the largest ratio. */
+    aboveFloor: number;
+    maxRatio: number;
+    where: string;
 }
 
 async function hold(
@@ -71,15 +92,20 @@ async function hold(
     batch: CartpoleBatch | RagdollBatch,
     steps: number,
     force: (step: number, world: number) => number,
-): Promise<{ errors: Errors; reported: Record<string, number>; otherSide: number }> {
+): Promise<Held> {
     const oracle = await openStepOracle(BOX3D_SHA, scene);
-    const errors: Errors = {};
-    // World-steps with an ill-conditioned decision, per branch.
-    const reported: Record<string, number> = {};
-    let otherSide = 0;
+    const held: Held = {
+        errors: {},
+        reported: {},
+        otherSide: 0,
+        aboveFloor: 0,
+        maxRatio: 1,
+        where: "",
+    };
     try {
-        compareMass(rows, oracle, errors);
-        expect(errors["body mass"]).toBeLessThanOrEqual(TOLERANCE);
+        const mass: Errors = {};
+        compareMass(rows, oracle, mass);
+        expect(mass["body mass"]).toBeLessThanOrEqual(FLOOR);
         const previous = Array.from({ length: WORLDS }, () => oracle.initial);
         for (let step = 1; step <= steps; step++) {
             const forces = Array.from({ length: WORLDS }, (_, w) => force(step, w));
@@ -87,26 +113,29 @@ async function hold(
                 batch.device.queue.writeBuffer(batch.forces, 0, Float32Array.from(forces));
             const before = await batch.rows();
             const states = forces.map((f, w) => portState(rows, before, w, f, previous[w]));
-            const results = states.map((state) => oracle.step(state));
             batch.step();
             const after = await batch.rows();
-            const upstream = await Promise.all(results);
             for (let w = 0; w < WORLDS; w++) {
-                for (const kind of new Set(upstream[w].illConditioned.map((d) => d.kind)))
-                    reported[kind] = (reported[kind] ?? 0) + 1;
-                const matched = await match(rows, after, w, states[w], upstream[w], oracle);
+                const matched = await match(rows, after, w, states[w], oracle);
                 if (typeof matched === "string")
                     throw new Error(`step ${step}, world ${w}: ${matched}`);
-                if (matched.flipped) otherSide++;
+                for (const kind of matched.reported)
+                    held.reported[kind] = (held.reported[kind] ?? 0) + 1;
+                if (matched.flipped) held.otherSide++;
+                if (matched.derived.above) held.aboveFloor++;
+                if (matched.derived.ratio > held.maxRatio) {
+                    held.maxRatio = matched.derived.ratio;
+                    held.where = `step ${step}, world ${w}, ${matched.derived.where}`;
+                }
                 for (const [name, error] of Object.entries(matched.errors))
-                    errors[name] = Math.max(errors[name] ?? 0, error);
+                    held.errors[name] = Math.max(held.errors[name] ?? 0, error);
                 previous[w] = matched.result;
             }
         }
     } finally {
         oracle.close();
     }
-    return { errors, reported, otherSide };
+    return held;
 }
 
 async function device() {
@@ -191,7 +220,7 @@ test("a stage stop holds the port to upstream within a step", async () => {
                 for (let k = 0; k < box3d.length; k++)
                     expect(
                         Math.abs(port[k] - box3d[k]) / Math.max(1, Math.abs(box3d[k])),
-                    ).toBeLessThanOrEqual(TOLERANCE);
+                    ).toBeLessThanOrEqual(FLOOR);
             });
         }
     } finally {
