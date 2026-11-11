@@ -333,7 +333,7 @@ function rotateMatrix(q: Q4, m: M3): M3 {
 }
 
 /** MuJoCo's z-up world mapped to y-up: (x, y, z) becomes (x, z, -y). */
-const UP: Q4 = [-Math.SQRT1_2, 0, 0, Math.SQRT1_2];
+export const UP: Q4 = [-Math.SQRT1_2, 0, 0, Math.SQRT1_2];
 const mjQuat = (q?: Q4): Q4 => {
     if (!q) return [0, 0, 0, 1];
     const length = Math.hypot(...q);
@@ -692,7 +692,7 @@ export function motorAxes(model: ReturnType<typeof humanoidModel>, rotations: re
 }
 
 /** The port's motors through Shallot's public API: each action clamps to ±1, and its gear times
- * it is an equal and opposite torque about its hinge axis on the hinge's two bodies. */
+ * it is MuJoCo's generalized force on its own hinge; see `humanoidTorques`. */
 export function applyHumanoidActions(
     world: World,
     entities: readonly number[],
@@ -718,6 +718,10 @@ export function applyHumanoidActions(
         });
 }
 
+/** Each hinge group's motors as one equal and opposite torque on its two bodies. MuJoCo applies a
+ * motor to its hinge's coordinate only; the torque that does work on hinge k at rate q_k alone is
+ * Σ τ_k d_k over the dual basis of the group's world hinge axes (d_k · w_j = δ_kj). A two-hinge
+ * group's third axis is their normal, which no motor drives. */
 export function humanoidTorques(
     model: ReturnType<typeof humanoidModel>,
     rotations: readonly Q4[],
@@ -725,12 +729,30 @@ export function humanoidTorques(
 ): V3[] {
     const axes = motorAxes(model, rotations);
     const torques: V3[] = rotations.map(() => [0, 0, 0]);
-    model.motors.forEach((m, k) => {
-        const torque = scale(axes[k], m.gear * Math.min(1, Math.max(-1, actions[k])));
-        torques[m.b] = add(torques[m.b], torque);
-        torques[m.a] = sub(torques[m.a], torque);
-    });
+    for (const group of motorGroups()) {
+        const w = group.map((m) => axes[m]);
+        const tau = group.map((m) => model.motors[m].gear * Math.min(1, Math.max(-1, actions[m])));
+        let torque: V3;
+        if (group.length === 1) torque = scale(w[0], tau[0]);
+        else {
+            const c = [w[0], w[1], w[2] ?? unit(cross(w[0], w[1]))];
+            const det = dot(c[0], cross(c[1], c[2]));
+            const dual = [cross(c[1], c[2]), cross(c[2], c[0]), cross(c[0], c[1])];
+            torque = tau.reduce((t, x, k) => add(t, scale(dual[k], x / det)), [0, 0, 0] as V3);
+        }
+        const { a, b } = model.motors[group[0]];
+        torques[b] = add(torques[b], torque);
+        torques[a] = sub(torques[a], torque);
+    }
     return torques;
+}
+/** Motor indices per hinge group, in part order and each part's hinge order. */
+export function motorGroups(): number[][] {
+    return parts.flatMap((part, i) =>
+        part.hinges.length
+            ? [part.hinges.map((_, k) => motors.findIndex(([p, h]) => p === i && h === k))]
+            : [],
+    );
 }
 
 /** WGSL that writes each world's motor torques into its body rows from its actions. */
@@ -749,12 +771,26 @@ export function humanoidActionShader(): string {
                     : `rotate(q${m.frame === "a" ? m.a : m.b},${v(m.axis)})`;
             return `    let axis${k} = ${axis};`;
         });
-    // Motors are summed per body in actuator order, as humanoidTorques sums them.
-    const sums = model.motors.map(
-        (m, k) =>
-            `    let u${k} = ${f(m.gear).toFixed(1)}*clamp(actions[w*${ACTION_COUNT}u+${k}u],-1.0,1.0)*axis${k};\n` +
-            `    t[${m.b}] += u${k}; t[${m.a}] -= u${k};`,
-    );
+    // Per hinge group in part order, as humanoidTorques sums them: Σ τ_k d_k over the dual basis.
+    const tau = (m: number) =>
+        `${f(model.motors[m].gear).toFixed(1)}*clamp(actions[w*${ACTION_COUNT}u+${m}u],-1.0,1.0)`;
+    const sums = motorGroups().map((group, g) => {
+        const { a, b } = model.motors[group[0]];
+        const lines =
+            group.length === 1
+                ? [`    let t${g} = ${tau(group[0])}*axis${group[0]};`]
+                : [
+                      `    let c${g} = array<vec3f,3>(axis${group[0]},axis${group[1]},${group.length === 3 ? `axis${group[2]}` : `normalize(cross(axis${group[0]},axis${group[1]}))`});`,
+                      `    let d${g} = dot(c${g}[0],cross(c${g}[1],c${g}[2]));`,
+                      `    let t${g} = (${group
+                          .map(
+                              (m, k) =>
+                                  `${tau(m)}*cross(c${g}[${(k + 1) % 3}],c${g}[${(k + 2) % 3}])`,
+                          )
+                          .join("+")})/d${g};`,
+                  ];
+        return [...lines, `    t[${b}] += t${g}; t[${a}] -= t${g};`].join("\n");
+    });
     const stride = BODY_FLOATS / 4;
     return /* wgsl */ `
 @group(0) @binding(0) var<storage, read_write> bodies: array<vec4f>;

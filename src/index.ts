@@ -495,15 +495,20 @@ export class HumanoidBatch extends PhysicsBatch {
         encoder: GPUCommandEncoder,
         timestamps?: (stage: string) => GPUComputePassTimestampWrites,
     ): void {
-        const pass = encoder.beginComputePass({
-            label: "applyActions/0",
-            timestampWrites: timestamps?.("applyActions"),
-        });
+        this.encodeActions(encoder, timestamps?.("applyActions"));
+        super.encode(encoder, timestamps);
+    }
+
+    /** Encode only the motors: each body row's torque lanes from `actions` and its rotation. */
+    encodeActions(
+        encoder: GPUCommandEncoder,
+        timestampWrites?: GPUComputePassTimestampWrites,
+    ): void {
+        const pass = encoder.beginComputePass({ label: "applyActions/0", timestampWrites });
         pass.setPipeline(this.actionPipeline);
         pass.setBindGroup(0, this.actionGroup);
         pass.dispatchWorkgroups(Math.ceil(this.worldCount / 64));
         pass.end();
-        super.encode(encoder, timestamps);
     }
 
     /** Return selected worlds to the default pose, at rest and with no contacts, without
