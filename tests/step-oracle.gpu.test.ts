@@ -39,8 +39,13 @@ import {
     type Spreads,
 } from "./step-oracle";
 
-// Building the step lane fetches official Box3D once into box3d-oracle's cache.
-setDefaultTimeout(600_000);
+// `bun run test` holds each scene over a short schedule; `bun run qualify-oracle` (QUALIFY_ORACLE=1)
+// over its full one with every probe, about an hour under the 299-run spread, its printed JSON
+// recorded in the commit that changes the port, the oracle or the statistics. Each schedule has its
+// own N and k. Building the step lane fetches official Box3D once into box3d-oracle's cache.
+const QUALIFY = process.env.QUALIFY_ORACLE === "1";
+const schedule = (short: number, full: number) => (QUALIFY ? full : short);
+setDefaultTimeout(QUALIFY ? 7_200_000 : 600_000);
 
 const WORLDS = 4;
 
@@ -275,13 +280,13 @@ test("cartpole: every world at every step of the forced schedule equals upstream
             cartpoleRows(),
             cartpoleScene(),
             batch,
-            600,
+            schedule(60, 600),
             (step, w) => (step <= 150 ? 10 : -10) * (w % 2 === 0 ? 1 : -1),
         );
         console.log(
             JSON.stringify({
                 scene: "cartpole",
-                steps: 600,
+                steps: schedule(60, 600),
                 worlds: WORLDS,
                 ...held,
                 aboveFloorFraction: held.aboveValues / held.values,
@@ -298,11 +303,11 @@ test("ragdoll: every world at every step of the fall equals upstream's step from
     const { app, device: gpu } = await device();
     const batch = new RagdollBatch(gpu, WORLDS);
     try {
-        const held = await hold(ragdollRows(), ragdollScene(), batch, 180, () => 0);
+        const held = await hold(ragdollRows(), ragdollScene(), batch, schedule(30, 180), () => 0);
         console.log(
             JSON.stringify({
                 scene: "ragdoll",
-                steps: 180,
+                steps: schedule(30, 180),
                 worlds: WORLDS,
                 ...held,
                 // The named limit: where upstream's own spread exceeds the floor, a port difference
@@ -324,11 +329,9 @@ const humanoidActions = (step: number, world: number) =>
         (Math.floor((step - 1) / 20) + (world % 2 === 0 ? 0 : 3 + m)) % 2 === 0 ? 1 : -1,
     );
 
-// Deferred red, not a skip: at step 479 (worlds 1 and 3) body 6's angular velocity is 1.60 times its
-// derived tolerance. Upstream's own relax amplifies a one-ulp difference in contact 66's base separation
-// (the port's Metal rounding of an O(1) value) past ten times the sampled spread. It waits on the unit's
-// stage 4, Monte Carlo arithmetic for the spread; every other world-step of the 1500 holds.
-test.todo("humanoid: every world at every step of 1500 torque-driven steps equals upstream's step from the port's state", async () => {
+// The full hold stays a todo until the unit's stage 5 promotes it; qualify-oracle runs it with --todo.
+// Under the 299-run spread it holds (box3d-oracle c5a97e6, 0d014c0's message).
+async function holdHumanoid(steps: number) {
     const { app, device: gpu } = await device();
     const batch = new HumanoidBatch(gpu, WORLDS);
     const rows = humanoidRows();
@@ -344,7 +347,7 @@ test.todo("humanoid: every world at every step of 1500 torque-driven steps equal
             rows,
             humanoidScene(),
             batch,
-            1500,
+            steps,
             () => 0,
             (_, after) => {
                 const bodies = new Float32Array(after.bodies.buffer);
@@ -410,14 +413,17 @@ test.todo("humanoid: every world at every step of 1500 torque-driven steps equal
                 return [deg(joint.cone - r.cone), deg(r.low - lower), deg(upper - r.high)];
             }),
         );
-        for (const joints of shortfall)
-            for (const s of joints.flat()) expect(s).toBeLessThanOrEqual(0);
-        expect([...touched].sort()).toEqual(["0/0", "0/1", "1/1", "2/0", "2/1"]);
-        expect(lowest).toBeLessThan(0.1);
+        // The full schedule drives every joint past its limits and every pair kind into contact.
+        if (steps === 1500) {
+            for (const joints of shortfall)
+                for (const s of joints.flat()) expect(s).toBeLessThanOrEqual(0);
+            expect([...touched].sort()).toEqual(["0/0", "0/1", "1/1", "2/0", "2/1"]);
+            expect(lowest).toBeLessThan(0.1);
+        }
         console.log(
             JSON.stringify({
                 scene: "humanoid",
-                steps: 1500,
+                steps,
                 worlds: WORLDS,
                 ...held,
                 aboveFloorFraction: held.aboveValues / held.values,
@@ -430,7 +436,14 @@ test.todo("humanoid: every world at every step of 1500 torque-driven steps equal
         batch.dispose();
         app.dispose();
     }
-});
+}
+
+if (QUALIFY)
+    test.todo("humanoid: every world at every step of 1500 torque-driven steps equals upstream's step from the port's state", () =>
+        holdHumanoid(1500));
+else
+    test("humanoid: every world at every step of 30 torque-driven steps equals upstream's step from the port's state", () =>
+        holdHumanoid(30));
 
 // The derived tolerance and exclusions must not forgive a real port difference: each perturbed port
 // stage goes red at the floor, and a gross readback error at an excluded step goes red too.
@@ -454,7 +467,8 @@ const perturbations: [string, string, string, string][] = [
         "let cap=select(1.0,0.99,a.mass.x==0.0)*friction*total;",
     ],
 ];
-for (const [name, , from, to] of perturbations) {
+// bun run test keeps the probe that goes red at step 1; qualify-oracle runs every one.
+for (const [name, , from, to] of QUALIFY ? perturbations : perturbations.slice(0, 1)) {
     test(`ragdoll: ${name} goes red at the floor`, async () => {
         const { app, device: gpu } = await device();
         const batch = new PhysicsBatch(gpu, WORLDS, ragdollRows(), {
@@ -478,7 +492,11 @@ for (const [name, , from, to] of perturbations) {
     });
 }
 
-test("ragdoll: 100 m/s on body 10 at step 157, where rolling is unstable, goes red", async () => {
+// At step 5 every world has a segment decision whose other side some randomly rounded runs take, so a
+// failing world reaches the exclusion path, which must not forgive a gross error either. (Under the
+// perturbed-input spread this probe sat at step 157, where rolling was; under the 299-run spread no
+// rolling decision is taken the other way within 160 steps.)
+test("ragdoll: 100 m/s on body 10 at step 5, where a world may be excluded, goes red through the exclusion", async () => {
     const { app, device: gpu } = await device();
     const batch = new RagdollBatch(gpu, WORLDS);
     const rows = ragdollRows();
@@ -487,10 +505,10 @@ test("ragdoll: 100 m/s on body 10 at step 157, where rolling is unstable, goes r
             rows,
             ragdollScene(),
             batch,
-            157,
+            5,
             () => 0,
             (step, after) => {
-                if (step !== 157) return;
+                if (step !== 5) return;
                 const f = new Float32Array(after.bodies.buffer);
                 for (let w = 0; w < WORLDS; w++)
                     f[(w * rows.bodyCount + 10) * BODY_FLOATS + 8] += 100;
@@ -499,8 +517,9 @@ test("ragdoll: 100 m/s on body 10 at step 157, where rolling is unstable, goes r
             () => "",
             (error: Error) => error.message,
         );
-        console.log(JSON.stringify({ perturbation: "100 m/s at step 157", red }));
-        expect(red).toContain("step 157");
+        console.log(JSON.stringify({ perturbation: "100 m/s at step 5", red }));
+        expect(red).toContain("step 5,");
+        expect(red).toContain("; excluded,");
     } finally {
         batch.dispose();
         app.dispose();
