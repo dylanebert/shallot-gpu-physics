@@ -2,6 +2,7 @@
 // box3d-oracle's step lane, and the port's rows after it are compared with upstream's result.
 import {
     type Aabb,
+    CACHE_WORDS,
     openStepOracle,
     type StepOracle,
     type StepResult,
@@ -12,6 +13,7 @@ import type { BatchRows } from "../src";
 import { BROAD_HEADER } from "../src/broadphase";
 import { cartpole } from "../src/cartpole";
 import { CONTACT_FLOATS, SHAPE_FLOATS } from "../src/contacts";
+import { humanoidModel, parts } from "../src/humanoid";
 import { bones, normalized, radians } from "../src/ragdoll";
 import { BODY_FLOATS, JOINT_FLOATS, type SceneRows } from "../src/scene";
 
@@ -130,6 +132,81 @@ export function ragdollScene(): StepScene {
     };
 }
 
+/** spawnHumanoid as Box3D definitions: ground, then each part's geoms and hinge groups. */
+export function humanoidScene(): StepScene {
+    const model = humanoidModel();
+    const floor = 1n;
+    return {
+        world: { gravity: [0, -9.81, 0], maxFrictionMaterial: floor, ...step },
+        bodies: model.bodies.map((b, i) => ({
+            type: i === 0 ? ("static" as const) : ("dynamic" as const),
+            position: b.position,
+            rotation: b.rotation,
+        })),
+        shapes: [
+            {
+                body: 0,
+                kind: "box",
+                halfExtents: [100, 1, 100],
+                density: 1000,
+                friction: 1,
+                userMaterialId: floor,
+            },
+            ...parts.flatMap((part, i) =>
+                part.geoms.map((g) =>
+                    g.to
+                        ? {
+                              body: i + 1,
+                              kind: "capsule" as const,
+                              center1: g.from,
+                              center2: g.to,
+                              radius: g.radius,
+                              density: 1000,
+                              friction: 0.7,
+                          }
+                        : {
+                              body: i + 1,
+                              kind: "sphere" as const,
+                              center: g.from,
+                              radius: g.radius,
+                              density: 1000,
+                              friction: 0.7,
+                          },
+                ),
+            ),
+        ],
+        joints: model.joints.map((j) => {
+            const base = {
+                bodyA: j.a,
+                bodyB: j.b,
+                localFrameA: { p: j.anchorA, q: j.frameA },
+                localFrameB: { p: j.anchorB, q: j.frameB },
+                enableSpring: true,
+                hertz: j.hertz,
+                dampingRatio: j.dampingRatio,
+            };
+            return j.kind === "revolute"
+                ? {
+                      ...base,
+                      kind: "revolute" as const,
+                      enableLimit: true,
+                      lowerAngle: j.lower,
+                      upperAngle: j.upper,
+                  }
+                : {
+                      ...base,
+                      kind: "spherical" as const,
+                      targetRotation: j.target,
+                      enableConeLimit: true,
+                      coneAngle: j.cone,
+                      enableTwistLimit: true,
+                      lowerTwistAngle: j.lower,
+                      upperTwistAngle: j.upper,
+                  };
+        }),
+    };
+}
+
 const NONE = 0xffffffff;
 /** The port's joint rows' warm-start impulses in box3d-oracle's JOINT_IMPULSES order, by row kind. */
 const JOINT_LANES: Record<number, number[]> = {
@@ -176,21 +253,40 @@ function liveContacts(r: ReturnType<typeof worldRows>) {
     );
 }
 
-/** The step lane's state from one world's rows. `forces` is the port's per-world x-force on its
- * force body; scenes without contact lifecycle rows carry no shapes, so their fat AABBs come from
- * upstream's previous result and touch no pair, since the only shapes are joined. */
+const fr = Math.fround;
+/** b3RotateVector in float32, in its operation order. */
+function rotate32(q: ArrayLike<number>, v: ArrayLike<number>): V3 {
+    const cross = (a: ArrayLike<number>, b: ArrayLike<number>): V3 => [
+        fr(fr(a[1] * b[2]) - fr(a[2] * b[1])),
+        fr(fr(a[2] * b[0]) - fr(a[0] * b[2])),
+        fr(fr(a[0] * b[1]) - fr(a[1] * b[0])),
+    ];
+    const t1 = cross(q, v);
+    const t2 = t1.map((x, k) => fr(x + fr(q[3] * v[k])));
+    const t3 = cross(q, t2);
+    return [0, 1, 2].map((k) => fr(v[k] + fr(2 * t3[k]))) as V3;
+}
+
+/** The step lane's state from one world's rows and upstream's previous result for that world.
+ * The port stores no body origin; it is its center of mass less the rotated local center, as
+ * b3FinalizeBodiesTask derives it. The port runs no GJK, so a contact's convex cache is the one
+ * upstream's previous step left for the same contact, or empty for a new one. Scenes without
+ * contact lifecycle rows carry no shapes, so their fat AABBs are upstream's and touch no pair,
+ * since the only shapes are joined. `force` is the port's x-force on its force body. */
 export function portState(
     scene: SceneRows,
     rows: BatchRows,
     world: number,
     force: number,
-    previousFat: Aabb[],
+    previous: StepResult,
 ): StepState {
     const r = worldRows(scene, rows, world);
     const forceBody = scene.bodyCount === 3 ? 1 : -1;
     const bodies = Array.from({ length: scene.bodyCount }, (_, i) => {
         const b = r.bodies.subarray(i * BODY_FLOATS, (i + 1) * BODY_FLOATS);
+        const center = rotate32(b.subarray(4, 8), b.subarray(52, 55));
         return {
+            origin: [0, 1, 2].map((k) => fr(b[k] - center[k])) as V3,
             center: [b[0], b[1], b[2]] as V3,
             rotation: [b[4], b[5], b[6], b[7]] as [number, number, number, number],
             linearVelocity: [b[8], b[9], b[10]] as V3,
@@ -205,7 +301,13 @@ export function portState(
         ),
     );
     if (!scene.dynamicContacts)
-        return { bodies, joints, fatAabbs: previousFat, pool: { next: 0, free: [] }, contacts: [] };
+        return {
+            bodies,
+            joints,
+            fatAabbs: previous.fatAabbs,
+            pool: { next: 0, free: [] },
+            contacts: [],
+        };
     const fat = (s: number): Aabb => {
         const o = BROAD_HEADER + 8 * s;
         return {
@@ -224,7 +326,11 @@ export function portState(
             const w = r.contacts,
                 x = r.contactFloats;
             const touching = (w[o + 6] & 2) !== 0;
+            const prior = previous.contacts.find(
+                (p) => p.id === w[o + 7] && p.shapeA === w[o + 4] && p.shapeB === w[o + 5],
+            );
             return {
+                cache: prior?.cache ?? new Array(CACHE_WORDS).fill(0),
                 id: w[o + 7],
                 shapeA: w[o + 4],
                 shapeB: w[o + 5],

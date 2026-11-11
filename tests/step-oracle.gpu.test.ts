@@ -20,7 +20,7 @@ import {
 setDefaultTimeout(600_000);
 
 const WORLDS = 4;
-// Relative to the larger of one and Box3D's magnitude. The port's float noise from a shared state
+// Relative to the larger of one and Box3D's magnitude. The port's float noise from an exact shared state
 // is at most 2e-5 (the ragdoll's joint impulses before ground contact); MuJoCo Warp asserts 5e-4.
 const TOLERANCE = 1e-4;
 
@@ -36,7 +36,7 @@ async function hold(
     try {
         compareMass(rows, oracle, errors);
         expect(errors["body mass"]).toBeLessThanOrEqual(TOLERANCE);
-        let fat = Array.from({ length: WORLDS }, () => oracle.initial.fatAabbs);
+        let previous = Array.from({ length: WORLDS }, () => oracle.initial);
         for (let step = 1; step <= steps; step++) {
             const forces = Array.from({ length: WORLDS }, (_, w) => force(step, w));
             if (batch instanceof CartpoleBatch)
@@ -44,7 +44,7 @@ async function hold(
             const before = await batch.rows();
             const results: Promise<StepResult>[] = [];
             for (let w = 0; w < WORLDS; w++)
-                results.push(oracle.step(portState(rows, before, w, forces[w], fat[w])));
+                results.push(oracle.step(portState(rows, before, w, forces[w], previous[w])));
             batch.step();
             const after = await batch.rows();
             const upstream = await Promise.all(results);
@@ -61,7 +61,7 @@ async function hold(
                     errors[name] = Math.max(errors[name] ?? 0, error);
                 }
             }
-            fat = upstream.map((r) => r.fatAabbs);
+            previous = upstream;
         }
     } finally {
         oracle.close();
