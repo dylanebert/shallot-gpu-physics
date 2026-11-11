@@ -1,7 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
 import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
 import {
-    type Entity,
     entityOf,
     type StepOracle,
     type StepResult,
@@ -30,58 +29,91 @@ setDefaultTimeout(600_000);
 
 const WORLDS = 4;
 
-/** Upstream's result the port's world matches within tolerance, or why none does. A world whose
- * step upstream reports an ill-conditioned decision for may match upstream with that decision's
- * other side instead (box3d-oracle's step lane, `illConditioned`). */
-/** Upstream's result the port's world matches within tolerance, or why none does. A world whose
- * step upstream reports an ill-conditioned decision for may match upstream with that decision's
- * other side instead (box3d-oracle's step lane, `illConditioned`). Each candidate carries its spread. */
+/** The excluded share of a scene's world-steps above which the oracle is too weak there, fixed with
+ * the rule: past it the hold stops rather than widening anything. */
+const EXCLUSION_GUARD = 0.01;
+
+type Matched = {
+    result: StepResult;
+    errors: Errors;
+    derived: Derived;
+    flipped: boolean;
+    excluded: boolean;
+    unstable: string[];
+};
+
+/** Upstream's result the port's world matches, or why none does. A decision ill-conditioned at this
+ * state (box3d-oracle's `unstable`: ten times its margin's spread over the perturbed runs, or its local
+ * bound, reaches its threshold) may match with that entity's other side; if none does alone, the world's
+ * continuous values are excluded for this step and its discrete state still held exactly. */
 async function match(
     rows: SceneRows,
     after: BatchRows,
     world: number,
     state: StepState,
     oracle: StepOracle,
-): Promise<
-    | { result: StepResult; errors: Errors; derived: Derived; flipped: boolean; reported: string[] }
-    | string
-> {
-    const check = (candidate: { result: StepResult; spread: Map<string, number> }) => {
+): Promise<Matched | string> {
+    const check = (
+        candidate: { result: StepResult; spread: Map<string, number> },
+        continuous = true,
+    ) => {
         const errors: Errors = {};
-        const derived: Derived = { above: false, ratio: 1, where: "" };
+        const derived: Derived = {
+            above: false,
+            ratio: 1,
+            where: "",
+            values: 0,
+            aboveValues: 0,
+            worst: {},
+        };
         try {
             compare(rows, after, world, candidate.result, errors, candidate.spread, derived);
         } catch (error) {
             return (error as Error).message;
         }
-        for (const [name, error] of Object.entries(errors))
-            if (!(error <= 1)) return `${name} is ${error} times its tolerance`;
+        if (continuous)
+            for (const [name, error] of Object.entries(errors))
+                if (!(error <= 1))
+                    return `${name} is ${error} times its tolerance at ${derived.worst[name]}`;
         return { errors, derived };
     };
     const first = await oracle.stepWithSpread(state);
-    const reported = [...new Set(first.result.illConditioned.map((d) => d.kind))];
+    const unstable = [...new Set(first.unstable.map((d) => d.kind))];
     const direct = check(first);
     if (typeof direct !== "string")
-        return { result: first.result, ...direct, flipped: false, reported };
-    const keys = [...new Set(first.result.illConditioned.map((d) => JSON.stringify(entityOf(d))))];
-    const entities: Entity[] = keys.map((key) => JSON.parse(key));
-    for (const flip of [...entities.map((e) => [e]), ...(entities.length > 1 ? [entities] : [])]) {
-        const other = await oracle.stepWithSpread({ ...state, flip });
+        return { result: first.result, ...direct, flipped: false, excluded: false, unstable };
+    if (first.unstable.length === 0) return direct;
+    for (const decision of first.unstable) {
+        const other = await oracle.stepWithSpread({ ...state, flip: [entityOf(decision)] });
         const checked = check(other);
         if (typeof checked !== "string")
-            return { result: other.result, ...checked, flipped: true, reported };
+            return { result: other.result, ...checked, flipped: true, excluded: false, unstable };
     }
-    return direct;
+    const discrete = check(first, false);
+    if (typeof discrete === "string") return discrete;
+    return {
+        result: first.result,
+        errors: {},
+        derived: discrete.derived,
+        flipped: false,
+        excluded: true,
+        unstable,
+    };
 }
 
 interface Held {
     /** Each quantity's largest error over its tolerance. */
     errors: Errors;
-    /** World-steps with an ill-conditioned decision, per branch. */
+    /** World-steps with an ill-conditioned decision, per branch, and those excluded, per branch. */
     reported: Record<string, number>;
+    excluded: Record<string, number>;
+    excludedSteps: number;
     otherSide: number;
     /** World-steps whose derived tolerance exceeded the floor somewhere, and the largest ratio. */
     aboveFloor: number;
+    /** Compared values, and those whose derived tolerance exceeded the floor. */
+    values: number;
+    aboveValues: number;
     maxRatio: number;
     where: string;
 }
@@ -97,8 +129,12 @@ async function hold(
     const held: Held = {
         errors: {},
         reported: {},
+        excluded: {},
+        excludedSteps: 0,
         otherSide: 0,
         aboveFloor: 0,
+        values: 0,
+        aboveValues: 0,
         maxRatio: 1,
         where: "",
     };
@@ -119,10 +155,21 @@ async function hold(
                 const matched = await match(rows, after, w, states[w], oracle);
                 if (typeof matched === "string")
                     throw new Error(`step ${step}, world ${w}: ${matched}`);
-                for (const kind of matched.reported)
+                for (const kind of matched.unstable)
                     held.reported[kind] = (held.reported[kind] ?? 0) + 1;
+                if (matched.excluded) {
+                    held.excludedSteps++;
+                    for (const kind of matched.unstable)
+                        held.excluded[kind] = (held.excluded[kind] ?? 0) + 1;
+                    if (held.excludedSteps > EXCLUSION_GUARD * steps * WORLDS)
+                        throw new Error(
+                            `${held.excludedSteps} excluded world-steps by step ${step} exceed ${EXCLUSION_GUARD * 100}% of the scene's: the oracle is too weak here`,
+                        );
+                }
                 if (matched.flipped) held.otherSide++;
                 if (matched.derived.above) held.aboveFloor++;
+                held.values += matched.derived.values;
+                held.aboveValues += matched.derived.aboveValues;
                 if (matched.derived.ratio > held.maxRatio) {
                     held.maxRatio = matched.derived.ratio;
                     held.where = `step ${step}, world ${w}, ${matched.derived.where}`;

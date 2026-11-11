@@ -4,6 +4,7 @@ import {
     type Aabb,
     CACHE_WORDS,
     openStepOracle,
+    SPREAD_FACTOR,
     type StepOracle,
     type StepResult,
     type StepScene,
@@ -358,7 +359,6 @@ export class StepMismatch extends Error {}
 /** The continuous tolerance: a quantity passes within SPREAD_FACTOR times upstream's spread at that
  * state (box3d-oracle's stepWithSpread) or FLOOR relative to the larger of one and its magnitude,
  * whichever is larger. Both fixed before the ragdoll was run against them. */
-export const SPREAD_FACTOR = 10;
 export const FLOOR = 1e-4;
 
 /** Where the derived tolerance exceeded the floor: its largest ratio to the floor and where. */
@@ -366,6 +366,10 @@ export interface Derived {
     above: boolean;
     ratio: number;
     where: string;
+    values: number;
+    aboveValues: number;
+    /** Per quantity, where its largest error over tolerance was and that tolerance. */
+    worst: Record<string, string>;
 }
 
 /** Compares the port's rows after a step with upstream's result: discrete state exactly, continuous
@@ -377,7 +381,7 @@ export function compare(
     result: StepResult,
     errors: Errors,
     spread: Map<string, number> = new Map(),
-    derived: Derived = { above: false, ratio: 1, where: "" },
+    derived: Derived = { above: false, ratio: 1, where: "", values: 0, aboveValues: 0, worst: {} },
 ): void {
     const r = worldRows(scene, rows, world);
     const track = (
@@ -392,15 +396,22 @@ export function compare(
             const floor = FLOOR * Math.max(1, Math.abs(box3d[k]));
             const at = `${key}.${suffix ?? k}`;
             const fromSpread = SPREAD_FACTOR * (spread.get(at) ?? 0);
+            derived.values++;
             if (fromSpread > floor) {
                 derived.above = true;
+                derived.aboveValues++;
                 if (fromSpread / floor > derived.ratio) {
                     derived.ratio = fromSpread / floor;
                     derived.where = at;
                 }
             }
-            const e = Math.abs(sign * port[k] - box3d[k]) / Math.max(floor, fromSpread);
-            if (!(e <= (errors[name] ?? 0))) errors[name] = Number.isNaN(e) ? Infinity : e;
+            const tolerance = Math.max(floor, fromSpread);
+            const e = Math.abs(sign * port[k] - box3d[k]) / tolerance;
+            if (!(e <= (errors[name] ?? 0))) {
+                errors[name] = Number.isNaN(e) ? Infinity : e;
+                derived.worst[name] =
+                    `${at}, tolerance ${tolerance.toExponential(2)}${fromSpread > floor ? " (derived)" : " (floor)"}`;
+            }
         }
     };
     // A scalar's spread key has no component index.
