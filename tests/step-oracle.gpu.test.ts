@@ -1,4 +1,4 @@
-import { expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
     cpSync,
@@ -135,6 +135,10 @@ const nullScoresKey = (
         .digest("hex");
 /** bun run test's result cache, under box3d-oracle's: spreads/ and null-scores/. */
 const RESULTS = join(oracleCacheDirectory(), "step-oracle-results");
+/** qualify-oracle's own result cache, new each run and removed after it, so each distinct world-step
+ * (a scene's worlds that share actions share states) is computed once and the run stays cold. */
+const QUALIFY_RESULTS = QUALIFY ? mkdtempSync(join(tmpdir(), "qualify-oracle-")) : undefined;
+if (QUALIFY_RESULTS) afterAll(() => rmSync(QUALIFY_RESULTS, { recursive: true, force: true }));
 const nullScoresPath = (cache: string, key: string) => join(cache, "null-scores", `${key}.json`);
 function readNullScores(cache: string, key: string): NullScores | undefined {
     const path = nullScoresPath(cache, key);
@@ -337,8 +341,8 @@ async function hold(
     /** Before a step's state is read: the humanoid writes its actions and encodes its motors, so
      * the rows carry the torques the step applies. */
     prepare?: (step: number) => void,
-    /** The result cache's directory; bun run test's by default, none in qualify-oracle. */
-    cache: string | undefined = QUALIFY ? undefined : RESULTS,
+    /** The result cache's directory: bun run test's, or qualify-oracle's for one run. */
+    cache: string | undefined = QUALIFY_RESULTS ?? RESULTS,
     /** Measure localized sensitivity in world 0 (qualify-oracle's scene holds). */
     localized = false,
 ): Promise<Held> {
