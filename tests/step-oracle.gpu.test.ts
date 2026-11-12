@@ -46,6 +46,7 @@ import {
     type LocalizedCandidate,
     largest,
     NULL_RUNS,
+    threshold,
     type WorldStepScore,
     type WorldStepTask,
 } from "./step-oracle-world";
@@ -107,7 +108,7 @@ interface Held {
     k: number;
     /** The consistency test: the port's count of quantities out of bound and its discrete mismatches,
      * the first 20 world-steps that contributed to either, each null run's count and mismatches, and
-     * the threshold, the largest null count. */
+     * the threshold, the second-largest null count (step-oracle-world.ts's threshold). */
     count: number;
     discrete: number;
     at: string[];
@@ -115,14 +116,14 @@ interface Held {
     nullDiscrete: number[];
     threshold: number;
     /** The second statistic: the port's largest error-to-tolerance ratio and where, each null run's,
-     * and its threshold, the largest null maximum. */
+     * and its threshold, the second-largest null maximum. */
     ratio: number;
     ratioAt: string;
     nullRatios: number[];
     ratioThreshold: number;
     /** Wall time by part, in ms: the port's step dispatch, readbacks of its rows (with the GPU's wait),
      * building the step lane's states, the native lane's step for each next state's caches, the
-     * judging's wall time, and, summed over workers, the stochastic runs (a spread's 299 and the 598
+     * judging's wall time, and, summed over workers, the stochastic runs (a spread's 299 and the 947
      * null runs, with their encoding, decoding and bounds) and scoring; and the oracle's own split of
      * the stochastic part summed over workers (box3d-oracle's stepProfile). */
     timing: {
@@ -354,8 +355,8 @@ async function hold(
         for (const [name, error] of Object.entries(scored.errors))
             held.errors[name] = Math.max(held.errors[name] ?? 0, error);
     });
-    held.threshold = Math.max(...held.nullCounts);
-    held.ratioThreshold = Math.max(...held.nullRatios);
+    held.threshold = threshold(held.nullCounts);
+    held.ratioThreshold = threshold(held.nullRatios);
     // The localized probes: per place, the world-step whose tolerance most exceeds the floor, and the
     // first on the floor from the schedule's middle. A probe changes one comparison and no state (it
     // edits the readback, not the GPU rows), so its schedule's thresholds are this hold's.

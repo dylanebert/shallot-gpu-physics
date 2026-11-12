@@ -28,24 +28,50 @@ import {
 } from "./step-oracle";
 
 /** The ensemble consistency test (pyCECT, Baker et al. 2015, GMD 8:2829; UF-CAM-ECT, Milroy et al.
- * 2018, GMD 11:697): a scene's statistic is its count of quantities out of bound, summed over every
- * world-step of its schedule. NULL_RUNS independent null runs, each a fresh randomly rounded upstream
- * step standing in for the port at every world-step (box3d-oracle's independentRuns, seeded outside the
- * bounds' runs), give the count's null distribution. The port fails the scene when its count exceeds
- * the largest null count, the order statistic whose null exceedance probability is at most
- * CONSISTENCY_RATE (pyCECT's 0.5%) at confidence 0.95 with no assumption on the distribution:
- * P(that probability > CONSISTENCY_RATE) = (1 - CONSISTENCY_RATE)^NULL_RUNS <= 0.05, which fixes
- * NULL_RUNS = ceil(ln 0.05 / ln 0.995) = 598. Fixed before any scene ran under it. Discrete state is
- * still held exactly and outside the count: a mismatch fails the scene. bun run test caches each
- * world-step's spread and null scores in box3d-oracle's cache, keyed by the exact state, the oracle's
- * identity and this harness's code, so a land that leaves the port's states bit-equal reuses them;
- * every run is seeded from its own key (box3d-oracle's runSeed), so a cached result is the one a
- * fresh run computes and the verdict does not depend on the cache's history. */
+ * 2018, GMD 11:697), with two statistics over a scene's schedule: the count of quantities out of bound
+ * summed over every world-step, and the largest error-to-tolerance ratio. NULL_RUNS independent null
+ * runs, each a fresh randomly rounded upstream step standing in for the port at every world-step
+ * (box3d-oracle's independentRuns, seeded apart from the bounds' runs), give each statistic's null
+ * distribution. Each threshold is a quantile of it, not its maximum: the null value of rank
+ * THRESHOLD_RANK from the top (the second largest), so a single null outlier does not set it. The port
+ * fails the scene when either statistic exceeds its threshold.
+ *
+ * What that guarantees. Distribution-free, the null probability above the order statistic of rank
+ * r + 1 from the top of M runs exceeds q only if at most r of M runs fall above the q-quantile:
+ * P = P(Binomial(M, q) <= r). NULL_RUNS is the smallest M with P <= 0.05 at q = CONSISTENCY_RATE
+ * (pyCECT's 0.5%) and r = 1, which is 947: each threshold's null exceedance probability is at most
+ * 0.5% with confidence 95%, and both at once with confidence at least 90%. Unconditionally, a fresh
+ * score exchangeable with the null runs' (a port whose only difference is rounding distributed as
+ * Verificarlo's) exceeds one threshold with probability at most (r + 1)/(M + 1) = 2/948, and either
+ * with at most 4/948, about 0.42%; that is the verdict's false-red rate. No false-pass rate for a bug
+ * follows: the probes measure sensitivity, not a rate, and a single localized error up to a scene's
+ * ratio threshold passes. Fixed before any scene ran under them. Discrete state is still held exactly
+ * and outside the statistics: a mismatch fails the scene.
+ *
+ * bun run qualify-oracle --short caches each world-step's spread and null scores in box3d-oracle's
+ * cache, keyed by the exact state, the oracle's identity and this harness's code, so a candidate that
+ * leaves the port's states bit-equal reuses them; every run is seeded from its own key
+ * (box3d-oracle's runSeed), so a cached result is the one a fresh run computes and the verdict does not
+ * depend on the cache's history. */
 export const CONSISTENCY_RATE = 0.005;
-// The second statistic, calibrated the same way: the largest error-to-tolerance ratio over the
-// schedule, failing above the largest of the null runs' maxima. Each keeps 0.5%; a consistent port
-// fails a scene with probability at most 1% by the union bound.
-export const NULL_RUNS = Math.ceil(Math.log(0.05) / Math.log(1 - CONSISTENCY_RATE));
+export const THRESHOLD_RANK = 1;
+const binomialCdf = (r: number, m: number, q: number) => {
+    let term = (1 - q) ** m;
+    let sum = term;
+    for (let k = 1; k <= r; k++) {
+        term *= ((m - k + 1) / k) * (q / (1 - q));
+        sum += term;
+    }
+    return sum;
+};
+export const NULL_RUNS = (() => {
+    let m = THRESHOLD_RANK + 1;
+    while (binomialCdf(THRESHOLD_RANK, m, CONSISTENCY_RATE) > 0.05) m++;
+    return m;
+})();
+/** A statistic's threshold: its null values' order statistic of rank THRESHOLD_RANK from the top. */
+export const threshold = (values: readonly number[]) =>
+    [...values].sort((a, b) => a - b)[values.length - 1 - THRESHOLD_RANK];
 
 /** A world-step's largest error over tolerance among its quantities. */
 export const largest = (errors: Errors) => Math.max(0, ...Object.values(errors));
