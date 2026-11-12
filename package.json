@@ -32,7 +32,7 @@
     "scripts": {
         "lint": "biome check",
         "test": "bun test",
-        "qualify-oracle": "QUALIFY_ORACLE=1 bun test tests/step-oracle.gpu.test.ts",
+        "qualify-oracle": "bun tests/qualify.ts",
         "bench": "bun bench/run.ts"
     },
     "peerDependencies": {

@@ -44,12 +44,19 @@ import {
     type WorldStepTask,
 } from "./step-oracle-world";
 
-// `bun run test` holds each scene over a short schedule; `bun run qualify-oracle` (QUALIFY_ORACLE=1)
-// over its full one with every probe, its printed JSON recorded in the commit that changes the port,
-// the oracle or the statistics. Each schedule has its own N and k and its own null runs: the scenes
-// are judged by an ensemble consistency test (step-oracle-world.ts), since box3d-oracle's bounds guarantee
-// per quantity, not over a schedule. Building the step lane fetches official Box3D once into box3d-oracle's cache.
-const QUALIFY = process.env.QUALIFY_ORACLE === "1";
+// Three tiers. bun run test draws no randomly rounded run: here only the stage stop's native hold runs.
+// bun run qualify-oracle --short (QUALIFY_ORACLE=short) holds each scene over a short schedule with
+// every probe, the loop's check; bun run qualify-oracle (QUALIFY_ORACLE=full) over its full schedule,
+// with localized sensitivity, its printed JSON recorded in the commit that changes the port, the oracle
+// or the statistics. Each schedule has its own N and k and its own null runs: the scenes are judged by
+// an ensemble consistency test (step-oracle-world.ts), since box3d-oracle's bounds guarantee per
+// quantity, not over a schedule. Building the step lane fetches official Box3D once into
+// box3d-oracle's cache; the runs need a native Verificarlo, here or on the judge's host
+// (STEP_ORACLE_JUDGE).
+const TIER = process.env.QUALIFY_ORACLE;
+const QUALIFY = TIER === "full";
+/** A test that draws randomly rounded runs, skipped, by name, outside qualify-oracle. */
+const stochastic = test.skipIf(TIER !== "short" && TIER !== "full");
 /** qualify-oracle's scene holds also measure localized sensitivity (step-oracle-world.ts). */
 const LOCALIZED = QUALIFY || process.env.STEP_ORACLE_LOCALIZED === "1";
 const schedule = (short: number, full: number) => (QUALIFY ? full : short);
@@ -494,67 +501,73 @@ async function device() {
     return { app, device: app.world.gpu.device };
 }
 
-test("cartpole: every world at every step of the forced schedule equals upstream's step from the port's state", async () => {
-    const { app, device: gpu } = await device();
-    const batch = new CartpoleBatch(gpu, WORLDS);
-    try {
-        const held = await hold(
-            cartpoleRows(),
-            cartpoleScene(),
-            batch,
-            schedule(60, 600),
-            (step, w) => (step <= 150 ? 10 : -10) * (w % 2 === 0 ? 1 : -1),
-            undefined,
-            undefined,
-            undefined,
-            LOCALIZED,
-        );
-        console.log(
-            JSON.stringify({
-                scene: "cartpole",
-                steps: schedule(60, 600),
-                worlds: WORLDS,
-                ...summary(held),
-                adapter: app.world.gpu.adapter,
-            }),
-        );
-        expect(held.consistent).toBe(true);
-    } finally {
-        batch.dispose();
-        app.dispose();
-    }
-});
+stochastic(
+    "cartpole: every world at every step of the forced schedule equals upstream's step from the port's state",
+    async () => {
+        const { app, device: gpu } = await device();
+        const batch = new CartpoleBatch(gpu, WORLDS);
+        try {
+            const held = await hold(
+                cartpoleRows(),
+                cartpoleScene(),
+                batch,
+                schedule(60, 600),
+                (step, w) => (step <= 150 ? 10 : -10) * (w % 2 === 0 ? 1 : -1),
+                undefined,
+                undefined,
+                undefined,
+                LOCALIZED,
+            );
+            console.log(
+                JSON.stringify({
+                    scene: "cartpole",
+                    steps: schedule(60, 600),
+                    worlds: WORLDS,
+                    ...summary(held),
+                    adapter: app.world.gpu.adapter,
+                }),
+            );
+            expect(held.consistent).toBe(true);
+        } finally {
+            batch.dispose();
+            app.dispose();
+        }
+    },
+);
 
-test("ragdoll: every world at every step of the fall equals upstream's step from the port's state", async () => {
-    const { app, device: gpu } = await device();
-    const batch = new RagdollBatch(gpu, WORLDS);
-    try {
-        const held = await hold(
-            ragdollRows(),
-            ragdollScene(),
-            batch,
-            schedule(30, 180),
-            () => 0,
-            undefined,
-            undefined,
-            undefined,
-            LOCALIZED,
-        );
-        console.log(
-            JSON.stringify({
-                scene: "ragdoll",
-                steps: schedule(30, 180),
-                worlds: WORLDS,
-                ...summary(held),
-                adapter: app.world.gpu.adapter,
-            }),
-        );
-        expect(held.consistent).toBe(true);
-    } finally {
-        batch.dispose();
-        app.dispose();
-    }
-});
+stochastic(
+    "ragdoll: every world at every step of the fall equals upstream's step from the port's state",
+    async () => {
+        const { app, device: gpu } = await device();
+        const batch = new RagdollBatch(gpu, WORLDS);
+        try {
+            const held = await hold(
+                ragdollRows(),
+                ragdollScene(),
+                batch,
+                schedule(30, 180),
+                () => 0,
+                undefined,
+                undefined,
+                undefined,
+                LOCALIZED,
+            );
+            console.log(
+                JSON.stringify({
+                    scene: "ragdoll",
+                    steps: schedule(30, 180),
+                    worlds: WORLDS,
+                    ...summary(held),
+                    adapter: app.world.gpu.adapter,
+                }),
+            );
+            expect(held.consistent).toBe(true);
+        } finally {
+            batch.dispose();
+            app.dispose();
+        }
+    },
+);
 
 /** Full-scale torques held 20 steps then reversed, every motor together on even worlds and in
  * alternating phases on odd ones, as the whole-rollout smoke test drives them. */
@@ -672,8 +685,10 @@ async function holdHumanoid(steps: number) {
     }
 }
 
-test(`humanoid: every world at every step of ${schedule(30, 1500)} torque-driven steps equals upstream's step from the port's state`, () =>
-    holdHumanoid(schedule(30, 1500)));
+stochastic(
+    `humanoid: every world at every step of ${schedule(30, 1500)} torque-driven steps equals upstream's step from the port's state`,
+    () => holdHumanoid(schedule(30, 1500)),
+);
 
 // The expected-error test: each perturbed port stage, and a gross readback error where a world may be
 // excluded, must fail the scene's consistency test over its schedule, its count above the threshold
@@ -701,7 +716,7 @@ const perturbations: [string, string, string, string][] = [
 // Every probe runs in bun run test too, over a 45-step schedule, which the ground contacts' friction
 // cap needs: its first world-step out of bound is step 45.
 for (const [name, , from, to] of perturbations) {
-    test(`ragdoll: ${name} fails the consistency test`, async () => {
+    stochastic(`ragdoll: ${name} fails the consistency test`, async () => {
         const { app, device: gpu } = await device();
         const batch = new PhysicsBatch(gpu, WORLDS, ragdollRows(), {
             shader: (code) => {
@@ -731,34 +746,39 @@ for (const [name, , from, to] of perturbations) {
 // failing world reaches the exclusion path, which must not forgive a gross error either. (Under the
 // perturbed-input spread this probe sat at step 157, where rolling was; under the 299-run spread no
 // rolling decision is taken the other way within 160 steps.)
-test("ragdoll: 100 m/s on body 10 at step 5, where a world may be excluded, fails the consistency test through the exclusion", async () => {
-    const { app, device: gpu } = await device();
-    const batch = new RagdollBatch(gpu, WORLDS);
-    const rows = ragdollRows();
-    try {
-        const held = await hold(
-            rows,
-            ragdollScene(),
-            batch,
-            schedule(45, 180),
-            () => 0,
-            (step, after) => {
-                if (step !== 5) return;
-                const f = new Float32Array(after.bodies.buffer);
-                for (let w = 0; w < WORLDS; w++)
-                    f[(w * rows.bodyCount + 10) * BODY_FLOATS + 8] += 100;
-            },
-        );
-        console.log(JSON.stringify({ perturbation: "100 m/s at step 5", ...probeSummary(held) }));
-        expect(held.consistent).toBe(false);
-        expect(held.at.some((at) => at.startsWith("step 5,") && /exclu/.test(at))).toBe(true);
-    } finally {
-        batch.dispose();
-        app.dispose();
-    }
-});
+stochastic(
+    "ragdoll: 100 m/s on body 10 at step 5, where a world may be excluded, fails the consistency test through the exclusion",
+    async () => {
+        const { app, device: gpu } = await device();
+        const batch = new RagdollBatch(gpu, WORLDS);
+        const rows = ragdollRows();
+        try {
+            const held = await hold(
+                rows,
+                ragdollScene(),
+                batch,
+                schedule(45, 180),
+                () => 0,
+                (step, after) => {
+                    if (step !== 5) return;
+                    const f = new Float32Array(after.bodies.buffer);
+                    for (let w = 0; w < WORLDS; w++)
+                        f[(w * rows.bodyCount + 10) * BODY_FLOATS + 8] += 100;
+                },
+            );
+            console.log(
+                JSON.stringify({ perturbation: "100 m/s at step 5", ...probeSummary(held) }),
+            );
+            expect(held.consistent).toBe(false);
+            expect(held.at.some((at) => at.startsWith("step 5,") && /exclu/.test(at))).toBe(true);
+        } finally {
+            batch.dispose();
+            app.dispose();
+        }
+    },
+);
 
-test("cold, warm and partly warm result caches give bit-equal holds", async () => {
+stochastic("cold, warm and partly warm result caches give bit-equal holds", async () => {
     const holdWith = async (cache: string | undefined) => {
         const { app, device: gpu } = await device();
         const batch = new RagdollBatch(gpu, WORLDS);
