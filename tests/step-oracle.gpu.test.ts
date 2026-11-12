@@ -34,10 +34,12 @@ import {
     ragdollScene,
 } from "./step-oracle";
 import {
+    fromWire,
     type Localized,
     type LocalizedCandidate,
     largest,
     NULL_RUNS,
+    toWire,
     type WorldStepScore,
     type WorldStepTask,
 } from "./step-oracle-world";
@@ -369,12 +371,49 @@ async function hold(
     return held;
 }
 
-/** Judges tasks across one worker thread per core, each with its own oracle and one lane. */
+/** Judges tasks across one worker thread per core, each with its own oracle and one lane: here, or,
+ * when STEP_ORACLE_JUDGE names a shell command that runs step-oracle-judge.ts (on a lane host, over
+ * ssh), there, so the port's host keeps its cores. A cache path is the judge host's. */
 async function judgeAll(
     scene: StepScene,
     tasks: WorldStepTask[],
     cache?: string,
 ): Promise<WorldStepScore[]> {
+    const remote = process.env.STEP_ORACLE_JUDGE;
+    if (remote) {
+        const judge = Bun.spawn(["sh", "-c", remote], {
+            stdin: "pipe",
+            stdout: "pipe",
+            stderr: "inherit",
+        });
+        judge.stdin.write(`${toWire({ scene, cache })}\n`);
+        for (const [id, task] of tasks.entries()) judge.stdin.write(`${toWire({ id, task })}\n`);
+        judge.stdin.end();
+        const scores: WorldStepScore[] = new Array(tasks.length);
+        let buffered = "";
+        let received = 0;
+        const decoder = new TextDecoder();
+        for await (const chunk of judge.stdout) {
+            buffered += decoder.decode(chunk, { stream: true });
+            const lines = buffered.split("\n");
+            buffered = lines.pop()!;
+            for (const line of lines) {
+                const message = fromWire(line) as {
+                    id: number;
+                    score?: WorldStepScore;
+                    error?: string;
+                };
+                if (message.error) throw new Error(message.error);
+                scores[message.id] = message.score!;
+                received++;
+            }
+        }
+        if ((await judge.exited) !== 0 || received !== tasks.length)
+            throw new Error(
+                `the judge returned ${received} of ${tasks.length} scores (exit ${judge.exitCode})`,
+            );
+        return scores;
+    }
     const count = Math.min(availableParallelism(), tasks.length);
     const workers = Array.from(
         { length: count },

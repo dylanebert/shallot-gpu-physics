@@ -530,3 +530,21 @@ export async function judge(
         profile,
     };
 }
+
+/** A judge's line on its pipe: JSON that keeps -0, non-finite numbers and bigints. */
+export const toWire = (value: unknown) =>
+    JSON.stringify(value, (_, v) =>
+        typeof v === "bigint"
+            ? `\u0000big${v}`
+            : typeof v === "number" && (Object.is(v, -0) || !Number.isFinite(v))
+              ? `\u0000num${Object.is(v, -0) ? "-0" : String(v)}`
+              : v,
+    );
+export const fromWire = (line: string): unknown =>
+    JSON.parse(line, (_, v) =>
+        typeof v === "string" && v.startsWith("\u0000big")
+            ? BigInt(v.slice(4))
+            : typeof v === "string" && v.startsWith("\u0000num")
+              ? Number(v.slice(4))
+              : v,
+    );
