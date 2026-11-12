@@ -1101,7 +1101,10 @@ test("cold, warm and partly warm result caches give bit-equal holds", async () =
                 undefined,
                 cache,
             );
-            return held;
+            // Wall times, and where a null run's maximum fell (known only when its scores are
+            // computed, not read), describe the run, not its verdict.
+            const { timing: _, oracleProfile: __, nullRatioAt: ___, ...verdict } = held;
+            return verdict;
         } finally {
             batch.dispose();
             app.dispose();
