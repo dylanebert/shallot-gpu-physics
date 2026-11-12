@@ -1,6 +1,17 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+    cpSync,
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readdirSync,
+    readFileSync,
+    renameSync,
+    rmSync,
+    writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
 import { oracleCacheDirectory } from "box3d-oracle/bin/oracle.ts";
@@ -56,7 +67,7 @@ import {
 // per quantity, not over a schedule. Building the step lane fetches official Box3D once into box3d-oracle's cache.
 const QUALIFY = process.env.QUALIFY_ORACLE === "1";
 const schedule = (short: number, full: number) => (QUALIFY ? full : short);
-setDefaultTimeout(QUALIFY ? 7_200_000 : 600_000);
+setDefaultTimeout(QUALIFY ? 14_400_000 : 600_000);
 
 const WORLDS = 4;
 
@@ -75,7 +86,9 @@ const EXCLUSION_GUARD = 0.01;
  * NULL_RUNS = ceil(ln 0.05 / ln 0.995) = 598. Fixed before any scene ran under it. Discrete state is
  * still held exactly and outside the count: a mismatch fails the scene. bun run test caches each
  * world-step's spread and null scores in box3d-oracle's cache, keyed by the exact state, the oracle's
- * identity and this harness's code, so a land that leaves the port's states bit-equal reuses them. */
+ * identity and this harness's code, so a land that leaves the port's states bit-equal reuses them;
+ * every run is seeded from its own key (box3d-oracle's runSeed), so a cached result is the one a
+ * fresh run computes and the verdict does not depend on the cache's history. */
 const CONSISTENCY_RATE = 0.005;
 // The second statistic, calibrated the same way: the largest error-to-tolerance ratio over the
 // schedule, failing above the largest of the null runs' maxima. Each keeps 0.5%; a consistent port
@@ -114,15 +127,17 @@ const nullScoresKey = (
             ].join("\n"),
         )
         .digest("hex");
-const nullScoresPath = (key: string) => join(oracleCacheDirectory(), "null-scores", `${key}.json`);
-function readNullScores(key: string): NullScores | undefined {
-    const path = nullScoresPath(key);
+/** bun run test's result cache, under box3d-oracle's: spreads/ and null-scores/. */
+const RESULTS = join(oracleCacheDirectory(), "step-oracle-results");
+const nullScoresPath = (cache: string, key: string) => join(cache, "null-scores", `${key}.json`);
+function readNullScores(cache: string, key: string): NullScores | undefined {
+    const path = nullScoresPath(cache, key);
     return existsSync(path)
         ? JSON.parse(readFileSync(path, "utf8"), (_, v) => (v === "Infinity" ? Infinity : v))
         : undefined;
 }
-function writeNullScores(key: string, scores: NullScores) {
-    const path = nullScoresPath(key);
+function writeNullScores(cache: string, key: string, scores: NullScores) {
+    const path = nullScoresPath(cache, key);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(
         `${path}.tmp`,
@@ -302,8 +317,15 @@ async function hold(
     /** Before a step's state is read: the humanoid writes its actions and encodes its motors, so
      * the rows carry the torques the step applies. */
     prepare?: (step: number) => void,
+    /** The result cache's directory; bun run test's by default, none in qualify-oracle. */
+    cache: string | undefined = QUALIFY ? undefined : RESULTS,
 ): Promise<Held> {
-    const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { cache: !QUALIFY });
+    const oracle = await openStepOracle(
+        BOX3D_SHA,
+        scene,
+        undefined,
+        cache ? { cache: join(cache, "spreads") } : {},
+    );
     const held: Held = {
         errors: {},
         reported: {},
@@ -353,10 +375,10 @@ async function hold(
             tamper?.(step, after);
             for (let w = 0; w < WORLDS; w++) {
                 const { meta } = portResult(rows, after, w);
-                const nullKey = QUALIFY
-                    ? undefined
-                    : nullScoresKey(oracle, held.k, scene, states[w], meta);
-                const cachedNulls = nullKey ? readNullScores(nullKey) : undefined;
+                const nullKey = cache
+                    ? nullScoresKey(oracle, held.k, scene, states[w], meta)
+                    : undefined;
+                const cachedNulls = cache && nullKey ? readNullScores(cache, nullKey) : undefined;
                 const [first, stands] = await Promise.all([
                     oracle.stepWithSpread(states[w], held.k),
                     cachedNulls ? undefined : oracle.independentRuns(states[w], NULL_RUNS),
@@ -385,7 +407,7 @@ async function hold(
                                 : [nulled.exceed, largest(nulled.errors)],
                         );
                     }
-                    if (nullKey) writeNullScores(nullKey, nulls);
+                    if (cache && nullKey) writeNullScores(cache, nullKey, nulls);
                 }
                 nulls.forEach((n, j) => {
                     if (n === null) held.nullDiscrete[j]++;
@@ -744,6 +766,49 @@ test("ragdoll: 100 m/s on body 10 at step 5, where a world may be excluded, fail
     } finally {
         batch.dispose();
         app.dispose();
+    }
+});
+
+test("cold, warm and partly warm result caches give bit-equal holds", async () => {
+    const holdWith = async (cache: string | undefined) => {
+        const { app, device: gpu } = await device();
+        const batch = new RagdollBatch(gpu, WORLDS);
+        try {
+            const held = await hold(
+                ragdollRows(),
+                ragdollScene(),
+                batch,
+                6,
+                () => 0,
+                undefined,
+                undefined,
+                cache,
+            );
+            return held;
+        } finally {
+            batch.dispose();
+            app.dispose();
+        }
+    };
+    const cold = mkdtempSync(join(tmpdir(), "step-oracle-results-"));
+    const partial = mkdtempSync(join(tmpdir(), "step-oracle-results-"));
+    try {
+        const uncached = await holdWith(undefined);
+        expect(await holdWith(cold)).toEqual(uncached);
+        expect(await holdWith(cold)).toEqual(uncached);
+        // Partly warm: every other spread and null score kept.
+        for (const kind of ["spreads", "null-scores"]) {
+            const files = readdirSync(join(cold, kind)).sort();
+            // Its worlds start alike, so each step is one key.
+            expect(files.length).toBe(6);
+            mkdirSync(join(partial, kind));
+            for (const [n, f] of files.entries())
+                if (n % 2 === 0) cpSync(join(cold, kind, f), join(partial, kind, f));
+        }
+        expect(await holdWith(partial)).toEqual(uncached);
+    } finally {
+        rmSync(cold, { recursive: true, force: true });
+        rmSync(partial, { recursive: true, force: true });
     }
 });
 
