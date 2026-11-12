@@ -131,6 +131,32 @@ function remoteJudge(command: string): Judge {
     };
 }
 
+/** One worker on this host, judging one task at a time in the order asked: what the shared judge's
+ * parallel pool must equal, every run seeded from its key. */
+export function serialJudge(): Judge {
+    const pool = new Pool(1);
+    let id = 0;
+    let queue: Promise<unknown> = Promise.resolve();
+    return {
+        judge(scene, task, cache) {
+            const run = queue.then(async () => {
+                const answer = await pool.run({
+                    id: id++,
+                    sceneKey: sceneKey(scene),
+                    scene,
+                    cache,
+                    task,
+                });
+                if (answer.error) throw new Error(answer.error);
+                return answer.score!;
+            });
+            queue = run.catch(() => undefined);
+            return run;
+        },
+        close: () => pool.close(),
+    };
+}
+
 let local: Judge | undefined;
 let remote: Judge | undefined;
 /** The process's judge: the remote one STEP_ORACLE_JUDGE names, unless `here` asks for this host's. */

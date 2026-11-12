@@ -40,14 +40,13 @@ import {
     ragdollScene,
     type WorldMeta,
 } from "./step-oracle";
-import { closeJudges, sharedJudge } from "./step-oracle-judging";
+import { closeJudges, type Judge, serialJudge, sharedJudge } from "./step-oracle-judging";
 import {
     type Localized,
     type LocalizedCandidate,
     largest,
     NULL_RUNS,
     threshold,
-    type WorldStepScore,
     type WorldStepTask,
 } from "./step-oracle-world";
 
@@ -168,8 +167,8 @@ async function hold(
     cache: string | undefined = QUALIFY ? undefined : RESULTS,
     /** Measure localized sensitivity in world 0 (qualify-oracle's scene holds). */
     localized = false,
-    /** Judge on this host, whatever STEP_ORACLE_JUDGE names (a test that reads the cache here). */
-    here = false,
+    /** The judge: the process's shared one by default (step-oracle-judging.ts). */
+    judge: Judge = sharedJudge(),
 ): Promise<Held> {
     const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
     const held: Held = {
@@ -282,7 +281,7 @@ async function hold(
     });
     const firstOf = [...groups.values()];
     held.distinct = firstOf.length;
-    const judged = await judgeAll(scene, firstOf, cache, here);
+    const judged = await Promise.all(firstOf.map((task) => judge.judge(scene, task, cache)));
     const scores = new Map(firstOf.map((t, n) => [t, judged[n]]));
     held.timing.judged = performance.now() - started;
     for (const s of judged) {
@@ -404,19 +403,6 @@ async function hold(
         held.ratio <= held.ratioThreshold &&
         held.excludedSteps <= EXCLUSION_GUARD * steps * WORLDS;
     return held;
-}
-
-/** Judges a hold's tasks on the process's shared judge (step-oracle-judging.ts): one pool of worker
- * threads here, or the remote judge STEP_ORACLE_JUDGE names on a lane host, so the port's host keeps
- * its cores; `here` asks for this host's. A cache path is the judge host's. */
-function judgeAll(
-    scene: StepScene,
-    tasks: WorldStepTask[],
-    cache?: string,
-    here = false,
-): Promise<WorldStepScore[]> {
-    const judge = sharedJudge(here);
-    return Promise.all(tasks.map((task) => judge.judge(scene, task, cache)));
 }
 
 /** A probe's consistency test: its count and discrete mismatches against its threshold. */
@@ -768,7 +754,7 @@ stochastic("cold, warm and partly warm result caches give bit-equal holds", asyn
                 undefined,
                 cache,
                 false,
-                true,
+                sharedJudge(true),
             );
             // Wall times, and where a null run's maximum fell (known only when its scores are
             // computed, not read), describe the run, not its verdict.
@@ -798,6 +784,42 @@ stochastic("cold, warm and partly warm result caches give bit-equal holds", asyn
     } finally {
         rmSync(cold, { recursive: true, force: true });
         rmSync(partial, { recursive: true, force: true });
+    }
+});
+
+stochastic("the shared parallel judge and a serial one judge a hold bit-equal", async () => {
+    const holdWith = async (judge: Judge) => {
+        const { app, device: gpu } = await device();
+        const batch = new RagdollBatch(gpu, WORLDS);
+        try {
+            const held = await hold(
+                ragdollRows(),
+                ragdollScene(),
+                batch,
+                6,
+                () => 0,
+                undefined,
+                undefined,
+                undefined,
+                false,
+                judge,
+            );
+            // Wall times describe the run, not its verdict.
+            const { timing: _, oracleProfile: __, ...verdict } = held;
+            return verdict;
+        } finally {
+            batch.dispose();
+            app.dispose();
+        }
+    };
+    const serial = serialJudge();
+    try {
+        // Both on this host, so the comparison is the pool's parallelism, not two hosts' builds.
+        const parallel = await holdWith(sharedJudge(true));
+        expect(await holdWith(serial)).toEqual(parallel);
+        expect(parallel.distinct).toBe(6);
+    } finally {
+        serial.close();
     }
 });
 
