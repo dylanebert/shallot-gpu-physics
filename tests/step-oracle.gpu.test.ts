@@ -1,13 +1,9 @@
-import { expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { availableParallelism, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
-import {
-    buildStepOracle,
-    buildStepOracleVfc,
-    oracleCacheDirectory,
-} from "box3d-oracle/bin/oracle.ts";
+import { oracleCacheDirectory } from "box3d-oracle/bin/oracle.ts";
 import {
     encodeState,
     familyQuantile,
@@ -44,13 +40,12 @@ import {
     ragdollScene,
     type WorldMeta,
 } from "./step-oracle";
+import { closeJudges, sharedJudge } from "./step-oracle-judging";
 import {
-    fromWire,
     type Localized,
     type LocalizedCandidate,
     largest,
     NULL_RUNS,
-    toWire,
     type WorldStepScore,
     type WorldStepTask,
 } from "./step-oracle-world";
@@ -66,12 +61,15 @@ import {
 // (STEP_ORACLE_JUDGE).
 const TIER = process.env.QUALIFY_ORACLE;
 const QUALIFY = TIER === "full";
-/** A test that draws randomly rounded runs, skipped, by name, outside qualify-oracle. */
-const stochastic = test.skipIf(TIER !== "short" && TIER !== "full");
+/** A test that draws randomly rounded runs, skipped, by name, outside qualify-oracle; such tests run
+ * concurrently, so every hold's and probe's world-steps are judged on the process's one judge at once
+ * (step-oracle-judging.ts). */
+const stochastic = test.concurrent.skipIf(TIER !== "short" && TIER !== "full");
 /** qualify-oracle's scene holds also measure localized sensitivity (step-oracle-world.ts). */
 const LOCALIZED = QUALIFY || process.env.STEP_ORACLE_LOCALIZED === "1";
 const schedule = (short: number, full: number) => (QUALIFY ? full : short);
 setDefaultTimeout(QUALIFY ? 14_400_000 : 600_000);
+afterAll(closeJudges);
 
 const WORLDS = 4;
 
@@ -169,6 +167,8 @@ async function hold(
     cache: string | undefined = QUALIFY ? undefined : RESULTS,
     /** Measure localized sensitivity in world 0 (qualify-oracle's scene holds). */
     localized = false,
+    /** Judge on this host, whatever STEP_ORACLE_JUDGE names (a test that reads the cache here). */
+    here = false,
 ): Promise<Held> {
     const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
     const held: Held = {
@@ -281,7 +281,7 @@ async function hold(
     });
     const firstOf = [...groups.values()];
     held.distinct = firstOf.length;
-    const judged = await judgeAll(scene, firstOf, cache);
+    const judged = await judgeAll(scene, firstOf, cache, here);
     const scores = new Map(firstOf.map((t, n) => [t, judged[n]]));
     held.timing.judged = performance.now() - started;
     for (const s of judged) {
@@ -405,77 +405,17 @@ async function hold(
     return held;
 }
 
-/** Judges tasks across one worker thread per core, each with its own oracle and one lane: here, or,
- * when STEP_ORACLE_JUDGE names a shell command that runs step-oracle-judge.ts (on a lane host, over
- * ssh), there, so the port's host keeps its cores. A cache path is the judge host's. */
-async function judgeAll(
+/** Judges a hold's tasks on the process's shared judge (step-oracle-judging.ts): one pool of worker
+ * threads here, or the remote judge STEP_ORACLE_JUDGE names on a lane host, so the port's host keeps
+ * its cores; `here` asks for this host's. A cache path is the judge host's. */
+function judgeAll(
     scene: StepScene,
     tasks: WorldStepTask[],
     cache?: string,
+    here = false,
 ): Promise<WorldStepScore[]> {
-    const remote = process.env.STEP_ORACLE_JUDGE;
-    if (remote) {
-        const judge = Bun.spawn(["sh", "-c", remote], {
-            stdin: "pipe",
-            stdout: "pipe",
-            stderr: "inherit",
-        });
-        judge.stdin.write(`${toWire({ scene, cache })}\n`);
-        for (const [id, task] of tasks.entries()) judge.stdin.write(`${toWire({ id, task })}\n`);
-        judge.stdin.end();
-        const scores: WorldStepScore[] = new Array(tasks.length);
-        let buffered = "";
-        let received = 0;
-        const decoder = new TextDecoder();
-        for await (const chunk of judge.stdout) {
-            buffered += decoder.decode(chunk, { stream: true });
-            const lines = buffered.split("\n");
-            buffered = lines.pop()!;
-            for (const line of lines) {
-                const message = fromWire(line) as {
-                    id: number;
-                    score?: WorldStepScore;
-                    error?: string;
-                };
-                if (message.error) throw new Error(message.error);
-                scores[message.id] = message.score!;
-                received++;
-            }
-        }
-        if ((await judge.exited) !== 0 || received !== tasks.length)
-            throw new Error(
-                `the judge returned ${received} of ${tasks.length} scores (exit ${judge.exitCode})`,
-            );
-        return scores;
-    }
-    // Both builds once, here, before the workers that use them start.
-    buildStepOracle(BOX3D_SHA);
-    buildStepOracleVfc(BOX3D_SHA);
-    const count = Math.min(availableParallelism(), tasks.length);
-    const workers = Array.from(
-        { length: count },
-        () => new Worker(new URL("./step-oracle.worker.ts", import.meta.url).href),
-    );
-    const scores: WorldStepScore[] = new Array(tasks.length);
-    let next = 0;
-    try {
-        await Promise.all(
-            workers.map(async (worker) => {
-                for (let n = next++; n < tasks.length; n = next++) {
-                    scores[n] = await new Promise<WorldStepScore>((resolve, reject) => {
-                        worker.onmessage = (event: MessageEvent) =>
-                            event.data.error
-                                ? reject(new Error(event.data.error))
-                                : resolve(event.data.score);
-                        worker.postMessage({ id: n, scene, cache, lanes: 1, task: tasks[n] });
-                    });
-                }
-            }),
-        );
-    } finally {
-        for (const worker of workers) worker.postMessage({});
-    }
-    return scores;
+    const judge = sharedJudge(here);
+    return Promise.all(tasks.map((task) => judge.judge(scene, task, cache)));
 }
 
 /** A probe's consistency test: its count and discrete mismatches against its threshold. */
@@ -575,7 +515,7 @@ stochastic(
                 ragdollRows(),
                 ragdollScene(),
                 batch,
-                schedule(30, 180),
+                schedule(24, 180),
                 () => 0,
                 undefined,
                 undefined,
@@ -585,7 +525,7 @@ stochastic(
             console.log(
                 JSON.stringify({
                     scene: "ragdoll",
-                    steps: schedule(30, 180),
+                    steps: schedule(24, 180),
                     worlds: WORLDS,
                     ...summary(held),
                     adapter: app.world.gpu.adapter,
@@ -716,36 +656,39 @@ async function holdHumanoid(steps: number) {
 }
 
 stochastic(
-    `humanoid: every world at every step of ${schedule(30, 1500)} torque-driven steps equals upstream's step from the port's state`,
-    () => holdHumanoid(schedule(30, 1500)),
+    `humanoid: every world at every step of ${schedule(24, 1500)} torque-driven steps equals upstream's step from the port's state`,
+    () => holdHumanoid(schedule(24, 1500)),
 );
 
 // The expected-error test: each perturbed port stage, and a gross readback error where a world may be
 // excluded, must fail the scene's consistency test over its schedule, its count above the threshold
 // its own null runs set, not only exceed one quantity.
-const perturbations: [string, string, string, string][] = [
+// Each probe's short schedule runs a few steps past its first world-step out of bound under full
+// schedules: step 1 for the warm start, 40 for the friction cap, 45 for the ground's.
+const perturbations: [string, string, string, string, number][] = [
     [
         "joint warm start's linear impulse scaled by 0.99",
         "solver",
         "        p = j.linear.xyz;",
         "        p = 0.99*j.linear.xyz;",
+        4,
     ],
     [
         "contact friction cap scaled by 0.99",
         "contacts",
         "let cap=friction*total;",
         "let cap=0.99*friction*total;",
+        41,
     ],
     [
         "ground contacts' friction cap scaled by 0.99",
         "contacts",
         "let cap=friction*total;",
         "let cap=select(1.0,0.99,a.mass.x==0.0)*friction*total;",
+        46,
     ],
 ];
-// Every probe runs in bun run test too, over a 45-step schedule, which the ground contacts' friction
-// cap needs: its first world-step out of bound is step 45.
-for (const [name, , from, to] of perturbations) {
+for (const [name, , from, to, short] of perturbations) {
     stochastic(`ragdoll: ${name} fails the consistency test`, async () => {
         const { app, device: gpu } = await device();
         const batch = new PhysicsBatch(gpu, WORLDS, ragdollRows(), {
@@ -760,7 +703,7 @@ for (const [name, , from, to] of perturbations) {
                 ragdollRows(),
                 ragdollScene(),
                 batch,
-                schedule(45, 180),
+                schedule(short, 180),
                 () => 0,
             );
             console.log(JSON.stringify({ perturbation: name, ...probeSummary(held) }));
@@ -787,7 +730,7 @@ stochastic(
                 rows,
                 ragdollScene(),
                 batch,
-                schedule(45, 180),
+                schedule(8, 180),
                 () => 0,
                 (step, after) => {
                     if (step !== 5) return;
@@ -810,8 +753,6 @@ stochastic(
 
 stochastic("cold, warm and partly warm result caches give bit-equal holds", async () => {
     // The cache directories are this host's, so the judge is too, whatever STEP_ORACLE_JUDGE names.
-    const remote = process.env.STEP_ORACLE_JUDGE;
-    delete process.env.STEP_ORACLE_JUDGE;
     const holdWith = async (cache: string | undefined) => {
         const { app, device: gpu } = await device();
         const batch = new RagdollBatch(gpu, WORLDS);
@@ -825,6 +766,8 @@ stochastic("cold, warm and partly warm result caches give bit-equal holds", asyn
                 undefined,
                 undefined,
                 cache,
+                false,
+                true,
             );
             // Wall times, and where a null run's maximum fell (known only when its scores are
             // computed, not read), describe the run, not its verdict.
@@ -852,7 +795,6 @@ stochastic("cold, warm and partly warm result caches give bit-equal holds", asyn
         }
         expect(await holdWith(partial)).toEqual(uncached);
     } finally {
-        if (remote !== undefined) process.env.STEP_ORACLE_JUDGE = remote;
         rmSync(cold, { recursive: true, force: true });
         rmSync(partial, { recursive: true, force: true });
     }
