@@ -19,11 +19,15 @@ import {
     encodeState,
     entityOf,
     familyQuantile,
+    JOINT_IMPULSES,
+    resetStepProfile,
     type Spread,
     type StepOracle,
     type StepResult,
     type StepScene,
     type StepState,
+    tolerance as spreadTolerance,
+    stepProfile,
     type Unstable,
 } from "box3d-oracle/bin/step.ts";
 import { ACTION_COUNT, type BatchRows, CartpoleBatch, HumanoidBatch, RagdollBatch } from "../src";
@@ -66,6 +70,8 @@ import {
 // are judged by an ensemble consistency test (NULL_RUNS, below), since box3d-oracle's bounds guarantee
 // per quantity, not over a schedule. Building the step lane fetches official Box3D once into box3d-oracle's cache.
 const QUALIFY = process.env.QUALIFY_ORACLE === "1";
+/** qualify-oracle's scene holds also measure localized sensitivity (localizedProbe). */
+const LOCALIZED = QUALIFY || process.env.STEP_ORACLE_LOCALIZED === "1";
 const schedule = (short: number, full: number) => (QUALIFY ? full : short);
 setDefaultTimeout(QUALIFY ? 14_400_000 : 600_000);
 
@@ -301,6 +307,20 @@ interface Held {
     ratioAt: string;
     nullRatios: number[];
     ratioThreshold: number;
+    /** Wall time by part, in ms: the port's step dispatch, readbacks of its rows (with the GPU's wait),
+     * building the step lane's states, the stochastic runs (a spread's 299 and the 598 null runs, with
+     * their encoding, decoding and bounds), and scoring the port and the null runs; and the oracle's
+     * own split of the stochastic part (box3d-oracle's stepProfile). */
+    timing: { port: number; readback: number; state: number; stochastic: number; scoring: number };
+    oracleProfile: Record<string, number>;
+    /** Where each null run's largest ratio occurred, with its bound model and comparison path. */
+    nullRatioAt: string[];
+    /** The port's two largest world-step ratios, to judge a localized probe at one world-step. */
+    topRatios: { step: number; world: number; ratio: number }[];
+    /** Localized sensitivity, measured, not gated (see localizedProbe), and per place the largest
+     * tolerance over the floor its high-tolerance probe has followed. */
+    localized: Localized[];
+    highRatios: Record<string, number>;
     consistent: boolean;
     maxRatio: number;
     where: string;
@@ -319,6 +339,8 @@ async function hold(
     prepare?: (step: number) => void,
     /** The result cache's directory; bun run test's by default, none in qualify-oracle. */
     cache: string | undefined = QUALIFY ? undefined : RESULTS,
+    /** Measure localized sensitivity in world 0 (qualify-oracle's scene holds). */
+    localized = false,
 ): Promise<Held> {
     const oracle = await openStepOracle(
         BOX3D_SHA,
@@ -326,6 +348,7 @@ async function hold(
         undefined,
         cache ? { cache: join(cache, "spreads") } : {},
     );
+    resetStepProfile();
     const held: Held = {
         errors: {},
         reported: {},
@@ -350,6 +373,12 @@ async function hold(
         ratioAt: "",
         nullRatios: new Array(NULL_RUNS).fill(0),
         ratioThreshold: 0,
+        nullRatioAt: new Array(NULL_RUNS).fill(""),
+        timing: { port: 0, readback: 0, state: 0, stochastic: 0, scoring: 0 },
+        oracleProfile: {},
+        topRatios: [],
+        localized: [],
+        highRatios: {},
         consistent: false,
         maxRatio: 1,
         where: "",
@@ -363,17 +392,28 @@ async function hold(
             const forces = Array.from({ length: WORLDS }, (_, w) => force(step, w));
             if (batch instanceof CartpoleBatch)
                 batch.device.queue.writeBuffer(batch.forces, 0, Float32Array.from(forces));
+            let mark = performance.now();
+            const lap = (part: keyof Held["timing"]) => {
+                const now = performance.now();
+                held.timing[part] += now - mark;
+                mark = now;
+            };
             prepare?.(step);
             const before = await batch.rows();
+            lap("readback");
             const states = forces.map((f, w) => portState(rows, before, w, f, previous[w]));
+            lap("state");
             if (step === 1) {
                 held.quantities = quantitiesPerStep(rows, before) * steps * WORLDS;
                 held.k = familyQuantile(held.quantities);
             }
             batch.step();
+            lap("port");
             const after = await batch.rows();
+            lap("readback");
             tamper?.(step, after);
             for (let w = 0; w < WORLDS; w++) {
+                lap("scoring");
                 const { meta } = portResult(rows, after, w);
                 const nullKey = cache
                     ? nullScoresKey(oracle, held.k, scene, states[w], meta)
@@ -383,6 +423,7 @@ async function hold(
                     oracle.stepWithSpread(states[w], held.k),
                     cachedNulls ? undefined : oracle.independentRuns(states[w], NULL_RUNS),
                 ]);
+                lap("stochastic");
                 const up = upstream(oracle, states[w], first, held.k);
                 const scored = await score(
                     (result, errors, spread, derived) =>
@@ -406,6 +447,35 @@ async function hold(
                                 ? null
                                 : [nulled.exceed, largest(nulled.errors)],
                         );
+                        if (typeof nulled !== "string") {
+                            const j = nulls.length - 1;
+                            const r = largest(nulled.errors);
+                            if (r > held.nullRatios[j]) {
+                                const worst = Object.entries(nulled.errors).sort(
+                                    (x, y) => y[1] - x[1],
+                                )[0];
+                                held.nullRatioAt[j] =
+                                    `step ${step}, world ${w}, ${worst[0]} at ${nulled.derived.worst[worst[0]]}, ${nulled.excluded ? "excluded" : nulled.flipped ? "flipped" : "direct"}`;
+                            }
+                            if (r > NULL_EXTREME && r > (extremes.get(scene) ?? 0)) {
+                                extremes.set(scene, r);
+                                dumpExtreme({
+                                    step,
+                                    world: w,
+                                    run: j,
+                                    ratio: r,
+                                    worst: nulled.derived.worst,
+                                    scene,
+                                    state: states[w],
+                                    upstream: first,
+                                    chosen: nulled.result,
+                                    stand,
+                                    k: held.k,
+                                    excluded: nulled.excluded,
+                                    flipped: nulled.flipped,
+                                });
+                            }
+                        }
                     }
                     if (cache && nullKey) writeNullScores(cache, nullKey, nulls);
                 }
@@ -423,6 +493,19 @@ async function hold(
                     continue;
                 }
                 held.count += scored.exceed;
+                held.topRatios.push({ step, world: w, ratio: largest(scored.errors) });
+                held.topRatios.sort((x, y) => y.ratio - x.ratio);
+                held.topRatios.length = Math.min(2, held.topRatios.length);
+                if (localized && w === 0)
+                    await localizedProbe(
+                        held,
+                        step,
+                        steps,
+                        meta,
+                        portResult(rows, after, w).result,
+                        up,
+                        scored,
+                    );
                 if (largest(scored.errors) > held.ratio) {
                     held.ratio = largest(scored.errors);
                     const worst = Object.entries(scored.errors).sort((x, y) => y[1] - x[1])[0];
@@ -458,12 +541,30 @@ async function hold(
                     held.errors[name] = Math.max(held.errors[name] ?? 0, error);
                 previous[w] = scored.result;
             }
+            lap("scoring");
         }
     } finally {
         oracle.close();
     }
+    held.oracleProfile = { ...stepProfile };
     held.threshold = Math.max(...held.nullCounts);
     held.ratioThreshold = Math.max(...held.nullRatios);
+    // A localized probe changes one world-step's comparison and no state (it edits the readback, not
+    // the GPU rows), so its schedule's null runs, and thresholds, are this hold's.
+    for (const probe of held.localized)
+        for (const m of probe.multiples) {
+            const elsewhere =
+                held.topRatios.find((t) => t.step !== probe.step || t.world !== 0)?.ratio ?? 0;
+            m.count = held.count - probe.cleanExceed + m.exceed;
+            m.largest = Math.max(elsewhere, m.ratio);
+            m.caughtBy =
+                [
+                    m.count > held.threshold ? "count" : "",
+                    m.largest > held.ratioThreshold ? "ratio" : "",
+                ]
+                    .filter(Boolean)
+                    .join("+") || "missed";
+        }
     // The exclusion guard, fixed with the rule, still bounds how much of a scene may be excluded.
     held.consistent =
         held.discrete === 0 &&
@@ -471,6 +572,201 @@ async function hold(
         held.ratio <= held.ratioThreshold &&
         held.excludedSteps <= EXCLUSION_GUARD * steps * WORLDS;
     return held;
+}
+
+/** A null run's world-step ratio above which its inputs and outcome are written out for study. */
+const NULL_EXTREME = 10;
+const extremes = new Map<StepScene, number>();
+function dumpExtreme(
+    event: Record<string, unknown> & {
+        scene: StepScene;
+        state: StepState;
+        upstream: Spread;
+        chosen: StepResult;
+        stand: StepResult;
+    },
+) {
+    const { scene, state, upstream: up, ...rest } = event;
+    const key = Object.values(event.worst as Record<string, string>)[0]?.split(",")[0];
+    const path = join(
+        oracleCacheDirectory(),
+        "null-extremes",
+        `${event.step}-${event.world}-${event.run}.json`,
+    );
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(
+        path,
+        JSON.stringify(
+            {
+                ...rest,
+                request: encodeState(scene, state),
+                scene,
+                direct: up.result,
+                bounds: {
+                    kept: Object.fromEntries(
+                        [...up.kept.values, ...up.kept.vectors].filter(([k]) => key?.startsWith(k)),
+                    ),
+                    all: Object.fromEntries(
+                        [...up.all().values, ...up.all().vectors].filter(([k]) =>
+                            key?.startsWith(k),
+                        ),
+                    ),
+                },
+                unstable: up.unstable,
+                runsKept: up.runsKept,
+            },
+            (_, v) => (typeof v === "bigint" ? v.toString() : v),
+        ),
+    );
+    console.log(`NULL EXTREME ${path}`);
+}
+
+/** One localized probe: a single quantity at one world-step of world 0 set to upstream's value plus
+ * 2, 10 and 100 times its tolerance (along x for a vector), the readback alone changed. */
+interface Localized {
+    place: string;
+    kind: "high" | "floor";
+    step: number;
+    key: string;
+    tolerance: number;
+    model: string;
+    cleanExceed: number;
+    multiples: {
+        m: number;
+        exceed: number;
+        ratio: number;
+        count?: number;
+        largest?: number;
+        caughtBy?: string;
+    }[];
+}
+const MULTIPLES = [2, 10, 100];
+
+async function localizedProbe(
+    held: Held,
+    step: number,
+    steps: number,
+    meta: WorldMeta,
+    port: StepResult,
+    up: Upstream,
+    clean: Scored,
+) {
+    const rn = up.first.result;
+    const kept = up.first.kept;
+    const floor = (x: number[]) => FLOOR * Math.max(1, Math.hypot(...x));
+    const tol = (key: string, x: number[], vector: boolean) => {
+        const b = vector ? kept.vectors.get(key) : kept.values.get(key);
+        const spread = b ? spreadTolerance(b, held.k) : 0;
+        return {
+            tolerance: Math.max(floor(x), spread),
+            ratio: spread / floor(x),
+            model: b?.model ?? "none",
+        };
+    };
+    type Candidate = {
+        place: string;
+        key: string;
+        tolerance: number;
+        ratio: number;
+        model: string;
+        apply: (p: StepResult, delta: number) => void;
+    };
+    const candidates: Candidate[] = [];
+    rn.bodies.forEach((b, i) => {
+        if (!meta.dynamic[i]) return;
+        const t = tol(`bodies.${i}.linearVelocity`, b.linearVelocity, true);
+        candidates.push({
+            place: "body linear velocity",
+            key: `bodies.${i}.linearVelocity`,
+            ...t,
+            apply: (p, d) => {
+                p.bodies[i].linearVelocity = [
+                    b.linearVelocity[0] + d,
+                    b.linearVelocity[1],
+                    b.linearVelocity[2],
+                ];
+            },
+        });
+    });
+    rn.joints.forEach((j, i) => {
+        const names: readonly string[] = JOINT_IMPULSES[meta.jointKinds[i]];
+        const members = names
+            .map((n, k) => [n, k] as const)
+            .filter(([n]) => n.startsWith("linearImpulse.") || n.startsWith("perpImpulse."));
+        if (members.length === 0) return;
+        const base = members[0][0].split(".")[0];
+        const x = members.map(([, k]) => j.impulses[k]);
+        const t = tol(`joints.${i}.impulses.${base}`, x, true);
+        candidates.push({
+            place: "joint impulse",
+            key: `joints.${i}.impulses.${base}`,
+            ...t,
+            apply: (p, d) => {
+                p.joints[i].impulses = j.impulses.map((v, k) => (k === members[0][1] ? v + d : v));
+            },
+        });
+    });
+    rn.contacts.forEach((c, n) => {
+        const point = c.manifold?.points[0];
+        if (!point) return;
+        const key = `contacts.${c.id}.manifold.points.0.normalImpulse`;
+        const t = tol(key, [point.normalImpulse], false);
+        candidates.push({
+            place: "contact normal impulse",
+            key,
+            ...t,
+            apply: (p, d) => {
+                p.contacts[n].manifold!.points[0].normalImpulse = point.normalImpulse + d;
+            },
+        });
+    });
+    for (const place of ["body linear velocity", "joint impulse", "contact normal impulse"]) {
+        const of = candidates.filter((c) => c.place === place);
+        if (of.length === 0) continue;
+        const high = of.reduce((a, b) => (b.ratio > a.ratio ? b : a));
+        const run = async (c: Candidate, kind: "high" | "floor") => {
+            const multiples = [];
+            for (const m of MULTIPLES) {
+                const tampered: StepResult = structuredClone(port);
+                c.apply(tampered, m * c.tolerance);
+                const scored = await score(
+                    (result, errors, spread, derived) =>
+                        compareResults(meta, tampered, result, errors, spread, derived),
+                    up,
+                    held.k,
+                );
+                multiples.push(
+                    typeof scored === "string"
+                        ? { m, exceed: Infinity, ratio: Infinity }
+                        : { m, exceed: scored.exceed, ratio: largest(scored.errors) },
+                );
+            }
+            const entry: Localized = {
+                place,
+                kind,
+                step,
+                key: c.key,
+                tolerance: c.tolerance,
+                model: c.model,
+                cleanExceed: clean.exceed,
+                multiples,
+            };
+            held.localized = held.localized.filter((l) => !(l.place === place && l.kind === kind));
+            held.localized.push(entry);
+        };
+        // The high-tolerance probe follows the largest tolerance over the floor seen so far.
+        if (high.ratio > (held.highRatios[place] ?? 1)) {
+            held.highRatios[place] = high.ratio;
+            await run(high, "high");
+        }
+        const onFloor = of.find((c) => c.ratio < 1);
+        if (
+            onFloor &&
+            step >= Math.ceil(steps / 2) &&
+            !held.localized.some((l) => l.place === place && l.kind === "floor")
+        )
+            await run(onFloor, "floor");
+    }
 }
 
 /** A probe's consistency test: its count and discrete mismatches against its threshold. */
@@ -488,11 +784,16 @@ const probeSummary = (held: Held) => ({
 /** The held JSON without the null counts' full list: their summary. */
 const summary = (held: Held) => {
     const sorted = [...held.nullCounts].sort((a, b) => a - b);
-    const { nullCounts: _, nullRatios, nullDiscrete, ...rest } = held;
+    const { nullCounts: _, nullRatios, nullDiscrete, nullRatioAt, highRatios: __, ...rest } = held;
+    const topNulls = nullRatios
+        .map((ratio, run) => ({ run, ratio, at: nullRatioAt[run] }))
+        .sort((a, b) => b.ratio - a.ratio)
+        .slice(0, 5);
     const ratios = [...nullRatios].sort((a, b) => a - b);
     return {
         ...rest,
         nullRuns: NULL_RUNS,
+        topNulls,
         nullCountQuantiles: {
             min: sorted[0],
             median: sorted[sorted.length >> 1],
@@ -531,6 +832,10 @@ test("cartpole: every world at every step of the forced schedule equals upstream
             batch,
             schedule(60, 600),
             (step, w) => (step <= 150 ? 10 : -10) * (w % 2 === 0 ? 1 : -1),
+            undefined,
+            undefined,
+            undefined,
+            LOCALIZED,
         );
         console.log(
             JSON.stringify({
@@ -552,7 +857,17 @@ test("ragdoll: every world at every step of the fall equals upstream's step from
     const { app, device: gpu } = await device();
     const batch = new RagdollBatch(gpu, WORLDS);
     try {
-        const held = await hold(ragdollRows(), ragdollScene(), batch, schedule(30, 180), () => 0);
+        const held = await hold(
+            ragdollRows(),
+            ragdollScene(),
+            batch,
+            schedule(30, 180),
+            () => 0,
+            undefined,
+            undefined,
+            undefined,
+            LOCALIZED,
+        );
         console.log(
             JSON.stringify({
                 scene: "ragdoll",
@@ -641,6 +956,8 @@ async function holdHumanoid(steps: number) {
                 batch.encodeActions(encoder);
                 gpu.queue.submit([encoder.finish()]);
             },
+            undefined,
+            LOCALIZED,
         );
         // Degrees short of each limit, negative once past it; a lock's band is the default pose's
         // twist ±1 degree, from its spring target.
