@@ -1,35 +1,10 @@
-import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
-import { createHash } from "node:crypto";
-import {
-    cpSync,
-    existsSync,
-    mkdirSync,
-    mkdtempSync,
-    readdirSync,
-    readFileSync,
-    renameSync,
-    rmSync,
-    writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { expect, setDefaultTimeout, test } from "bun:test";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { availableParallelism, tmpdir } from "node:os";
+import { join } from "node:path";
 import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
 import { oracleCacheDirectory } from "box3d-oracle/bin/oracle.ts";
-import {
-    encodeState,
-    entityOf,
-    familyQuantile,
-    JOINT_IMPULSES,
-    resetStepProfile,
-    type Spread,
-    type StepOracle,
-    type StepResult,
-    type StepScene,
-    type StepState,
-    tolerance as spreadTolerance,
-    stepProfile,
-    type Unstable,
-} from "box3d-oracle/bin/step.ts";
+import { encodeState, familyQuantile, type StepScene } from "box3d-oracle/bin/step.ts";
 import { ACTION_COUNT, type BatchRows, CartpoleBatch, HumanoidBatch, RagdollBatch } from "../src";
 import { PhysicsBatch } from "../src/batch";
 import { cartpoleRows } from "../src/cartpole";
@@ -48,10 +23,7 @@ import { BODY_FLOATS, type SceneRows } from "../src/scene";
 import {
     BOX3D_SHA,
     cartpoleScene,
-    compare,
     compareMass,
-    compareResults,
-    type Derived,
     type Errors,
     FLOOR,
     humanoidScene,
@@ -60,17 +32,23 @@ import {
     portState,
     quantitiesPerStep,
     ragdollScene,
-    type Spreads,
-    type WorldMeta,
 } from "./step-oracle";
+import {
+    type Localized,
+    type LocalizedCandidate,
+    largest,
+    NULL_RUNS,
+    type WorldStepScore,
+    type WorldStepTask,
+} from "./step-oracle-world";
 
 // `bun run test` holds each scene over a short schedule; `bun run qualify-oracle` (QUALIFY_ORACLE=1)
 // over its full one with every probe, its printed JSON recorded in the commit that changes the port,
 // the oracle or the statistics. Each schedule has its own N and k and its own null runs: the scenes
-// are judged by an ensemble consistency test (NULL_RUNS, below), since box3d-oracle's bounds guarantee
+// are judged by an ensemble consistency test (step-oracle-world.ts), since box3d-oracle's bounds guarantee
 // per quantity, not over a schedule. Building the step lane fetches official Box3D once into box3d-oracle's cache.
 const QUALIFY = process.env.QUALIFY_ORACLE === "1";
-/** qualify-oracle's scene holds also measure localized sensitivity (localizedProbe). */
+/** qualify-oracle's scene holds also measure localized sensitivity (step-oracle-world.ts). */
 const LOCALIZED = QUALIFY || process.env.STEP_ORACLE_LOCALIZED === "1";
 const schedule = (short: number, full: number) => (QUALIFY ? full : short);
 setDefaultTimeout(QUALIFY ? 14_400_000 : 600_000);
@@ -81,199 +59,9 @@ const WORLDS = 4;
  * the rule: past it the hold stops rather than widening anything. */
 const EXCLUSION_GUARD = 0.01;
 
-/** The ensemble consistency test (pyCECT, Baker et al. 2015, GMD 8:2829; UF-CAM-ECT, Milroy et al.
- * 2018, GMD 11:697): a scene's statistic is its count of quantities out of bound, summed over every
- * world-step of its schedule. NULL_RUNS independent null runs, each a fresh randomly rounded upstream
- * step standing in for the port at every world-step (box3d-oracle's independentRuns, seeded outside the
- * bounds' runs), give the count's null distribution. The port fails the scene when its count exceeds
- * the largest null count, the order statistic whose null exceedance probability is at most
- * CONSISTENCY_RATE (pyCECT's 0.5%) at confidence 0.95 with no assumption on the distribution:
- * P(that probability > CONSISTENCY_RATE) = (1 - CONSISTENCY_RATE)^NULL_RUNS <= 0.05, which fixes
- * NULL_RUNS = ceil(ln 0.05 / ln 0.995) = 598. Fixed before any scene ran under it. Discrete state is
- * still held exactly and outside the count: a mismatch fails the scene. bun run test caches each
- * world-step's spread and null scores in box3d-oracle's cache, keyed by the exact state, the oracle's
- * identity and this harness's code, so a land that leaves the port's states bit-equal reuses them;
- * every run is seeded from its own key (box3d-oracle's runSeed), so a cached result is the one a
- * fresh run computes and the verdict does not depend on the cache's history. */
-const CONSISTENCY_RATE = 0.005;
-// The second statistic, calibrated the same way: the largest error-to-tolerance ratio over the
-// schedule, failing above the largest of the null runs' maxima. Each keeps 0.5%; a consistent port
-// fails a scene with probability at most 1% by the union bound.
-const NULL_RUNS = Math.ceil(Math.log(0.05) / Math.log(1 - CONSISTENCY_RATE));
-
-/** A world-step's largest error over tolerance among its quantities. */
-const largest = (errors: Errors) => Math.max(0, ...Object.values(errors));
-
-/** Null scores, [count, largest ratio] per run or null for a discrete mismatch, cached under the
- * oracle cache by the oracle's identity, k, the exact state, the world's meta and this harness. */
-type NullScores = ([number, number] | null)[];
-const harness = createHash("sha256")
-    .update(
-        ["step-oracle.ts", "step-oracle.gpu.test.ts"]
-            .map((f) => readFileSync(join(import.meta.dir, f), "utf8"))
-            .join("\n"),
-    )
-    .digest("hex");
-const nullScoresKey = (
-    oracle: StepOracle,
-    k: number,
-    scene: StepScene,
-    state: StepState,
-    meta: WorldMeta,
-) =>
-    createHash("sha256")
-        .update(
-            [
-                oracle.identity,
-                harness,
-                NULL_RUNS,
-                k,
-                JSON.stringify(meta),
-                encodeState(scene, state),
-            ].join("\n"),
-        )
-        .digest("hex");
-/** bun run test's result cache, under box3d-oracle's: spreads/ and null-scores/. */
+/** bun run test's result cache, under box3d-oracle's: spreads/ and null-scores/. qualify-oracle keeps
+ * none: it computes each distinct world-step once within a hold, and stays cold. */
 const RESULTS = join(oracleCacheDirectory(), "step-oracle-results");
-/** qualify-oracle's own result cache, new each run and removed after it, so each distinct world-step
- * (a scene's worlds that share actions share states) is computed once and the run stays cold. */
-const QUALIFY_RESULTS = QUALIFY ? mkdtempSync(join(tmpdir(), "qualify-oracle-")) : undefined;
-if (QUALIFY_RESULTS) afterAll(() => rmSync(QUALIFY_RESULTS, { recursive: true, force: true }));
-const nullScoresPath = (cache: string, key: string) => join(cache, "null-scores", `${key}.json`);
-function readNullScores(cache: string, key: string): NullScores | undefined {
-    const path = nullScoresPath(cache, key);
-    return existsSync(path)
-        ? JSON.parse(readFileSync(path, "utf8"), (_, v) => (v === "Infinity" ? Infinity : v))
-        : undefined;
-}
-function writeNullScores(cache: string, key: string, scores: NullScores) {
-    const path = nullScoresPath(cache, key);
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(
-        `${path}.tmp`,
-        JSON.stringify(scores, (_, v) => (v === Infinity ? "Infinity" : v)),
-    );
-    renameSync(`${path}.tmp`, path);
-}
-
-/** A world-step's upstream spreads, the flipped ones computed once on demand and shared between the
- * port and the null runs. */
-interface Upstream {
-    first: Spread;
-    flipped: (decision: Unstable) => Promise<Spread>;
-}
-
-function upstream(oracle: StepOracle, state: StepState, first: Spread, k: number): Upstream {
-    const cache = new Map<string, Promise<Spread>>();
-    return {
-        first,
-        flipped: (decision) => {
-            const key = `${decision.kind} ${decision.id}`;
-            let other = cache.get(key);
-            if (!other)
-                cache.set(
-                    key,
-                    (other = oracle.stepWithSpread({ ...state, flip: [entityOf(decision)] }, k)),
-                );
-            return other;
-        },
-    };
-}
-
-/** One candidate's comparison with one upstream result, or the discrete mismatch that prevents it. */
-type Scored = {
-    exceed: number;
-    result: StepResult;
-    errors: Errors;
-    derived: Derived;
-    flipped: boolean;
-    excluded: boolean;
-    exclusionTried: boolean;
-    unstable: string[];
-    unmatched: number;
-};
-
-/** A port's, or a stand-in's, quantities out of bound at one world-step: the least over upstream's
- * step, its steps with an ill-conditioned decision's other side (box3d-oracle's `unstable`), and,
- * where a randomly rounded run took a decision's other side, the step held to the tolerance over every
- * run (excluded). A candidate whose discrete state differs is not counted; if none matches, the
- * discrete mismatch is returned. */
-async function score(
-    compareTo: (result: StepResult, errors: Errors, spread: Spreads, derived: Derived) => void,
-    { first, flipped }: Upstream,
-    k: number,
-): Promise<Scored | string> {
-    const evaluate = (result: StepResult, spread: Spreads) => {
-        const errors: Errors = {};
-        const derived: Derived = {
-            above: false,
-            ratio: 1,
-            where: "",
-            values: 0,
-            aboveValues: 0,
-            exceed: 0,
-            models: {},
-            aboveModels: {},
-            worst: {},
-        };
-        try {
-            compareTo(result, errors, spread, derived);
-        } catch (error) {
-            return (error as Error).message;
-        }
-        return { result, errors, derived };
-    };
-    const unstable = [...new Set(first.unstable.map((d) => d.kind))];
-    const direct = evaluate(first.result, { bounds: first.kept, k });
-    let best: Scored | string =
-        typeof direct === "string"
-            ? direct
-            : {
-                  ...direct,
-                  exceed: direct.derived.exceed,
-                  flipped: false,
-                  excluded: false,
-                  exclusionTried: false,
-                  unstable,
-                  unmatched: first.unmatched,
-              };
-    const better = (c: Scored) => typeof best === "string" || c.exceed < best.exceed;
-    if (typeof best !== "string" && best.exceed === 0) return best;
-    for (const decision of first.unstable) {
-        const other = await flipped(decision);
-        const c = evaluate(other.result, { bounds: other.kept, k });
-        if (typeof c === "string") continue;
-        const candidate = {
-            ...c,
-            exceed: c.derived.exceed,
-            flipped: true,
-            excluded: false,
-            exclusionTried: false,
-            unstable,
-            unmatched: first.unmatched,
-        };
-        if (better(candidate)) best = candidate;
-        if (candidate.exceed === 0) return candidate;
-    }
-    const justified = first.unstable.filter((d) => d.otherSideRuns > 0);
-    if (justified.length > 0) {
-        const c = evaluate(first.result, { bounds: first.all(), k });
-        if (typeof c !== "string") {
-            const candidate = {
-                ...c,
-                exceed: c.derived.exceed,
-                flipped: false,
-                excluded: true,
-                exclusionTried: true,
-                unstable: [...new Set(justified.map((d) => d.kind))],
-                unmatched: first.unmatched,
-            };
-            if (better(candidate)) best = candidate;
-            else if (typeof best !== "string") best.exclusionTried = true;
-        }
-    }
-    return best;
-}
 
 interface Held {
     /** Each quantity's largest error over its tolerance. */
@@ -283,6 +71,9 @@ interface Held {
     excluded: Record<string, number>;
     excludedSteps: number;
     otherSide: number;
+    /** World-steps whose chosen flipped step changed a contact cache the next state read; the hold
+     * records states from the direct step, so any fails it. */
+    cacheDivergent: number;
     /** Decision occurrences present in only one of a baseline and a randomly rounded run, summed. */
     unmatched: number;
     /** World-steps whose derived tolerance exceeded the floor somewhere, and the largest ratio. */
@@ -312,24 +103,37 @@ interface Held {
     nullRatios: number[];
     ratioThreshold: number;
     /** Wall time by part, in ms: the port's step dispatch, readbacks of its rows (with the GPU's wait),
-     * building the step lane's states, the stochastic runs (a spread's 299 and the 598 null runs, with
-     * their encoding, decoding and bounds), and scoring the port and the null runs; and the oracle's
-     * own split of the stochastic part (box3d-oracle's stepProfile). */
-    timing: { port: number; readback: number; state: number; stochastic: number; scoring: number };
+     * building the step lane's states, the native lane's step for each next state's caches, the
+     * judging's wall time, and, summed over workers, the stochastic runs (a spread's 299 and the 598
+     * null runs, with their encoding, decoding and bounds) and scoring; and the oracle's own split of
+     * the stochastic part summed over workers (box3d-oracle's stepProfile). */
+    timing: {
+        port: number;
+        readback: number;
+        state: number;
+        native: number;
+        judged: number;
+        stochastic: number;
+        scoring: number;
+    };
+    /** Distinct world-steps judged. */
+    distinct: number;
     oracleProfile: Record<string, number>;
     /** Where each null run's largest ratio occurred, with its bound model and comparison path. */
     nullRatioAt: string[];
     /** The port's two largest world-step ratios, to judge a localized probe at one world-step. */
     topRatios: { step: number; world: number; ratio: number }[];
-    /** Localized sensitivity, measured, not gated (see localizedProbe), and per place the largest
-     * tolerance over the floor its high-tolerance probe has followed. */
+    /** Localized sensitivity, measured, not gated (step-oracle-world.ts's localized candidates). */
     localized: Localized[];
-    highRatios: Record<string, number>;
     consistent: boolean;
     maxRatio: number;
     where: string;
 }
 
+/** Holds the port to upstream over a schedule. The port runs it first on the GPU, the native lane
+ * stepping upstream from each of its states to carry the next state's contact caches; then every
+ * distinct world-step (a scene's worlds that share actions share states) is judged once, fanned out
+ * across worker threads each with its own oracle and lane; then the scores are summed in step order. */
 async function hold(
     rows: SceneRows,
     scene: StepScene,
@@ -341,24 +145,19 @@ async function hold(
     /** Before a step's state is read: the humanoid writes its actions and encodes its motors, so
      * the rows carry the torques the step applies. */
     prepare?: (step: number) => void,
-    /** The result cache's directory: bun run test's, or qualify-oracle's for one run. */
-    cache: string | undefined = QUALIFY_RESULTS ?? RESULTS,
+    /** The result cache's directory: bun run test's; none in qualify-oracle. */
+    cache: string | undefined = QUALIFY ? undefined : RESULTS,
     /** Measure localized sensitivity in world 0 (qualify-oracle's scene holds). */
     localized = false,
 ): Promise<Held> {
-    const oracle = await openStepOracle(
-        BOX3D_SHA,
-        scene,
-        undefined,
-        cache ? { cache: join(cache, "spreads") } : {},
-    );
-    resetStepProfile();
+    const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
     const held: Held = {
         errors: {},
         reported: {},
         excluded: {},
         excludedSteps: 0,
         otherSide: 0,
+        cacheDivergent: 0,
         unmatched: 0,
         aboveFloor: 0,
         values: 0,
@@ -378,15 +177,16 @@ async function hold(
         nullRatios: new Array(NULL_RUNS).fill(0),
         ratioThreshold: 0,
         nullRatioAt: new Array(NULL_RUNS).fill(""),
-        timing: { port: 0, readback: 0, state: 0, stochastic: 0, scoring: 0 },
+        timing: { port: 0, readback: 0, state: 0, native: 0, judged: 0, stochastic: 0, scoring: 0 },
         oracleProfile: {},
+        distinct: 0,
         topRatios: [],
         localized: [],
-        highRatios: {},
         consistent: false,
         maxRatio: 1,
         where: "",
     };
+    const tasks: WorldStepTask[] = [];
     try {
         const mass: Errors = {};
         compareMass(rows, oracle, mass);
@@ -417,360 +217,189 @@ async function hold(
             lap("readback");
             tamper?.(step, after);
             for (let w = 0; w < WORLDS; w++) {
-                lap("scoring");
-                const { meta } = portResult(rows, after, w);
-                const nullKey = cache
-                    ? nullScoresKey(oracle, held.k, scene, states[w], meta)
-                    : undefined;
-                const cachedNulls = cache && nullKey ? readNullScores(cache, nullKey) : undefined;
-                const [first, stands] = await Promise.all([
-                    oracle.stepWithSpread(states[w], held.k),
-                    cachedNulls ? undefined : oracle.independentRuns(states[w], NULL_RUNS),
-                ]);
-                lap("stochastic");
-                const up = upstream(oracle, states[w], first, held.k);
-                const scored = await score(
-                    (result, errors, spread, derived) =>
-                        compare(rows, after, w, result, errors, spread, derived),
-                    up,
-                    held.k,
-                );
-                // The null runs: each stand-in held as the port is, its count and largest ratio its own.
-                let nulls = cachedNulls;
-                if (!nulls) {
-                    nulls = [];
-                    for (const stand of stands!) {
-                        const nulled = await score(
-                            (result, errors, spread, derived) =>
-                                compareResults(meta, stand, result, errors, spread, derived),
-                            up,
-                            held.k,
-                        );
-                        nulls.push(
-                            typeof nulled === "string"
-                                ? null
-                                : [nulled.exceed, largest(nulled.errors)],
-                        );
-                        if (typeof nulled !== "string") {
-                            const j = nulls.length - 1;
-                            const r = largest(nulled.errors);
-                            if (r > held.nullRatios[j]) {
-                                const worst = Object.entries(nulled.errors).sort(
-                                    (x, y) => y[1] - x[1],
-                                )[0];
-                                held.nullRatioAt[j] =
-                                    `step ${step}, world ${w}, ${worst[0]} at ${nulled.derived.worst[worst[0]]}, ${nulled.excluded ? "excluded" : nulled.flipped ? "flipped" : "direct"}`;
-                            }
-                            if (r > NULL_EXTREME && r > (extremes.get(scene) ?? 0)) {
-                                extremes.set(scene, r);
-                                dumpExtreme({
-                                    step,
-                                    world: w,
-                                    run: j,
-                                    ratio: r,
-                                    worst: nulled.derived.worst,
-                                    scene,
-                                    state: states[w],
-                                    upstream: first,
-                                    chosen: nulled.result,
-                                    stand,
-                                    k: held.k,
-                                    excluded: nulled.excluded,
-                                    flipped: nulled.flipped,
-                                });
-                            }
-                        }
-                    }
-                    if (cache && nullKey) writeNullScores(cache, nullKey, nulls);
-                }
-                nulls.forEach((n, j) => {
-                    if (n === null) held.nullDiscrete[j]++;
-                    else {
-                        held.nullCounts[j] += n[0];
-                        held.nullRatios[j] = Math.max(held.nullRatios[j], n[1]);
-                    }
+                const { meta, result: port } = portResult(rows, after, w);
+                tasks.push({
+                    step,
+                    world: w,
+                    state: states[w],
+                    meta,
+                    port,
+                    k: held.k,
+                    localized: localized && w === 0,
                 });
-                if (typeof scored === "string") {
-                    held.discrete++;
-                    if (held.at.length < 20) held.at.push(`step ${step}, world ${w}: ${scored}`);
-                    previous[w] = first.result;
-                    continue;
-                }
-                held.count += scored.exceed;
-                held.topRatios.push({ step, world: w, ratio: largest(scored.errors) });
-                held.topRatios.sort((x, y) => y.ratio - x.ratio);
-                held.topRatios.length = Math.min(2, held.topRatios.length);
-                if (localized && w === 0)
-                    await localizedProbe(
-                        held,
-                        step,
-                        steps,
-                        meta,
-                        portResult(rows, after, w).result,
-                        up,
-                        scored,
-                    );
-                if (largest(scored.errors) > held.ratio) {
-                    held.ratio = largest(scored.errors);
-                    const worst = Object.entries(scored.errors).sort((x, y) => y[1] - x[1])[0];
-                    held.ratioAt = `step ${step}, world ${w}, ${worst[0]} at ${scored.derived.worst[worst[0]]}`;
-                }
-                if (scored.exceed > 0 && held.at.length < 20) {
-                    const worst = Object.entries(scored.errors).sort((x, y) => y[1] - x[1])[0];
-                    held.at.push(
-                        `step ${step}, world ${w}: ${scored.exceed} out of bound${scored.flipped ? " (flipped)" : ""}${scored.excluded ? " (excluded)" : scored.exclusionTried ? " (exclusion tried)" : ""}, worst ${worst[0]} ${worst[1]} times its tolerance at ${scored.derived.worst[worst[0]]}`,
-                    );
-                }
-                for (const kind of scored.unstable)
-                    held.reported[kind] = (held.reported[kind] ?? 0) + 1;
-                if (scored.excluded) {
-                    held.excludedSteps++;
-                    for (const kind of scored.unstable)
-                        held.excluded[kind] = (held.excluded[kind] ?? 0) + 1;
-                }
-                if (scored.flipped) held.otherSide++;
-                held.unmatched += scored.unmatched;
-                if (scored.derived.above) held.aboveFloor++;
-                held.values += scored.derived.values;
-                held.aboveValues += scored.derived.aboveValues;
-                for (const [model, n] of Object.entries(scored.derived.models))
-                    held.models[model] = (held.models[model] ?? 0) + n;
-                for (const [model, n] of Object.entries(scored.derived.aboveModels))
-                    held.aboveModels[model] = (held.aboveModels[model] ?? 0) + n;
-                if (scored.derived.ratio > held.maxRatio) {
-                    held.maxRatio = scored.derived.ratio;
-                    held.where = `step ${step}, world ${w}, ${scored.derived.where}`;
-                }
-                for (const [name, error] of Object.entries(scored.errors))
-                    held.errors[name] = Math.max(held.errors[name] ?? 0, error);
-                previous[w] = scored.result;
+                previous[w] = await oracle.step(states[w]);
             }
-            lap("scoring");
+            lap("native");
         }
     } finally {
         oracle.close();
     }
-    held.oracleProfile = { ...stepProfile };
+    // Judge each distinct world-step once, in parallel.
+    const started = performance.now();
+    const keyOf = (t: WorldStepTask) =>
+        JSON.stringify([encodeState(scene, t.state), t.meta, t.port, t.k, t.localized], (_, v) =>
+            Object.is(v, -0) ? "-0" : typeof v === "bigint" ? v.toString() : v,
+        );
+    const distinct = new Map<string, number>();
+    const keys = tasks.map((t) => {
+        const key = keyOf(t);
+        if (!distinct.has(key)) distinct.set(key, distinct.size);
+        return distinct.get(key)!;
+    });
+    const firstOf = [...distinct.values()].map((i) => tasks[keys.indexOf(i)]);
+    held.distinct = firstOf.length;
+    const scores = await judgeAll(scene, firstOf, cache);
+    held.timing.judged = performance.now() - started;
+    for (const s of scores) {
+        held.timing.stochastic += s.time.stochastic;
+        held.timing.scoring += s.time.scoring;
+        for (const [key, v] of Object.entries(s.profile))
+            held.oracleProfile[key] = (held.oracleProfile[key] ?? 0) + v;
+    }
+    const candidates: (LocalizedCandidate & { step: number; cleanExceed: number })[] = [];
+    tasks.forEach((task, n) => {
+        const { step, world: w } = task;
+        const judged = scores[keys[n]];
+        judged.nulls.forEach((score, j) => {
+            if (score === null) held.nullDiscrete[j]++;
+            else {
+                held.nullCounts[j] += score[0];
+                if (score[1] > held.nullRatios[j]) {
+                    held.nullRatios[j] = score[1];
+                    held.nullRatioAt[j] = judged.nullAt[j]
+                        ? `step ${step}, world ${w}, ${judged.nullAt[j]}`
+                        : "";
+                }
+            }
+        });
+        const scored = judged.scored;
+        if (typeof scored === "string") {
+            held.discrete++;
+            if (held.at.length < 20) held.at.push(`step ${step}, world ${w}: ${scored}`);
+            return;
+        }
+        if (judged.cacheDiverges) held.cacheDivergent++;
+        held.count += scored.exceed;
+        held.topRatios.push({ step, world: w, ratio: largest(scored.errors) });
+        held.topRatios.sort((x, y) => y.ratio - x.ratio);
+        held.topRatios.length = Math.min(2, held.topRatios.length);
+        for (const c of judged.candidates)
+            candidates.push({ ...c, step, cleanExceed: scored.exceed });
+        if (largest(scored.errors) > held.ratio) {
+            held.ratio = largest(scored.errors);
+            const worst = Object.entries(scored.errors).sort((x, y) => y[1] - x[1])[0];
+            held.ratioAt = `step ${step}, world ${w}, ${worst[0]} at ${scored.derived.worst[worst[0]]}`;
+        }
+        if (scored.exceed > 0 && held.at.length < 20) {
+            const worst = Object.entries(scored.errors).sort((x, y) => y[1] - x[1])[0];
+            held.at.push(
+                `step ${step}, world ${w}: ${scored.exceed} out of bound${scored.flipped ? " (flipped)" : ""}${scored.excluded ? " (excluded)" : scored.exclusionTried ? " (exclusion tried)" : ""}, worst ${worst[0]} ${worst[1]} times its tolerance at ${scored.derived.worst[worst[0]]}`,
+            );
+        }
+        for (const kind of scored.unstable) held.reported[kind] = (held.reported[kind] ?? 0) + 1;
+        if (scored.excluded) {
+            held.excludedSteps++;
+            for (const kind of scored.unstable)
+                held.excluded[kind] = (held.excluded[kind] ?? 0) + 1;
+        }
+        if (scored.flipped) held.otherSide++;
+        held.unmatched += scored.unmatched;
+        if (scored.derived.above) held.aboveFloor++;
+        held.values += scored.derived.values;
+        held.aboveValues += scored.derived.aboveValues;
+        for (const [model, n] of Object.entries(scored.derived.models))
+            held.models[model] = (held.models[model] ?? 0) + n;
+        for (const [model, n] of Object.entries(scored.derived.aboveModels))
+            held.aboveModels[model] = (held.aboveModels[model] ?? 0) + n;
+        if (scored.derived.ratio > held.maxRatio) {
+            held.maxRatio = scored.derived.ratio;
+            held.where = `step ${step}, world ${w}, ${scored.derived.where}`;
+        }
+        for (const [name, error] of Object.entries(scored.errors))
+            held.errors[name] = Math.max(held.errors[name] ?? 0, error);
+    });
     held.threshold = Math.max(...held.nullCounts);
     held.ratioThreshold = Math.max(...held.nullRatios);
-    // A localized probe changes one world-step's comparison and no state (it edits the readback, not
-    // the GPU rows), so its schedule's null runs, and thresholds, are this hold's.
-    for (const probe of held.localized)
-        for (const m of probe.multiples) {
-            const elsewhere =
-                held.topRatios.find((t) => t.step !== probe.step || t.world !== 0)?.ratio ?? 0;
-            m.count = held.count - probe.cleanExceed + m.exceed;
-            m.largest = Math.max(elsewhere, m.ratio);
-            m.caughtBy =
-                [
-                    m.count > held.threshold ? "count" : "",
-                    m.largest > held.ratioThreshold ? "ratio" : "",
-                ]
-                    .filter(Boolean)
-                    .join("+") || "missed";
+    // The localized probes: per place, the world-step whose tolerance most exceeds the floor, and the
+    // first on the floor from the schedule's middle. A probe changes one comparison and no state (it
+    // edits the readback, not the GPU rows), so its schedule's thresholds are this hold's.
+    for (const place of new Set(candidates.map((c) => c.place))) {
+        const of = candidates.filter((c) => c.place === place);
+        const high = of
+            .filter((c) => c.kind === "high")
+            .reduce<(typeof of)[number] | undefined>(
+                (a, c) => (!a || c.ratio > a.ratio ? c : a),
+                undefined,
+            );
+        const floor = of.find((c) => c.kind === "floor" && c.step >= Math.ceil(steps / 2));
+        for (const c of [high, floor]) {
+            if (!c) continue;
+            const { ratio: _, ...probe } = c;
+            held.localized.push({
+                ...probe,
+                multiples: probe.multiples.map((m) => {
+                    const count = held.count - probe.cleanExceed + m.exceed;
+                    const elsewhere =
+                        held.topRatios.find((t) => t.step !== probe.step || t.world !== 0)?.ratio ??
+                        0;
+                    const largestRatio = Math.max(elsewhere, m.ratio);
+                    return {
+                        ...m,
+                        count,
+                        largest: largestRatio,
+                        caughtBy:
+                            [
+                                count > held.threshold ? "count" : "",
+                                largestRatio > held.ratioThreshold ? "ratio" : "",
+                            ]
+                                .filter(Boolean)
+                                .join("+") || "missed",
+                    };
+                }),
+            });
         }
+    }
     // The exclusion guard, fixed with the rule, still bounds how much of a scene may be excluded.
     held.consistent =
         held.discrete === 0 &&
+        held.cacheDivergent === 0 &&
         held.count <= held.threshold &&
         held.ratio <= held.ratioThreshold &&
         held.excludedSteps <= EXCLUSION_GUARD * steps * WORLDS;
     return held;
 }
 
-/** A null run's world-step ratio above which its inputs and outcome are written out for study. */
-const NULL_EXTREME = 10;
-const extremes = new Map<StepScene, number>();
-function dumpExtreme(
-    event: Record<string, unknown> & {
-        scene: StepScene;
-        state: StepState;
-        upstream: Spread;
-        chosen: StepResult;
-        stand: StepResult;
-    },
-) {
-    const { scene, state, upstream: up, ...rest } = event;
-    const key = Object.values(event.worst as Record<string, string>)[0]?.split(",")[0];
-    const path = join(
-        oracleCacheDirectory(),
-        "null-extremes",
-        `${event.step}-${event.world}-${event.run}.json`,
+/** Judges tasks across one worker thread per core, each with its own oracle and one lane. */
+async function judgeAll(
+    scene: StepScene,
+    tasks: WorldStepTask[],
+    cache?: string,
+): Promise<WorldStepScore[]> {
+    const count = Math.min(availableParallelism(), tasks.length);
+    const workers = Array.from(
+        { length: count },
+        () => new Worker(new URL("./step-oracle.worker.ts", import.meta.url).href),
     );
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(
-        path,
-        JSON.stringify(
-            {
-                ...rest,
-                request: encodeState(scene, state),
-                scene,
-                direct: up.result,
-                bounds: {
-                    kept: Object.fromEntries(
-                        [...up.kept.values, ...up.kept.vectors].filter(([k]) => key?.startsWith(k)),
-                    ),
-                    all: Object.fromEntries(
-                        [...up.all().values, ...up.all().vectors].filter(([k]) =>
-                            key?.startsWith(k),
-                        ),
-                    ),
-                },
-                unstable: up.unstable,
-                runsKept: up.runsKept,
-            },
-            (_, v) => (typeof v === "bigint" ? v.toString() : v),
-        ),
-    );
-    console.log(`NULL EXTREME ${path}`);
-}
-
-/** One localized probe: a single quantity at one world-step of world 0 set to upstream's value plus
- * 2, 10 and 100 times its tolerance (along x for a vector), the readback alone changed. */
-interface Localized {
-    place: string;
-    kind: "high" | "floor";
-    step: number;
-    key: string;
-    tolerance: number;
-    model: string;
-    cleanExceed: number;
-    multiples: {
-        m: number;
-        exceed: number;
-        ratio: number;
-        count?: number;
-        largest?: number;
-        caughtBy?: string;
-    }[];
-}
-const MULTIPLES = [2, 10, 100];
-
-async function localizedProbe(
-    held: Held,
-    step: number,
-    steps: number,
-    meta: WorldMeta,
-    port: StepResult,
-    up: Upstream,
-    clean: Scored,
-) {
-    const rn = up.first.result;
-    const kept = up.first.kept;
-    const floor = (x: number[]) => FLOOR * Math.max(1, Math.hypot(...x));
-    const tol = (key: string, x: number[], vector: boolean) => {
-        const b = vector ? kept.vectors.get(key) : kept.values.get(key);
-        const spread = b ? spreadTolerance(b, held.k) : 0;
-        return {
-            tolerance: Math.max(floor(x), spread),
-            ratio: spread / floor(x),
-            model: b?.model ?? "none",
-        };
-    };
-    type Candidate = {
-        place: string;
-        key: string;
-        tolerance: number;
-        ratio: number;
-        model: string;
-        apply: (p: StepResult, delta: number) => void;
-    };
-    const candidates: Candidate[] = [];
-    rn.bodies.forEach((b, i) => {
-        if (!meta.dynamic[i]) return;
-        const t = tol(`bodies.${i}.linearVelocity`, b.linearVelocity, true);
-        candidates.push({
-            place: "body linear velocity",
-            key: `bodies.${i}.linearVelocity`,
-            ...t,
-            apply: (p, d) => {
-                p.bodies[i].linearVelocity = [
-                    b.linearVelocity[0] + d,
-                    b.linearVelocity[1],
-                    b.linearVelocity[2],
-                ];
-            },
-        });
-    });
-    rn.joints.forEach((j, i) => {
-        const names: readonly string[] = JOINT_IMPULSES[meta.jointKinds[i]];
-        const members = names
-            .map((n, k) => [n, k] as const)
-            .filter(([n]) => n.startsWith("linearImpulse.") || n.startsWith("perpImpulse."));
-        if (members.length === 0) return;
-        const base = members[0][0].split(".")[0];
-        const x = members.map(([, k]) => j.impulses[k]);
-        const t = tol(`joints.${i}.impulses.${base}`, x, true);
-        candidates.push({
-            place: "joint impulse",
-            key: `joints.${i}.impulses.${base}`,
-            ...t,
-            apply: (p, d) => {
-                p.joints[i].impulses = j.impulses.map((v, k) => (k === members[0][1] ? v + d : v));
-            },
-        });
-    });
-    rn.contacts.forEach((c, n) => {
-        const point = c.manifold?.points[0];
-        if (!point) return;
-        const key = `contacts.${c.id}.manifold.points.0.normalImpulse`;
-        const t = tol(key, [point.normalImpulse], false);
-        candidates.push({
-            place: "contact normal impulse",
-            key,
-            ...t,
-            apply: (p, d) => {
-                p.contacts[n].manifold!.points[0].normalImpulse = point.normalImpulse + d;
-            },
-        });
-    });
-    for (const place of ["body linear velocity", "joint impulse", "contact normal impulse"]) {
-        const of = candidates.filter((c) => c.place === place);
-        if (of.length === 0) continue;
-        const high = of.reduce((a, b) => (b.ratio > a.ratio ? b : a));
-        const run = async (c: Candidate, kind: "high" | "floor") => {
-            const multiples = [];
-            for (const m of MULTIPLES) {
-                const tampered: StepResult = structuredClone(port);
-                c.apply(tampered, m * c.tolerance);
-                const scored = await score(
-                    (result, errors, spread, derived) =>
-                        compareResults(meta, tampered, result, errors, spread, derived),
-                    up,
-                    held.k,
-                );
-                multiples.push(
-                    typeof scored === "string"
-                        ? { m, exceed: Infinity, ratio: Infinity }
-                        : { m, exceed: scored.exceed, ratio: largest(scored.errors) },
-                );
-            }
-            const entry: Localized = {
-                place,
-                kind,
-                step,
-                key: c.key,
-                tolerance: c.tolerance,
-                model: c.model,
-                cleanExceed: clean.exceed,
-                multiples,
-            };
-            held.localized = held.localized.filter((l) => !(l.place === place && l.kind === kind));
-            held.localized.push(entry);
-        };
-        // The high-tolerance probe follows the largest tolerance over the floor seen so far.
-        if (high.ratio > (held.highRatios[place] ?? 1)) {
-            held.highRatios[place] = high.ratio;
-            await run(high, "high");
-        }
-        const onFloor = of.find((c) => c.ratio < 1);
-        if (
-            onFloor &&
-            step >= Math.ceil(steps / 2) &&
-            !held.localized.some((l) => l.place === place && l.kind === "floor")
-        )
-            await run(onFloor, "floor");
+    const scores: WorldStepScore[] = new Array(tasks.length);
+    let next = 0;
+    try {
+        await Promise.all(
+            workers.map(async (worker) => {
+                for (let n = next++; n < tasks.length; n = next++) {
+                    scores[n] = await new Promise<WorldStepScore>((resolve, reject) => {
+                        worker.onmessage = (event: MessageEvent) =>
+                            event.data.error
+                                ? reject(new Error(event.data.error))
+                                : resolve(event.data.score);
+                        worker.postMessage({ id: n, scene, cache, lanes: 1, task: tasks[n] });
+                    });
+                }
+            }),
+        );
+    } finally {
+        for (const worker of workers) worker.postMessage({});
     }
+    return scores;
 }
 
 /** A probe's consistency test: its count and discrete mismatches against its threshold. */
@@ -788,7 +417,7 @@ const probeSummary = (held: Held) => ({
 /** The held JSON without the null counts' full list: their summary. */
 const summary = (held: Held) => {
     const sorted = [...held.nullCounts].sort((a, b) => a - b);
-    const { nullCounts: _, nullRatios, nullDiscrete, nullRatioAt, highRatios: __, ...rest } = held;
+    const { nullCounts: _, nullRatios, nullDiscrete, nullRatioAt, ...rest } = held;
     const topNulls = nullRatios
         .map((ratio, run) => ({ run, ratio, at: nullRatioAt[run] }))
         .sort((a, b) => b.ratio - a.ratio)

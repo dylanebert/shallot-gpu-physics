@@ -1,0 +1,532 @@
+// One world-step judged against upstream's spread and its null runs, the work a hold fans out across
+// worker threads (step-oracle.worker.ts): the scoring the ensemble consistency test sums, the result
+// cache it reads, and the localized candidates qualify-oracle measures.
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { oracleCacheDirectory } from "box3d-oracle/bin/oracle.ts";
+import {
+    encodeState,
+    entityOf,
+    JOINT_IMPULSES,
+    type Spread,
+    type StepOracle,
+    type StepResult,
+    type StepScene,
+    type StepState,
+    tolerance as spreadTolerance,
+    stepProfile,
+    type Unstable,
+} from "box3d-oracle/bin/step.ts";
+import {
+    compareResults,
+    type Derived,
+    type Errors,
+    FLOOR,
+    type Spreads,
+    type WorldMeta,
+} from "./step-oracle";
+
+/** The ensemble consistency test (pyCECT, Baker et al. 2015, GMD 8:2829; UF-CAM-ECT, Milroy et al.
+ * 2018, GMD 11:697): a scene's statistic is its count of quantities out of bound, summed over every
+ * world-step of its schedule. NULL_RUNS independent null runs, each a fresh randomly rounded upstream
+ * step standing in for the port at every world-step (box3d-oracle's independentRuns, seeded outside the
+ * bounds' runs), give the count's null distribution. The port fails the scene when its count exceeds
+ * the largest null count, the order statistic whose null exceedance probability is at most
+ * CONSISTENCY_RATE (pyCECT's 0.5%) at confidence 0.95 with no assumption on the distribution:
+ * P(that probability > CONSISTENCY_RATE) = (1 - CONSISTENCY_RATE)^NULL_RUNS <= 0.05, which fixes
+ * NULL_RUNS = ceil(ln 0.05 / ln 0.995) = 598. Fixed before any scene ran under it. Discrete state is
+ * still held exactly and outside the count: a mismatch fails the scene. bun run test caches each
+ * world-step's spread and null scores in box3d-oracle's cache, keyed by the exact state, the oracle's
+ * identity and this harness's code, so a land that leaves the port's states bit-equal reuses them;
+ * every run is seeded from its own key (box3d-oracle's runSeed), so a cached result is the one a
+ * fresh run computes and the verdict does not depend on the cache's history. */
+export const CONSISTENCY_RATE = 0.005;
+// The second statistic, calibrated the same way: the largest error-to-tolerance ratio over the
+// schedule, failing above the largest of the null runs' maxima. Each keeps 0.5%; a consistent port
+// fails a scene with probability at most 1% by the union bound.
+export const NULL_RUNS = Math.ceil(Math.log(0.05) / Math.log(1 - CONSISTENCY_RATE));
+
+/** A world-step's largest error over tolerance among its quantities. */
+export const largest = (errors: Errors) => Math.max(0, ...Object.values(errors));
+
+/** Null scores, [count, largest ratio] per run or null for a discrete mismatch, cached under the
+ * oracle cache by the oracle's identity, k, the exact state, the world's meta and this harness. */
+export type NullScores = ([number, number] | null)[];
+const harness = createHash("sha256")
+    .update(
+        ["step-oracle.ts", "step-oracle-world.ts"]
+            .map((f) => readFileSync(join(import.meta.dir, f), "utf8"))
+            .join("\n"),
+    )
+    .digest("hex");
+export const nullScoresKey = (
+    oracle: StepOracle,
+    k: number,
+    scene: StepScene,
+    state: StepState,
+    meta: WorldMeta,
+) =>
+    createHash("sha256")
+        .update(
+            [
+                oracle.identity,
+                harness,
+                NULL_RUNS,
+                k,
+                JSON.stringify(meta),
+                encodeState(scene, state),
+            ].join("\n"),
+        )
+        .digest("hex");
+const nullScoresPath = (cache: string, key: string) => join(cache, "null-scores", `${key}.json`);
+export function readNullScores(cache: string, key: string): NullScores | undefined {
+    const path = nullScoresPath(cache, key);
+    return existsSync(path)
+        ? JSON.parse(readFileSync(path, "utf8"), (_, v) => (v === "Infinity" ? Infinity : v))
+        : undefined;
+}
+export function writeNullScores(cache: string, key: string, scores: NullScores) {
+    const path = nullScoresPath(cache, key);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(
+        `${path}.tmp`,
+        JSON.stringify(scores, (_, v) => (v === Infinity ? "Infinity" : v)),
+    );
+    renameSync(`${path}.tmp`, path);
+}
+
+/** A world-step's upstream spreads, the flipped ones computed once on demand and shared between the
+ * port and the null runs. */
+export interface Upstream {
+    first: Spread;
+    flipped: (decision: Unstable) => Promise<Spread>;
+}
+
+export function upstream(oracle: StepOracle, state: StepState, first: Spread, k: number): Upstream {
+    const cache = new Map<string, Promise<Spread>>();
+    return {
+        first,
+        flipped: (decision) => {
+            const key = `${decision.kind} ${decision.id}`;
+            let other = cache.get(key);
+            if (!other)
+                cache.set(
+                    key,
+                    (other = oracle.stepWithSpread({ ...state, flip: [entityOf(decision)] }, k)),
+                );
+            return other;
+        },
+    };
+}
+
+/** One candidate's comparison with one upstream result, or the discrete mismatch that prevents it. */
+export type Scored = {
+    exceed: number;
+    result: StepResult;
+    errors: Errors;
+    derived: Derived;
+    flipped: boolean;
+    excluded: boolean;
+    exclusionTried: boolean;
+    unstable: string[];
+    unmatched: number;
+};
+
+/** A port's, or a stand-in's, quantities out of bound at one world-step: the least over upstream's
+ * step, its steps with an ill-conditioned decision's other side (box3d-oracle's `unstable`), and,
+ * where a randomly rounded run took a decision's other side, the step held to the tolerance over every
+ * run (excluded). A candidate whose discrete state differs is not counted; if none matches, the
+ * discrete mismatch is returned. */
+export async function score(
+    compareTo: (result: StepResult, errors: Errors, spread: Spreads, derived: Derived) => void,
+    { first, flipped }: Upstream,
+    k: number,
+): Promise<Scored | string> {
+    const evaluate = (result: StepResult, spread: Spreads) => {
+        const errors: Errors = {};
+        const derived: Derived = {
+            above: false,
+            ratio: 1,
+            where: "",
+            values: 0,
+            aboveValues: 0,
+            exceed: 0,
+            models: {},
+            aboveModels: {},
+            worst: {},
+        };
+        try {
+            compareTo(result, errors, spread, derived);
+        } catch (error) {
+            return (error as Error).message;
+        }
+        return { result, errors, derived };
+    };
+    const unstable = [...new Set(first.unstable.map((d) => d.kind))];
+    const direct = evaluate(first.result, { bounds: first.kept, k });
+    let best: Scored | string =
+        typeof direct === "string"
+            ? direct
+            : {
+                  ...direct,
+                  exceed: direct.derived.exceed,
+                  flipped: false,
+                  excluded: false,
+                  exclusionTried: false,
+                  unstable,
+                  unmatched: first.unmatched,
+              };
+    const better = (c: Scored) => typeof best === "string" || c.exceed < best.exceed;
+    if (typeof best !== "string" && best.exceed === 0) return best;
+    for (const decision of first.unstable) {
+        const other = await flipped(decision);
+        const c = evaluate(other.result, { bounds: other.kept, k });
+        if (typeof c === "string") continue;
+        const candidate = {
+            ...c,
+            exceed: c.derived.exceed,
+            flipped: true,
+            excluded: false,
+            exclusionTried: false,
+            unstable,
+            unmatched: first.unmatched,
+        };
+        if (better(candidate)) best = candidate;
+        if (candidate.exceed === 0) return candidate;
+    }
+    const justified = first.unstable.filter((d) => d.otherSideRuns > 0);
+    if (justified.length > 0) {
+        const c = evaluate(first.result, { bounds: first.all(), k });
+        if (typeof c !== "string") {
+            const candidate = {
+                ...c,
+                exceed: c.derived.exceed,
+                flipped: false,
+                excluded: true,
+                exclusionTried: true,
+                unstable: [...new Set(justified.map((d) => d.kind))],
+                unmatched: first.unmatched,
+            };
+            if (better(candidate)) best = candidate;
+            else if (typeof best !== "string") best.exclusionTried = true;
+        }
+    }
+    return best;
+}
+
+/** A null run's world-step ratio above which its inputs and outcome are written out for study. */
+export const NULL_EXTREME = 10;
+const extremes = new Map<StepScene, number>();
+export function dumpExtreme(
+    event: Record<string, unknown> & {
+        scene: StepScene;
+        state: StepState;
+        upstream: Spread;
+        chosen: StepResult;
+        stand: StepResult;
+    },
+) {
+    const { scene, state, upstream: up, ...rest } = event;
+    const key = Object.values(event.worst as Record<string, string>)[0]?.split(",")[0];
+    const path = join(
+        oracleCacheDirectory(),
+        "null-extremes",
+        `${event.step}-${event.world}-${event.run}.json`,
+    );
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(
+        path,
+        JSON.stringify(
+            {
+                ...rest,
+                request: encodeState(scene, state),
+                scene,
+                direct: up.result,
+                bounds: {
+                    kept: Object.fromEntries(
+                        [...up.kept.values, ...up.kept.vectors].filter(([k]) => key?.startsWith(k)),
+                    ),
+                    all: Object.fromEntries(
+                        [...up.all().values, ...up.all().vectors].filter(([k]) =>
+                            key?.startsWith(k),
+                        ),
+                    ),
+                },
+                unstable: up.unstable,
+                runsKept: up.runsKept,
+            },
+            (_, v) => (typeof v === "bigint" ? v.toString() : v),
+        ),
+    );
+    console.log(`NULL EXTREME ${path}`);
+}
+
+/** One localized probe: a single quantity at one world-step of world 0 set to upstream's value plus
+ * 2, 10 and 100 times its tolerance (along x for a vector), the readback alone changed. A world-step
+ * offers, per place, its candidate with the largest tolerance over the floor (`high`, ratio that
+ * ratio) and its first on the floor (`floor`); the hold picks among them. */
+export interface Localized {
+    place: string;
+    kind: "high" | "floor";
+    step: number;
+    key: string;
+    tolerance: number;
+    model: string;
+    cleanExceed: number;
+    multiples: {
+        m: number;
+        exceed: number;
+        ratio: number;
+        count?: number;
+        largest?: number;
+        caughtBy?: string;
+    }[];
+}
+export const MULTIPLES = [2, 10, 100];
+
+/** A world-step's localized candidates, each with its tampered scores. */
+export type LocalizedCandidate = Omit<Localized, "step" | "cleanExceed"> & { ratio: number };
+
+async function localizedCandidates(
+    meta: WorldMeta,
+    port: StepResult,
+    up: Upstream,
+    k: number,
+): Promise<LocalizedCandidate[]> {
+    const rn = up.first.result;
+    const kept = up.first.kept;
+    const floor = (x: number[]) => FLOOR * Math.max(1, Math.hypot(...x));
+    const tol = (key: string, x: number[], vector: boolean) => {
+        const b = vector ? kept.vectors.get(key) : kept.values.get(key);
+        const spread = b ? spreadTolerance(b, k) : 0;
+        return {
+            tolerance: Math.max(floor(x), spread),
+            ratio: spread / floor(x),
+            model: b?.model ?? "none",
+        };
+    };
+    type Candidate = {
+        place: string;
+        key: string;
+        tolerance: number;
+        ratio: number;
+        model: string;
+        apply: (p: StepResult, delta: number) => void;
+    };
+    const candidates: Candidate[] = [];
+    rn.bodies.forEach((b, i) => {
+        if (!meta.dynamic[i]) return;
+        const t = tol(`bodies.${i}.linearVelocity`, b.linearVelocity, true);
+        candidates.push({
+            place: "body linear velocity",
+            key: `bodies.${i}.linearVelocity`,
+            ...t,
+            apply: (p, d) => {
+                p.bodies[i].linearVelocity = [
+                    b.linearVelocity[0] + d,
+                    b.linearVelocity[1],
+                    b.linearVelocity[2],
+                ];
+            },
+        });
+    });
+    rn.joints.forEach((j, i) => {
+        const names: readonly string[] = JOINT_IMPULSES[meta.jointKinds[i]];
+        const members = names
+            .map((n, m) => [n, m] as const)
+            .filter(([n]) => n.startsWith("linearImpulse.") || n.startsWith("perpImpulse."));
+        if (members.length === 0) return;
+        const base = members[0][0].split(".")[0];
+        const x = members.map(([, m]) => j.impulses[m]);
+        const t = tol(`joints.${i}.impulses.${base}`, x, true);
+        candidates.push({
+            place: "joint impulse",
+            key: `joints.${i}.impulses.${base}`,
+            ...t,
+            apply: (p, d) => {
+                p.joints[i].impulses = j.impulses.map((v, m) => (m === members[0][1] ? v + d : v));
+            },
+        });
+    });
+    rn.contacts.forEach((c, n) => {
+        const point = c.manifold?.points[0];
+        if (!point) return;
+        const key = `contacts.${c.id}.manifold.points.0.normalImpulse`;
+        const t = tol(key, [point.normalImpulse], false);
+        candidates.push({
+            place: "contact normal impulse",
+            key,
+            ...t,
+            apply: (p, d) => {
+                p.contacts[n].manifold!.points[0].normalImpulse = point.normalImpulse + d;
+            },
+        });
+    });
+    const out: LocalizedCandidate[] = [];
+    for (const place of ["body linear velocity", "joint impulse", "contact normal impulse"]) {
+        const of = candidates.filter((c) => c.place === place);
+        if (of.length === 0) continue;
+        const high = of.reduce((a, b) => (b.ratio > a.ratio ? b : a));
+        const onFloor = of.find((c) => c.ratio < 1);
+        for (const [c, kind] of [
+            [high, "high"],
+            [onFloor, "floor"],
+        ] as const) {
+            if (!c || (kind === "high" && !(c.ratio > 1))) continue;
+            const multiples = [];
+            for (const m of MULTIPLES) {
+                const tampered: StepResult = structuredClone(port);
+                c.apply(tampered, m * c.tolerance);
+                const scored = await score(
+                    (result, errors, spread, derived) =>
+                        compareResults(meta, tampered, result, errors, spread, derived),
+                    up,
+                    k,
+                );
+                multiples.push(
+                    typeof scored === "string"
+                        ? { m, exceed: Infinity, ratio: Infinity }
+                        : { m, exceed: scored.exceed, ratio: largest(scored.errors) },
+                );
+            }
+            out.push({
+                place,
+                kind,
+                key: c.key,
+                tolerance: c.tolerance,
+                model: c.model,
+                ratio: c.ratio,
+                multiples,
+            });
+        }
+    }
+    return out;
+}
+
+/** One world-step for the oracle to judge: the port's state before it and result after it, the
+ * world's meta and the schedule's k; `localized` asks for its localized candidates. */
+export interface WorldStepTask {
+    step: number;
+    world: number;
+    state: StepState;
+    meta: WorldMeta;
+    port: StepResult;
+    k: number;
+    localized: boolean;
+}
+
+/** A Scored without its result, which a judged world-step need not return. */
+export type ScoreSummary = Omit<Scored, "result">;
+
+/** A judged world-step: the port's score or its discrete mismatch, whether a flipped step it chose
+ * changed a contact cache the next state reads (the hold records states from the direct step), each
+ * null run's score and, where computed here, where its largest ratio fell, the localized candidates,
+ * and where its time went. */
+export interface WorldStepScore {
+    scored: ScoreSummary | string;
+    cacheDiverges: boolean;
+    nulls: NullScores;
+    nullAt: (string | null)[];
+    candidates: LocalizedCandidate[];
+    time: { stochastic: number; scoring: number };
+    profile: Record<string, number>;
+}
+
+/** Judges one world-step against upstream's spread and NULL_RUNS null runs, reading and writing the
+ * result cache under `cache` if given. */
+export async function judge(
+    oracle: StepOracle,
+    scene: StepScene,
+    task: WorldStepTask,
+    cache?: string,
+): Promise<WorldStepScore> {
+    const { state, meta, port, k } = task;
+    const before = { ...stepProfile };
+    const started = performance.now();
+    const nullKey = cache ? nullScoresKey(oracle, k, scene, state, meta) : undefined;
+    const cachedNulls = cache && nullKey ? readNullScores(cache, nullKey) : undefined;
+    const [first, stands] = await Promise.all([
+        oracle.stepWithSpread(state, k),
+        cachedNulls ? undefined : oracle.independentRuns(state, NULL_RUNS),
+    ]);
+    const stochastic = performance.now() - started;
+    const up = upstream(oracle, state, first, k);
+    const scored = await score(
+        (result, errors, spread, derived) =>
+            compareResults(meta, port, result, errors, spread, derived),
+        up,
+        k,
+    );
+    const nullAt: (string | null)[] = new Array(NULL_RUNS).fill(null);
+    let nulls = cachedNulls;
+    if (!nulls) {
+        nulls = [];
+        for (const stand of stands!) {
+            const nulled = await score(
+                (result, errors, spread, derived) =>
+                    compareResults(meta, stand, result, errors, spread, derived),
+                up,
+                k,
+            );
+            if (typeof nulled === "string") {
+                nulls.push(null);
+                continue;
+            }
+            const r = largest(nulled.errors);
+            nulls.push([nulled.exceed, r]);
+            const worst = Object.entries(nulled.errors).sort((x, y) => y[1] - x[1])[0];
+            if (worst)
+                nullAt[nulls.length - 1] =
+                    `${worst[0]} at ${nulled.derived.worst[worst[0]]}, ${nulled.excluded ? "excluded" : nulled.flipped ? "flipped" : "direct"}`;
+            if (r > NULL_EXTREME && r > (extremes.get(scene) ?? 0)) {
+                extremes.set(scene, r);
+                dumpExtreme({
+                    step: task.step,
+                    world: task.world,
+                    run: nulls.length - 1,
+                    ratio: r,
+                    worst: nulled.derived.worst,
+                    scene,
+                    state,
+                    upstream: first,
+                    chosen: nulled.result,
+                    stand,
+                    k,
+                    excluded: nulled.excluded,
+                    flipped: nulled.flipped,
+                });
+            }
+        }
+        if (cache && nullKey) writeNullScores(cache, nullKey, nulls);
+    }
+    const caches = (r: StepResult) => JSON.stringify(r.contacts.map((c) => [c.id, c.cache]));
+    const cacheDiverges =
+        typeof scored !== "string" &&
+        scored.flipped &&
+        caches(scored.result) !== caches(first.result);
+    const candidates =
+        task.localized && typeof scored !== "string"
+            ? await localizedCandidates(meta, port, up, k)
+            : [];
+    const profile = Object.fromEntries(
+        Object.entries(stepProfile).map(([key, v]) => [
+            key,
+            v - before[key as keyof typeof before],
+        ]),
+    );
+    let summary: ScoreSummary | string = scored;
+    if (typeof scored !== "string") {
+        const { result: _, ...rest } = scored;
+        summary = rest;
+    }
+    return {
+        scored: summary,
+        cacheDiverges,
+        nulls,
+        nullAt,
+        candidates,
+        time: { stochastic, scoring: performance.now() - started - stochastic },
+        profile,
+    };
+}
