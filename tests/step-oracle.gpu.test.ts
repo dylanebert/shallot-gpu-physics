@@ -113,10 +113,8 @@ async function match(
             where: "",
             values: 0,
             aboveValues: 0,
-            tested: 0,
-            rejected: 0,
-            aboveTested: 0,
-            aboveRejected: 0,
+            models: {},
+            aboveModels: {},
             worst: {},
         };
         try {
@@ -190,12 +188,9 @@ interface Held {
     /** Compared values, and those whose derived tolerance exceeded the floor. */
     values: number;
     aboveValues: number;
-    /** Compared quantities whose runs normality was tested on and rejected for, falling back to the
-     * range bound; the same among those above the floor. */
-    tested: number;
-    rejected: number;
-    aboveTested: number;
-    aboveRejected: number;
+    /** Compared quantities by the model their bound took, over all and above the floor. */
+    models: Record<string, number>;
+    aboveModels: Record<string, number>;
     /** The schedule's N (quantitiesPerStep times steps and worlds) and its Bonferroni quantile. */
     quantities: number;
     k: number;
@@ -237,10 +232,8 @@ async function hold(
         aboveFloor: 0,
         values: 0,
         aboveValues: 0,
-        tested: 0,
-        rejected: 0,
-        aboveTested: 0,
-        aboveRejected: 0,
+        models: {},
+        aboveModels: {},
         quantities: 0,
         k: 0,
         null: { worldSteps: 0, reds: 0, at: [], excluded: 0, flipped: 0, errors: {} },
@@ -318,10 +311,10 @@ async function hold(
                 if (matched.derived.above) held.aboveFloor++;
                 held.values += matched.derived.values;
                 held.aboveValues += matched.derived.aboveValues;
-                held.tested += matched.derived.tested;
-                held.rejected += matched.derived.rejected;
-                held.aboveTested += matched.derived.aboveTested;
-                held.aboveRejected += matched.derived.aboveRejected;
+                for (const [model, n] of Object.entries(matched.derived.models))
+                    held.models[model] = (held.models[model] ?? 0) + n;
+                for (const [model, n] of Object.entries(matched.derived.aboveModels))
+                    held.aboveModels[model] = (held.aboveModels[model] ?? 0) + n;
                 if (matched.derived.ratio > held.maxRatio) {
                     held.maxRatio = matched.derived.ratio;
                     held.where = `step ${step}, world ${w}, ${matched.derived.where}`;

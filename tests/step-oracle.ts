@@ -389,17 +389,17 @@ export function quantitiesPerStep(scene: SceneRows, rows: BatchRows): number {
 const JOINT_KINDS = ["prismatic", "revolute", "spherical", "filter"] as const;
 
 /** Where the derived tolerance exceeded the floor: its largest ratio to the floor and where; and the
- * normality test's outcome over the quantities compared and over those above the floor. */
+ * models their bounds took over the quantities compared and over those above the floor. */
 export interface Derived {
     above: boolean;
     ratio: number;
     where: string;
     values: number;
     aboveValues: number;
-    tested: number;
-    rejected: number;
-    aboveTested: number;
-    aboveRejected: number;
+    /** Compared quantities by the model their bound took (box3d-oracle's BoundModel), over all and
+     * over those above the floor. */
+    models: Record<string, number>;
+    aboveModels: Record<string, number>;
     /** Per quantity, where its largest error over tolerance was and that tolerance. */
     worst: Record<string, string>;
 }
@@ -509,10 +509,8 @@ const emptyDerived = (): Derived => ({
     where: "",
     values: 0,
     aboveValues: 0,
-    tested: 0,
-    rejected: 0,
-    aboveTested: 0,
-    aboveRejected: 0,
+    models: {},
+    aboveModels: {},
     worst: {},
 });
 
@@ -545,13 +543,12 @@ export function compareResults(
         const floor = FLOOR * Math.max(1, magnitude);
         const fromSpread = of ? spreadTolerance(of, spread.k) : 0;
         derived.values++;
-        if (of?.tested) derived.tested++;
-        if (of?.tested && !of.normal) derived.rejected++;
+        const model = of?.model ?? "none";
+        derived.models[model] = (derived.models[model] ?? 0) + 1;
         if (fromSpread > floor) {
             derived.above = true;
             derived.aboveValues++;
-            if (of?.tested) derived.aboveTested++;
-            if (of?.tested && !of.normal) derived.aboveRejected++;
+            derived.aboveModels[model] = (derived.aboveModels[model] ?? 0) + 1;
             if (fromSpread / floor > derived.ratio) {
                 derived.ratio = fromSpread / floor;
                 derived.where = at;
@@ -562,7 +559,7 @@ export function compareResults(
         if (!(e <= (errors[name] ?? 0))) {
             errors[name] = Number.isNaN(e) ? Infinity : e;
             derived.worst[name] =
-                `${at}, tolerance ${tolerance.toExponential(2)}${fromSpread > floor ? ` (derived, ${of?.normal ? `CNH, sigma ${of.sigma.toExponential(2)}, mean ${of.mean.toExponential(2)}` : "range"})` : " (floor)"}`;
+                `${at}, tolerance ${tolerance.toExponential(2)}${fromSpread > floor ? ` (derived, ${of && of.model !== "range" ? `${of.model}, sigma ${of.sigma.toExponential(2)}, mean ${of.mean.toExponential(2)}, lattice ${of.lattice.toExponential(2)}` : "range"})` : " (floor)"}`;
         }
     };
     // A vector by its error's Euclidean norm against its tolerance.
