@@ -44,12 +44,10 @@ import {
 } from "./step-oracle";
 
 // `bun run test` holds each scene over a short schedule; `bun run qualify-oracle` (QUALIFY_ORACLE=1)
-// over its full one with every probe, about an hour under the 299-run spread, its printed JSON
-// recorded in the commit that changes the port, the oracle or the statistics. Each schedule has its
-// own N and k. qualify-oracle also runs the null run: at every world-step an independent randomly
-// rounded step (box3d-oracle's independentRun, seeded outside the bounds' runs) is held in the port's
-// place, and its reds, false reds on rounding alone, are counted, not failed: box3d-oracle's bounds
-// guarantee per quantity, not over a schedule, so this measures what they cannot promise. Building the step lane fetches official Box3D once into box3d-oracle's cache.
+// over its full one with every probe, its printed JSON recorded in the commit that changes the port,
+// the oracle or the statistics. Each schedule has its own N and k and its own null runs: the scenes
+// are judged by an ensemble consistency test (NULL_RUNS, below), since box3d-oracle's bounds guarantee
+// per quantity, not over a schedule. Building the step lane fetches official Box3D once into box3d-oracle's cache.
 const QUALIFY = process.env.QUALIFY_ORACLE === "1";
 const schedule = (short: number, full: number) => (QUALIFY ? full : short);
 setDefaultTimeout(QUALIFY ? 7_200_000 : 600_000);
@@ -60,24 +58,22 @@ const WORLDS = 4;
  * the rule: past it the hold stops rather than widening anything. */
 const EXCLUSION_GUARD = 0.01;
 
-type Matched = {
-    unmatched: number;
-    result: StepResult;
-    errors: Errors;
-    derived: Derived;
-    flipped: boolean;
-    excluded: boolean;
-    unstable: string[];
-};
+/** The ensemble consistency test (pyCECT, Baker et al. 2015, GMD 8:2829; UF-CAM-ECT, Milroy et al.
+ * 2018, GMD 11:697): a scene's statistic is its count of quantities out of bound, summed over every
+ * world-step of its schedule. NULL_RUNS independent null runs, each a fresh randomly rounded upstream
+ * step standing in for the port at every world-step (box3d-oracle's independentRuns, seeded outside the
+ * bounds' runs), give the count's null distribution. The port fails the scene when its count exceeds
+ * the largest null count, the order statistic whose null exceedance probability is at most
+ * CONSISTENCY_RATE (pyCECT's 0.5%) at confidence 0.95 with no assumption on the distribution:
+ * P(that probability > CONSISTENCY_RATE) = (1 - CONSISTENCY_RATE)^NULL_RUNS <= 0.05, which fixes
+ * NULL_RUNS = ceil(ln 0.05 / ln 0.995) = 598. Fixed before any scene ran under it. Discrete state is
+ * still held exactly and outside the count: a mismatch fails the scene. */
+const CONSISTENCY_RATE = 0.005;
+const NULL_RUNS = Math.ceil(Math.log(0.05) / Math.log(1 - CONSISTENCY_RATE));
 
-/** Upstream's result the port's world matches, or why none does. A decision ill-conditioned at this
- * state (box3d-oracle's `unstable`: its margin's tolerance at k over the randomly rounded runs, or its
- * local bound, reaches its threshold) may match with that entity's other side; if none does alone, the world's
- * continuous values are excluded for this step and its discrete state still held exactly. */
 /** A world-step's upstream spreads, the flipped ones computed once on demand and shared between the
- * port and the null run. */
+ * port and the null runs. */
 interface Upstream {
-    state: StepState;
     first: Spread;
     flipped: (decision: Unstable) => Promise<Spread>;
 }
@@ -85,7 +81,6 @@ interface Upstream {
 function upstream(oracle: StepOracle, state: StepState, first: Spread, k: number): Upstream {
     const cache = new Map<string, Promise<Spread>>();
     return {
-        state,
         first,
         flipped: (decision) => {
             const key = `${decision.kind} ${decision.id}`;
@@ -100,12 +95,30 @@ function upstream(oracle: StepOracle, state: StepState, first: Spread, k: number
     };
 }
 
-async function match(
+/** One candidate's comparison with one upstream result, or the discrete mismatch that prevents it. */
+type Scored = {
+    exceed: number;
+    result: StepResult;
+    errors: Errors;
+    derived: Derived;
+    flipped: boolean;
+    excluded: boolean;
+    exclusionTried: boolean;
+    unstable: string[];
+    unmatched: number;
+};
+
+/** A port's, or a stand-in's, quantities out of bound at one world-step: the least over upstream's
+ * step, its steps with an ill-conditioned decision's other side (box3d-oracle's `unstable`), and,
+ * where a randomly rounded run took a decision's other side, the step held to the tolerance over every
+ * run (excluded). A candidate whose discrete state differs is not counted; if none matches, the
+ * discrete mismatch is returned. */
+async function score(
     compareTo: (result: StepResult, errors: Errors, spread: Spreads, derived: Derived) => void,
     { first, flipped }: Upstream,
     k: number,
-): Promise<Matched | string> {
-    const check = (candidate: { result: StepResult; spread: Spreads }) => {
+): Promise<Scored | string> {
+    const evaluate = (result: StepResult, spread: Spreads) => {
         const errors: Errors = {};
         const derived: Derived = {
             above: false,
@@ -113,64 +126,68 @@ async function match(
             where: "",
             values: 0,
             aboveValues: 0,
+            exceed: 0,
             models: {},
             aboveModels: {},
             worst: {},
         };
         try {
-            compareTo(candidate.result, errors, candidate.spread, derived);
+            compareTo(result, errors, spread, derived);
         } catch (error) {
             return (error as Error).message;
         }
-        for (const [name, error] of Object.entries(errors))
-            if (!(error <= 1))
-                return `${name} is ${error} times its tolerance at ${derived.worst[name]}`;
-        return { errors, derived };
+        return { result, errors, derived };
     };
     const unstable = [...new Set(first.unstable.map((d) => d.kind))];
-    const direct = check({
-        result: first.result,
-        spread: { bounds: first.kept, k },
-    });
-    if (typeof direct !== "string")
-        return {
-            result: first.result,
-            ...direct,
-            flipped: false,
+    const direct = evaluate(first.result, { bounds: first.kept, k });
+    let best: Scored | string =
+        typeof direct === "string"
+            ? direct
+            : {
+                  ...direct,
+                  exceed: direct.derived.exceed,
+                  flipped: false,
+                  excluded: false,
+                  exclusionTried: false,
+                  unstable,
+                  unmatched: first.unmatched,
+              };
+    const better = (c: Scored) => typeof best === "string" || c.exceed < best.exceed;
+    if (typeof best !== "string" && best.exceed === 0) return best;
+    for (const decision of first.unstable) {
+        const other = await flipped(decision);
+        const c = evaluate(other.result, { bounds: other.kept, k });
+        if (typeof c === "string") continue;
+        const candidate = {
+            ...c,
+            exceed: c.derived.exceed,
+            flipped: true,
             excluded: false,
+            exclusionTried: false,
             unstable,
             unmatched: first.unmatched,
         };
-    for (const decision of first.unstable) {
-        const other = await flipped(decision);
-        const checked = check({ result: other.result, spread: { bounds: other.kept, k } });
-        if (typeof checked !== "string")
-            return {
-                result: other.result,
-                ...checked,
-                flipped: true,
-                excluded: false,
-                unstable,
+        if (better(candidate)) best = candidate;
+        if (candidate.exceed === 0) return candidate;
+    }
+    const justified = first.unstable.filter((d) => d.otherSideRuns > 0);
+    if (justified.length > 0) {
+        const c = evaluate(first.result, { bounds: first.all(), k });
+        if (typeof c !== "string") {
+            const candidate = {
+                ...c,
+                exceed: c.derived.exceed,
+                flipped: false,
+                excluded: true,
+                exclusionTried: true,
+                unstable: [...new Set(justified.map((d) => d.kind))],
                 unmatched: first.unmatched,
             };
+            if (better(candidate)) best = candidate;
+            else if (typeof best !== "string") best.exclusionTried = true;
+        }
     }
-    // Excluded only where a randomly rounded run took a decision's other side, and then still held to
-    // the tolerance over every run, those that changed discretely included.
-    const justified = first.unstable.filter((d) => d.otherSideRuns > 0);
-    if (justified.length === 0) return direct;
-    const bounded = check({
-        result: first.result,
-        spread: { bounds: first.all(), k },
-    });
-    if (typeof bounded === "string") return `${direct}; excluded, ${bounded}`;
-    return {
-        result: first.result,
-        ...bounded,
-        flipped: false,
-        excluded: true,
-        unstable: [...new Set(justified.map((d) => d.kind))],
-        unmatched: first.unmatched,
-    };
+    return best;
 }
 
 interface Held {
@@ -194,15 +211,16 @@ interface Held {
     /** The schedule's N (quantitiesPerStep times steps and worlds) and its Bonferroni quantile. */
     quantities: number;
     k: number;
-    /** The null run's world-steps, reds (the first 20 named), exclusions, flips and largest errors. */
-    null: {
-        worldSteps: number;
-        reds: number;
-        at: string[];
-        excluded: number;
-        flipped: number;
-        errors: Errors;
-    };
+    /** The consistency test: the port's count of quantities out of bound and its discrete mismatches,
+     * the first 20 world-steps that contributed to either, each null run's count and mismatches, and
+     * the threshold, the largest null count. */
+    count: number;
+    discrete: number;
+    at: string[];
+    nullCounts: number[];
+    nullDiscrete: number[];
+    threshold: number;
+    consistent: boolean;
     maxRatio: number;
     where: string;
 }
@@ -218,8 +236,6 @@ async function hold(
     /** Before a step's state is read: the humanoid writes its actions and encodes its motors, so
      * the rows carry the torques the step applies. */
     prepare?: (step: number) => void,
-    /** Also hold an independent randomly rounded run in the port's place at every world-step. */
-    nullRun = false,
 ): Promise<Held> {
     const oracle = await openStepOracle(BOX3D_SHA, scene);
     const held: Held = {
@@ -236,7 +252,13 @@ async function hold(
         aboveModels: {},
         quantities: 0,
         k: 0,
-        null: { worldSteps: 0, reds: 0, at: [], excluded: 0, flipped: 0, errors: {} },
+        count: 0,
+        discrete: 0,
+        at: [],
+        nullCounts: new Array(NULL_RUNS).fill(0),
+        nullDiscrete: new Array(NULL_RUNS).fill(0),
+        threshold: 0,
+        consistent: false,
         maxRatio: 1,
         where: "",
     };
@@ -260,75 +282,108 @@ async function hold(
             const after = await batch.rows();
             tamper?.(step, after);
             for (let w = 0; w < WORLDS; w++) {
-                const [first, stand] = await Promise.all([
+                const [first, stands] = await Promise.all([
                     oracle.stepWithSpread(states[w], held.k),
-                    nullRun ? oracle.independentRun(states[w]) : undefined,
+                    oracle.independentRuns(states[w], NULL_RUNS),
                 ]);
                 const up = upstream(oracle, states[w], first, held.k);
-                const matched = await match(
+                const scored = await score(
                     (result, errors, spread, derived) =>
                         compare(rows, after, w, result, errors, spread, derived),
                     up,
                     held.k,
                 );
-                // The null run: an independent randomly rounded step standing in for the port, held
-                // as the port is. A red here is one the oracle raises on upstream's rounding alone.
-                if (stand) {
-                    const { meta } = portResult(rows, after, w);
-                    const nulled = await match(
+                // The null runs: each stand-in held as the port is, its count its own.
+                const { meta } = portResult(rows, after, w);
+                for (let j = 0; j < NULL_RUNS; j++) {
+                    const nulled = await score(
                         (result, errors, spread, derived) =>
-                            compareResults(meta, stand, result, errors, spread, derived),
+                            compareResults(meta, stands[j], result, errors, spread, derived),
                         up,
                         held.k,
                     );
-                    held.null.worldSteps++;
-                    if (typeof nulled === "string") {
-                        held.null.reds++;
-                        if (held.null.at.length < 20)
-                            held.null.at.push(`step ${step}, world ${w}: ${nulled}`);
-                    } else {
-                        if (nulled.excluded) held.null.excluded++;
-                        if (nulled.flipped) held.null.flipped++;
-                        for (const [name, error] of Object.entries(nulled.errors))
-                            held.null.errors[name] = Math.max(held.null.errors[name] ?? 0, error);
-                    }
+                    if (typeof nulled === "string") held.nullDiscrete[j]++;
+                    else held.nullCounts[j] += nulled.exceed;
                 }
-                if (typeof matched === "string")
-                    throw new Error(`step ${step}, world ${w}: ${matched}`);
-                for (const kind of matched.unstable)
+                if (typeof scored === "string") {
+                    held.discrete++;
+                    if (held.at.length < 20) held.at.push(`step ${step}, world ${w}: ${scored}`);
+                    previous[w] = first.result;
+                    continue;
+                }
+                held.count += scored.exceed;
+                if (scored.exceed > 0 && held.at.length < 20) {
+                    const worst = Object.entries(scored.errors).sort((x, y) => y[1] - x[1])[0];
+                    held.at.push(
+                        `step ${step}, world ${w}: ${scored.exceed} out of bound${scored.flipped ? " (flipped)" : ""}${scored.excluded ? " (excluded)" : scored.exclusionTried ? " (exclusion tried)" : ""}, worst ${worst[0]} ${worst[1]} times its tolerance at ${scored.derived.worst[worst[0]]}`,
+                    );
+                }
+                for (const kind of scored.unstable)
                     held.reported[kind] = (held.reported[kind] ?? 0) + 1;
-                if (matched.excluded) {
+                if (scored.excluded) {
                     held.excludedSteps++;
-                    for (const kind of matched.unstable)
+                    for (const kind of scored.unstable)
                         held.excluded[kind] = (held.excluded[kind] ?? 0) + 1;
-                    if (held.excludedSteps > EXCLUSION_GUARD * steps * WORLDS)
-                        throw new Error(
-                            `${held.excludedSteps} excluded world-steps by step ${step} exceed ${EXCLUSION_GUARD * 100}% of the scene's: the oracle is too weak here`,
-                        );
                 }
-                if (matched.flipped) held.otherSide++;
-                held.unmatched += matched.unmatched;
-                if (matched.derived.above) held.aboveFloor++;
-                held.values += matched.derived.values;
-                held.aboveValues += matched.derived.aboveValues;
-                for (const [model, n] of Object.entries(matched.derived.models))
+                if (scored.flipped) held.otherSide++;
+                held.unmatched += scored.unmatched;
+                if (scored.derived.above) held.aboveFloor++;
+                held.values += scored.derived.values;
+                held.aboveValues += scored.derived.aboveValues;
+                for (const [model, n] of Object.entries(scored.derived.models))
                     held.models[model] = (held.models[model] ?? 0) + n;
-                for (const [model, n] of Object.entries(matched.derived.aboveModels))
+                for (const [model, n] of Object.entries(scored.derived.aboveModels))
                     held.aboveModels[model] = (held.aboveModels[model] ?? 0) + n;
-                if (matched.derived.ratio > held.maxRatio) {
-                    held.maxRatio = matched.derived.ratio;
-                    held.where = `step ${step}, world ${w}, ${matched.derived.where}`;
+                if (scored.derived.ratio > held.maxRatio) {
+                    held.maxRatio = scored.derived.ratio;
+                    held.where = `step ${step}, world ${w}, ${scored.derived.where}`;
                 }
-                for (const [name, error] of Object.entries(matched.errors))
+                for (const [name, error] of Object.entries(scored.errors))
                     held.errors[name] = Math.max(held.errors[name] ?? 0, error);
-                previous[w] = matched.result;
+                previous[w] = scored.result;
             }
         }
     } finally {
         oracle.close();
     }
+    held.threshold = Math.max(...held.nullCounts);
+    // The exclusion guard, fixed with the rule, still bounds how much of a scene may be excluded.
+    held.consistent =
+        held.discrete === 0 &&
+        held.count <= held.threshold &&
+        held.excludedSteps <= EXCLUSION_GUARD * steps * WORLDS;
     return held;
 }
+
+/** A probe's consistency test: its count and discrete mismatches against its threshold. */
+const probeSummary = (held: Held) => ({
+    count: held.count,
+    discrete: held.discrete,
+    threshold: held.threshold,
+    consistent: held.consistent,
+    at: held.at.slice(0, 3),
+});
+
+/** The held JSON without the null counts' full list: their summary. */
+const summary = (held: Held) => {
+    const sorted = [...held.nullCounts].sort((a, b) => a - b);
+    const { nullCounts: _, nullDiscrete, ...rest } = held;
+    return {
+        ...rest,
+        nullRuns: NULL_RUNS,
+        nullCountQuantiles: {
+            min: sorted[0],
+            median: sorted[sorted.length >> 1],
+            p99: sorted[Math.floor(0.99 * (sorted.length - 1))],
+            max: sorted[sorted.length - 1],
+        },
+        nullCountHistogram: Object.fromEntries(
+            [...new Set(sorted)].map((c) => [c, sorted.filter((x) => x === c).length]),
+        ),
+        nullDiscreteRuns: nullDiscrete.filter((d) => d > 0).length,
+        aboveFloorFraction: held.aboveValues / held.values,
+    };
+};
 
 async function device() {
     const app = await openGpuApp({
@@ -348,20 +403,17 @@ test("cartpole: every world at every step of the forced schedule equals upstream
             batch,
             schedule(60, 600),
             (step, w) => (step <= 150 ? 10 : -10) * (w % 2 === 0 ? 1 : -1),
-            undefined,
-            undefined,
-            QUALIFY,
         );
         console.log(
             JSON.stringify({
                 scene: "cartpole",
                 steps: schedule(60, 600),
                 worlds: WORLDS,
-                ...held,
-                aboveFloorFraction: held.aboveValues / held.values,
+                ...summary(held),
                 adapter: app.world.gpu.adapter,
             }),
         );
+        expect(held.consistent).toBe(true);
     } finally {
         batch.dispose();
         app.dispose();
@@ -372,28 +424,17 @@ test("ragdoll: every world at every step of the fall equals upstream's step from
     const { app, device: gpu } = await device();
     const batch = new RagdollBatch(gpu, WORLDS);
     try {
-        const held = await hold(
-            ragdollRows(),
-            ragdollScene(),
-            batch,
-            schedule(30, 180),
-            () => 0,
-            undefined,
-            undefined,
-            QUALIFY,
-        );
+        const held = await hold(ragdollRows(), ragdollScene(), batch, schedule(30, 180), () => 0);
         console.log(
             JSON.stringify({
                 scene: "ragdoll",
                 steps: schedule(30, 180),
                 worlds: WORLDS,
-                ...held,
-                // The named limit: where upstream's own spread exceeds the floor, a port difference
-                // inside it is legitimate and not held tighter.
-                aboveFloorFraction: held.aboveValues / held.values,
+                ...summary(held),
                 adapter: app.world.gpu.adapter,
             }),
         );
+        expect(held.consistent).toBe(true);
     } finally {
         batch.dispose();
         app.dispose();
@@ -472,7 +513,6 @@ async function holdHumanoid(steps: number) {
                 batch.encodeActions(encoder);
                 gpu.queue.submit([encoder.finish()]);
             },
-            QUALIFY,
         );
         // Degrees short of each limit, negative once past it; a lock's band is the default pose's
         // twist ±1 degree, from its spring target.
@@ -502,13 +542,13 @@ async function holdHumanoid(steps: number) {
                 scene: "humanoid",
                 steps,
                 worlds: WORLDS,
-                ...held,
-                aboveFloorFraction: held.aboveValues / held.values,
+                ...summary(held),
                 pairKinds: [...touched].sort(),
                 shortfall: shortfall.map((w) => w.map((s) => s.map(Math.round))),
                 adapter: app.world.gpu.adapter,
             }),
         );
+        expect(held.consistent).toBe(true);
     } finally {
         batch.dispose();
         app.dispose();
@@ -518,8 +558,9 @@ async function holdHumanoid(steps: number) {
 test(`humanoid: every world at every step of ${schedule(30, 1500)} torque-driven steps equals upstream's step from the port's state`, () =>
     holdHumanoid(schedule(30, 1500)));
 
-// The derived tolerance and exclusions must not forgive a real port difference: each perturbed port
-// stage goes red at the floor, and a gross readback error at an excluded step goes red too.
+// The expected-error test: each perturbed port stage, and a gross readback error where a world may be
+// excluded, must fail the scene's consistency test over its schedule, its count above the threshold
+// its own null runs set, not only exceed one quantity.
 const perturbations: [string, string, string, string][] = [
     [
         "joint warm start's linear impulse scaled by 0.99",
@@ -540,9 +581,9 @@ const perturbations: [string, string, string, string][] = [
         "let cap=select(1.0,0.99,a.mass.x==0.0)*friction*total;",
     ],
 ];
-// bun run test keeps the probe that goes red at step 1; qualify-oracle runs every one.
+// bun run test keeps the probe that differs from step 1; qualify-oracle runs every one.
 for (const [name, , from, to] of QUALIFY ? perturbations : perturbations.slice(0, 1)) {
-    test(`ragdoll: ${name} goes red at the floor`, async () => {
+    test(`ragdoll: ${name} fails the consistency test`, async () => {
         const { app, device: gpu } = await device();
         const batch = new PhysicsBatch(gpu, WORLDS, ragdollRows(), {
             shader: (code) => {
@@ -552,12 +593,15 @@ for (const [name, , from, to] of QUALIFY ? perturbations : perturbations.slice(0
             },
         });
         try {
-            const red = await hold(ragdollRows(), ragdollScene(), batch, 180, () => 0).then(
-                () => "",
-                (error: Error) => error.message,
+            const held = await hold(
+                ragdollRows(),
+                ragdollScene(),
+                batch,
+                schedule(30, 180),
+                () => 0,
             );
-            console.log(JSON.stringify({ perturbation: name, red }));
-            expect(red).toContain("(floor)");
+            console.log(JSON.stringify({ perturbation: name, ...probeSummary(held) }));
+            expect(held.consistent).toBe(false);
         } finally {
             batch.dispose();
             app.dispose();
@@ -569,16 +613,16 @@ for (const [name, , from, to] of QUALIFY ? perturbations : perturbations.slice(0
 // failing world reaches the exclusion path, which must not forgive a gross error either. (Under the
 // perturbed-input spread this probe sat at step 157, where rolling was; under the 299-run spread no
 // rolling decision is taken the other way within 160 steps.)
-test("ragdoll: 100 m/s on body 10 at step 5, where a world may be excluded, goes red through the exclusion", async () => {
+test("ragdoll: 100 m/s on body 10 at step 5, where a world may be excluded, fails the consistency test through the exclusion", async () => {
     const { app, device: gpu } = await device();
     const batch = new RagdollBatch(gpu, WORLDS);
     const rows = ragdollRows();
     try {
-        const red = await hold(
+        const held = await hold(
             rows,
             ragdollScene(),
             batch,
-            5,
+            schedule(30, 180),
             () => 0,
             (step, after) => {
                 if (step !== 5) return;
@@ -586,13 +630,10 @@ test("ragdoll: 100 m/s on body 10 at step 5, where a world may be excluded, goes
                 for (let w = 0; w < WORLDS; w++)
                     f[(w * rows.bodyCount + 10) * BODY_FLOATS + 8] += 100;
             },
-        ).then(
-            () => "",
-            (error: Error) => error.message,
         );
-        console.log(JSON.stringify({ perturbation: "100 m/s at step 5", red }));
-        expect(red).toContain("step 5,");
-        expect(red).toContain("; excluded,");
+        console.log(JSON.stringify({ perturbation: "100 m/s at step 5", ...probeSummary(held) }));
+        expect(held.consistent).toBe(false);
+        expect(held.at.some((at) => at.startsWith("step 5,") && /exclu/.test(at))).toBe(true);
     } finally {
         batch.dispose();
         app.dispose();

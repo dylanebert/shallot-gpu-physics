@@ -396,6 +396,8 @@ export interface Derived {
     where: string;
     values: number;
     aboveValues: number;
+    /** Compared quantities whose error exceeded their tolerance. */
+    exceed: number;
     /** Compared quantities by the model their bound took (box3d-oracle's BoundModel), over all and
      * over those above the floor. */
     models: Record<string, number>;
@@ -509,6 +511,7 @@ const emptyDerived = (): Derived => ({
     where: "",
     values: 0,
     aboveValues: 0,
+    exceed: 0,
     models: {},
     aboveModels: {},
     worst: {},
@@ -556,6 +559,7 @@ export function compareResults(
         }
         const tolerance = Math.max(floor, fromSpread);
         const e = error / tolerance;
+        if (!(e <= 1)) derived.exceed++;
         if (!(e <= (errors[name] ?? 0))) {
             errors[name] = Number.isNaN(e) ? Infinity : e;
             derived.worst[name] =
