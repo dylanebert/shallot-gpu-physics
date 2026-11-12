@@ -1,6 +1,11 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
+import { oracleCacheDirectory } from "box3d-oracle/bin/oracle.ts";
 import {
+    encodeState,
     entityOf,
     familyQuantile,
     type Spread,
@@ -41,6 +46,7 @@ import {
     quantitiesPerStep,
     ragdollScene,
     type Spreads,
+    type WorldMeta,
 } from "./step-oracle";
 
 // `bun run test` holds each scene over a short schedule; `bun run qualify-oracle` (QUALIFY_ORACLE=1)
@@ -67,9 +73,63 @@ const EXCLUSION_GUARD = 0.01;
  * CONSISTENCY_RATE (pyCECT's 0.5%) at confidence 0.95 with no assumption on the distribution:
  * P(that probability > CONSISTENCY_RATE) = (1 - CONSISTENCY_RATE)^NULL_RUNS <= 0.05, which fixes
  * NULL_RUNS = ceil(ln 0.05 / ln 0.995) = 598. Fixed before any scene ran under it. Discrete state is
- * still held exactly and outside the count: a mismatch fails the scene. */
+ * still held exactly and outside the count: a mismatch fails the scene. bun run test caches each
+ * world-step's spread and null scores in box3d-oracle's cache, keyed by the exact state, the oracle's
+ * identity and this harness's code, so a land that leaves the port's states bit-equal reuses them. */
 const CONSISTENCY_RATE = 0.005;
+// The second statistic, calibrated the same way: the largest error-to-tolerance ratio over the
+// schedule, failing above the largest of the null runs' maxima. Each keeps 0.5%; a consistent port
+// fails a scene with probability at most 1% by the union bound.
 const NULL_RUNS = Math.ceil(Math.log(0.05) / Math.log(1 - CONSISTENCY_RATE));
+
+/** A world-step's largest error over tolerance among its quantities. */
+const largest = (errors: Errors) => Math.max(0, ...Object.values(errors));
+
+/** Null scores, [count, largest ratio] per run or null for a discrete mismatch, cached under the
+ * oracle cache by the oracle's identity, k, the exact state, the world's meta and this harness. */
+type NullScores = ([number, number] | null)[];
+const harness = createHash("sha256")
+    .update(
+        ["step-oracle.ts", "step-oracle.gpu.test.ts"]
+            .map((f) => readFileSync(join(import.meta.dir, f), "utf8"))
+            .join("\n"),
+    )
+    .digest("hex");
+const nullScoresKey = (
+    oracle: StepOracle,
+    k: number,
+    scene: StepScene,
+    state: StepState,
+    meta: WorldMeta,
+) =>
+    createHash("sha256")
+        .update(
+            [
+                oracle.identity,
+                harness,
+                NULL_RUNS,
+                k,
+                JSON.stringify(meta),
+                encodeState(scene, state),
+            ].join("\n"),
+        )
+        .digest("hex");
+const nullScoresPath = (key: string) => join(oracleCacheDirectory(), "null-scores", `${key}.json`);
+function readNullScores(key: string): NullScores | undefined {
+    const path = nullScoresPath(key);
+    return existsSync(path)
+        ? JSON.parse(readFileSync(path, "utf8"), (_, v) => (v === "Infinity" ? Infinity : v))
+        : undefined;
+}
+function writeNullScores(key: string, scores: NullScores) {
+    const path = nullScoresPath(key);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(
+        `${path}.tmp`,
+        JSON.stringify(scores, (_, v) => (v === Infinity ? "Infinity" : v)),
+    );
+    renameSync(`${path}.tmp`, path);
+}
 
 /** A world-step's upstream spreads, the flipped ones computed once on demand and shared between the
  * port and the null runs. */
@@ -220,6 +280,12 @@ interface Held {
     nullCounts: number[];
     nullDiscrete: number[];
     threshold: number;
+    /** The second statistic: the port's largest error-to-tolerance ratio and where, each null run's,
+     * and its threshold, the largest null maximum. */
+    ratio: number;
+    ratioAt: string;
+    nullRatios: number[];
+    ratioThreshold: number;
     consistent: boolean;
     maxRatio: number;
     where: string;
@@ -237,7 +303,7 @@ async function hold(
      * the rows carry the torques the step applies. */
     prepare?: (step: number) => void,
 ): Promise<Held> {
-    const oracle = await openStepOracle(BOX3D_SHA, scene);
+    const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { cache: !QUALIFY });
     const held: Held = {
         errors: {},
         reported: {},
@@ -258,6 +324,10 @@ async function hold(
         nullCounts: new Array(NULL_RUNS).fill(0),
         nullDiscrete: new Array(NULL_RUNS).fill(0),
         threshold: 0,
+        ratio: 0,
+        ratioAt: "",
+        nullRatios: new Array(NULL_RUNS).fill(0),
+        ratioThreshold: 0,
         consistent: false,
         maxRatio: 1,
         where: "",
@@ -282,9 +352,14 @@ async function hold(
             const after = await batch.rows();
             tamper?.(step, after);
             for (let w = 0; w < WORLDS; w++) {
+                const { meta } = portResult(rows, after, w);
+                const nullKey = QUALIFY
+                    ? undefined
+                    : nullScoresKey(oracle, held.k, scene, states[w], meta);
+                const cachedNulls = nullKey ? readNullScores(nullKey) : undefined;
                 const [first, stands] = await Promise.all([
                     oracle.stepWithSpread(states[w], held.k),
-                    oracle.independentRuns(states[w], NULL_RUNS),
+                    cachedNulls ? undefined : oracle.independentRuns(states[w], NULL_RUNS),
                 ]);
                 const up = upstream(oracle, states[w], first, held.k);
                 const scored = await score(
@@ -293,18 +368,32 @@ async function hold(
                     up,
                     held.k,
                 );
-                // The null runs: each stand-in held as the port is, its count its own.
-                const { meta } = portResult(rows, after, w);
-                for (let j = 0; j < NULL_RUNS; j++) {
-                    const nulled = await score(
-                        (result, errors, spread, derived) =>
-                            compareResults(meta, stands[j], result, errors, spread, derived),
-                        up,
-                        held.k,
-                    );
-                    if (typeof nulled === "string") held.nullDiscrete[j]++;
-                    else held.nullCounts[j] += nulled.exceed;
+                // The null runs: each stand-in held as the port is, its count and largest ratio its own.
+                let nulls = cachedNulls;
+                if (!nulls) {
+                    nulls = [];
+                    for (const stand of stands!) {
+                        const nulled = await score(
+                            (result, errors, spread, derived) =>
+                                compareResults(meta, stand, result, errors, spread, derived),
+                            up,
+                            held.k,
+                        );
+                        nulls.push(
+                            typeof nulled === "string"
+                                ? null
+                                : [nulled.exceed, largest(nulled.errors)],
+                        );
+                    }
+                    if (nullKey) writeNullScores(nullKey, nulls);
                 }
+                nulls.forEach((n, j) => {
+                    if (n === null) held.nullDiscrete[j]++;
+                    else {
+                        held.nullCounts[j] += n[0];
+                        held.nullRatios[j] = Math.max(held.nullRatios[j], n[1]);
+                    }
+                });
                 if (typeof scored === "string") {
                     held.discrete++;
                     if (held.at.length < 20) held.at.push(`step ${step}, world ${w}: ${scored}`);
@@ -312,6 +401,11 @@ async function hold(
                     continue;
                 }
                 held.count += scored.exceed;
+                if (largest(scored.errors) > held.ratio) {
+                    held.ratio = largest(scored.errors);
+                    const worst = Object.entries(scored.errors).sort((x, y) => y[1] - x[1])[0];
+                    held.ratioAt = `step ${step}, world ${w}, ${worst[0]} at ${scored.derived.worst[worst[0]]}`;
+                }
                 if (scored.exceed > 0 && held.at.length < 20) {
                     const worst = Object.entries(scored.errors).sort((x, y) => y[1] - x[1])[0];
                     held.at.push(
@@ -347,10 +441,12 @@ async function hold(
         oracle.close();
     }
     held.threshold = Math.max(...held.nullCounts);
+    held.ratioThreshold = Math.max(...held.nullRatios);
     // The exclusion guard, fixed with the rule, still bounds how much of a scene may be excluded.
     held.consistent =
         held.discrete === 0 &&
         held.count <= held.threshold &&
+        held.ratio <= held.ratioThreshold &&
         held.excludedSteps <= EXCLUSION_GUARD * steps * WORLDS;
     return held;
 }
@@ -360,6 +456,9 @@ const probeSummary = (held: Held) => ({
     count: held.count,
     discrete: held.discrete,
     threshold: held.threshold,
+    ratio: held.ratio,
+    ratioAt: held.ratioAt,
+    ratioThreshold: held.ratioThreshold,
     consistent: held.consistent,
     at: held.at.slice(0, 3),
 });
@@ -367,7 +466,8 @@ const probeSummary = (held: Held) => ({
 /** The held JSON without the null counts' full list: their summary. */
 const summary = (held: Held) => {
     const sorted = [...held.nullCounts].sort((a, b) => a - b);
-    const { nullCounts: _, nullDiscrete, ...rest } = held;
+    const { nullCounts: _, nullRatios, nullDiscrete, ...rest } = held;
+    const ratios = [...nullRatios].sort((a, b) => a - b);
     return {
         ...rest,
         nullRuns: NULL_RUNS,
@@ -380,6 +480,12 @@ const summary = (held: Held) => {
         nullCountHistogram: Object.fromEntries(
             [...new Set(sorted)].map((c) => [c, sorted.filter((x) => x === c).length]),
         ),
+        nullRatioQuantiles: {
+            min: ratios[0],
+            median: ratios[ratios.length >> 1],
+            p99: ratios[Math.floor(0.99 * (ratios.length - 1))],
+            max: ratios[ratios.length - 1],
+        },
         nullDiscreteRuns: nullDiscrete.filter((d) => d > 0).length,
         aboveFloorFraction: held.aboveValues / held.values,
     };
@@ -581,8 +687,9 @@ const perturbations: [string, string, string, string][] = [
         "let cap=select(1.0,0.99,a.mass.x==0.0)*friction*total;",
     ],
 ];
-// bun run test keeps the probe that differs from step 1; qualify-oracle runs every one.
-for (const [name, , from, to] of QUALIFY ? perturbations : perturbations.slice(0, 1)) {
+// Every probe runs in bun run test too, over a 45-step schedule, which the ground contacts' friction
+// cap needs: its first world-step out of bound is step 45.
+for (const [name, , from, to] of perturbations) {
     test(`ragdoll: ${name} fails the consistency test`, async () => {
         const { app, device: gpu } = await device();
         const batch = new PhysicsBatch(gpu, WORLDS, ragdollRows(), {
@@ -597,7 +704,7 @@ for (const [name, , from, to] of QUALIFY ? perturbations : perturbations.slice(0
                 ragdollRows(),
                 ragdollScene(),
                 batch,
-                schedule(30, 180),
+                schedule(45, 180),
                 () => 0,
             );
             console.log(JSON.stringify({ perturbation: name, ...probeSummary(held) }));
@@ -622,7 +729,7 @@ test("ragdoll: 100 m/s on body 10 at step 5, where a world may be excluded, fail
             rows,
             ragdollScene(),
             batch,
-            schedule(30, 180),
+            schedule(45, 180),
             () => 0,
             (step, after) => {
                 if (step !== 5) return;
