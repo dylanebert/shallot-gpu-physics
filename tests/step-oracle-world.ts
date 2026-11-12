@@ -404,14 +404,15 @@ async function localizedCandidates(
     return out;
 }
 
-/** One world-step for the oracle to judge: the port's state before it and result after it, the
- * world's meta and the schedule's k; `localized` asks for its localized candidates. */
+/** One distinct state for the oracle to judge: the state, the world's meta and the schedule's k,
+ * and every world's port result from it (worlds that share a state share its spread and null runs,
+ * while their port results may differ); `localized` asks for the first port's localized candidates. */
 export interface WorldStepTask {
     step: number;
     world: number;
     state: StepState;
     meta: WorldMeta;
-    port: StepResult;
+    ports: StepResult[];
     k: number;
     localized: boolean;
 }
@@ -419,13 +420,13 @@ export interface WorldStepTask {
 /** A Scored without its result, which a judged world-step need not return. */
 export type ScoreSummary = Omit<Scored, "result">;
 
-/** A judged world-step: the port's score or its discrete mismatch, whether a flipped step it chose
+/** A judged state: each port's score or its discrete mismatch and whether a flipped step it chose
  * changed a contact cache the next state reads (the hold records states from the direct step), each
  * null run's score and, where computed here, where its largest ratio fell, the localized candidates,
  * and where its time went. */
 export interface WorldStepScore {
-    scored: ScoreSummary | string;
-    cacheDiverges: boolean;
+    scored: (ScoreSummary | string)[];
+    cacheDiverges: boolean[];
     nulls: NullScores;
     nullAt: (string | null)[];
     candidates: LocalizedCandidate[];
@@ -441,7 +442,7 @@ export async function judge(
     task: WorldStepTask,
     cache?: string,
 ): Promise<WorldStepScore> {
-    const { state, meta, port, k } = task;
+    const { state, meta, ports, k } = task;
     const before = { ...stepProfile };
     const started = performance.now();
     const nullKey = cache ? nullScoresKey(oracle, k, scene, state, meta) : undefined;
@@ -452,12 +453,16 @@ export async function judge(
     ]);
     const stochastic = performance.now() - started;
     const up = upstream(oracle, state, first, k);
-    const scored = await score(
-        (result, errors, spread, derived) =>
-            compareResults(meta, port, result, errors, spread, derived),
-        up,
-        k,
-    );
+    const scored: (Scored | string)[] = [];
+    for (const port of ports)
+        scored.push(
+            await score(
+                (result, errors, spread, derived) =>
+                    compareResults(meta, port, result, errors, spread, derived),
+                up,
+                k,
+            ),
+        );
     const nullAt: (string | null)[] = new Array(NULL_RUNS).fill(null);
     let nulls = cachedNulls;
     if (!nulls) {
@@ -501,13 +506,12 @@ export async function judge(
         if (cache && nullKey) writeNullScores(cache, nullKey, nulls);
     }
     const caches = (r: StepResult) => JSON.stringify(r.contacts.map((c) => [c.id, c.cache]));
-    const cacheDiverges =
-        typeof scored !== "string" &&
-        scored.flipped &&
-        caches(scored.result) !== caches(first.result);
+    const cacheDiverges = scored.map(
+        (s) => typeof s !== "string" && s.flipped && caches(s.result) !== caches(first.result),
+    );
     const candidates =
-        task.localized && typeof scored !== "string"
-            ? await localizedCandidates(meta, port, up, k)
+        task.localized && typeof scored[0] !== "string"
+            ? await localizedCandidates(meta, ports[0], up, k)
             : [];
     const profile = Object.fromEntries(
         Object.entries(stepProfile).map(([key, v]) => [
@@ -515,13 +519,12 @@ export async function judge(
             v - before[key as keyof typeof before],
         ]),
     );
-    let summary: ScoreSummary | string = scored;
-    if (typeof scored !== "string") {
-        const { result: _, ...rest } = scored;
-        summary = rest;
-    }
     return {
-        scored: summary,
+        scored: scored.map((s) => {
+            if (typeof s === "string") return s;
+            const { result: _, ...rest } = s;
+            return rest;
+        }),
         cacheDiverges,
         nulls,
         nullAt,

@@ -3,7 +3,9 @@
 // writes each score as a line on stdout, in any order, tagged with its task's id. A hold reaches it
 // through a pipe, local or over ssh (STEP_ORACLE_JUDGE), so decoding and scoring share the lanes' host.
 import { availableParallelism } from "node:os";
+import { buildStepOracle, buildStepOracleVfc } from "box3d-oracle/bin/oracle.ts";
 import type { StepScene } from "box3d-oracle/bin/step.ts";
+import { BOX3D_SHA } from "./step-oracle";
 import { fromWire, toWire, type WorldStepTask } from "./step-oracle-world";
 
 const reader = Bun.stdin.stream().getReader();
@@ -25,6 +27,9 @@ const { scene, cache } = fromWire((await input.next()).value as string) as {
     scene: StepScene;
     cache?: string;
 };
+// Both builds once, here, before the workers that use them start.
+buildStepOracle(BOX3D_SHA);
+buildStepOracleVfc(BOX3D_SHA);
 const workers = Array.from(
     { length: availableParallelism() },
     () => new Worker(new URL("./step-oracle.worker.ts", import.meta.url).href),

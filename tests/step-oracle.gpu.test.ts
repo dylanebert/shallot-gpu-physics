@@ -3,8 +3,18 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
-import { oracleCacheDirectory } from "box3d-oracle/bin/oracle.ts";
-import { encodeState, familyQuantile, type StepScene } from "box3d-oracle/bin/step.ts";
+import {
+    buildStepOracle,
+    buildStepOracleVfc,
+    oracleCacheDirectory,
+} from "box3d-oracle/bin/oracle.ts";
+import {
+    encodeState,
+    familyQuantile,
+    type StepResult,
+    type StepScene,
+    type StepState,
+} from "box3d-oracle/bin/step.ts";
 import { ACTION_COUNT, type BatchRows, CartpoleBatch, HumanoidBatch, RagdollBatch } from "../src";
 import { PhysicsBatch } from "../src/batch";
 import { cartpoleRows } from "../src/cartpole";
@@ -32,6 +42,7 @@ import {
     portState,
     quantitiesPerStep,
     ragdollScene,
+    type WorldMeta,
 } from "./step-oracle";
 import {
     fromWire,
@@ -195,7 +206,13 @@ async function hold(
         maxRatio: 1,
         where: "",
     };
-    const tasks: WorldStepTask[] = [];
+    const recorded: {
+        step: number;
+        world: number;
+        state: StepState;
+        meta: WorldMeta;
+        port: StepResult;
+    }[] = [];
     try {
         const mass: Errors = {};
         compareMass(rows, oracle, mass);
@@ -227,15 +244,7 @@ async function hold(
             tamper?.(step, after);
             for (let w = 0; w < WORLDS; w++) {
                 const { meta, result: port } = portResult(rows, after, w);
-                tasks.push({
-                    step,
-                    world: w,
-                    state: states[w],
-                    meta,
-                    port,
-                    k: held.k,
-                    localized: localized && w === 0,
-                });
+                recorded.push({ step, world: w, state: states[w], meta, port });
                 previous[w] = await oracle.step(states[w]);
             }
             lap("native");
@@ -243,32 +252,49 @@ async function hold(
     } finally {
         oracle.close();
     }
-    // Judge each distinct world-step once, in parallel.
+    // Judge each distinct state once, in parallel, every world's port from it scored against it.
     const started = performance.now();
-    const keyOf = (t: WorldStepTask) =>
-        JSON.stringify([encodeState(scene, t.state), t.meta, t.port, t.k, t.localized], (_, v) =>
-            Object.is(v, -0) ? "-0" : typeof v === "bigint" ? v.toString() : v,
-        );
-    const distinct = new Map<string, number>();
-    const keys = tasks.map((t) => {
-        const key = keyOf(t);
-        if (!distinct.has(key)) distinct.set(key, distinct.size);
-        return distinct.get(key)!;
+    const keyOf = (r: (typeof recorded)[number]) =>
+        JSON.stringify([encodeState(scene, r.state), r.meta]);
+    const groups = new Map<string, WorldStepTask>();
+    const where = recorded.map((r) => {
+        const key = keyOf(r);
+        let task = groups.get(key);
+        if (!task)
+            groups.set(
+                key,
+                (task = {
+                    step: r.step,
+                    world: r.world,
+                    state: r.state,
+                    meta: r.meta,
+                    ports: [],
+                    k: held.k,
+                    localized: false,
+                }),
+            );
+        if (localized && r.world === 0 && task.ports.length > 0)
+            throw new Error("world 0's port is not its state's first");
+        if (localized && r.world === 0) task.localized = true;
+        task.ports.push(r.port);
+        return { task, port: task.ports.length - 1 };
     });
-    const firstOf = [...distinct.values()].map((i) => tasks[keys.indexOf(i)]);
+    const firstOf = [...groups.values()];
     held.distinct = firstOf.length;
-    const scores = await judgeAll(scene, firstOf, cache);
+    const judged = await judgeAll(scene, firstOf, cache);
+    const scores = new Map(firstOf.map((t, n) => [t, judged[n]]));
     held.timing.judged = performance.now() - started;
-    for (const s of scores) {
+    for (const s of judged) {
         held.timing.stochastic += s.time.stochastic;
         held.timing.scoring += s.time.scoring;
         for (const [key, v] of Object.entries(s.profile))
             held.oracleProfile[key] = (held.oracleProfile[key] ?? 0) + v;
     }
     const candidates: (LocalizedCandidate & { step: number; cleanExceed: number })[] = [];
-    tasks.forEach((task, n) => {
-        const { step, world: w } = task;
-        const judged = scores[keys[n]];
+    recorded.forEach((r, n) => {
+        const { step, world: w } = r;
+        const judged = scores.get(where[n].task)!;
+        // A state's null runs count once per world that reached it, as each world's port is held.
         judged.nulls.forEach((score, j) => {
             if (score === null) held.nullDiscrete[j]++;
             else {
@@ -281,19 +307,20 @@ async function hold(
                 }
             }
         });
-        const scored = judged.scored;
+        const scored = judged.scored[where[n].port];
         if (typeof scored === "string") {
             held.discrete++;
             if (held.at.length < 20) held.at.push(`step ${step}, world ${w}: ${scored}`);
             return;
         }
-        if (judged.cacheDiverges) held.cacheDivergent++;
+        if (judged.cacheDiverges[where[n].port]) held.cacheDivergent++;
         held.count += scored.exceed;
         held.topRatios.push({ step, world: w, ratio: largest(scored.errors) });
         held.topRatios.sort((x, y) => y.ratio - x.ratio);
         held.topRatios.length = Math.min(2, held.topRatios.length);
-        for (const c of judged.candidates)
-            candidates.push({ ...c, step, cleanExceed: scored.exceed });
+        if (w === 0)
+            for (const c of judged.candidates)
+                candidates.push({ ...c, step, cleanExceed: scored.exceed });
         if (largest(scored.errors) > held.ratio) {
             held.ratio = largest(scored.errors);
             const worst = Object.entries(scored.errors).sort((x, y) => y[1] - x[1])[0];
@@ -421,6 +448,9 @@ async function judgeAll(
             );
         return scores;
     }
+    // Both builds once, here, before the workers that use them start.
+    buildStepOracle(BOX3D_SHA);
+    buildStepOracleVfc(BOX3D_SHA);
     const count = Math.min(availableParallelism(), tasks.length);
     const workers = Array.from(
         { length: count },
@@ -779,6 +809,9 @@ stochastic(
 );
 
 stochastic("cold, warm and partly warm result caches give bit-equal holds", async () => {
+    // The cache directories are this host's, so the judge is too, whatever STEP_ORACLE_JUDGE names.
+    const remote = process.env.STEP_ORACLE_JUDGE;
+    delete process.env.STEP_ORACLE_JUDGE;
     const holdWith = async (cache: string | undefined) => {
         const { app, device: gpu } = await device();
         const batch = new RagdollBatch(gpu, WORLDS);
@@ -819,6 +852,7 @@ stochastic("cold, warm and partly warm result caches give bit-equal holds", asyn
         }
         expect(await holdWith(partial)).toEqual(uncached);
     } finally {
+        if (remote !== undefined) process.env.STEP_ORACLE_JUDGE = remote;
         rmSync(cold, { recursive: true, force: true });
         rmSync(partial, { recursive: true, force: true });
     }
