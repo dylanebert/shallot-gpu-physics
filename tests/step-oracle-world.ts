@@ -259,7 +259,8 @@ export function dumpExtreme(
             (_, v) => (typeof v === "bigint" ? v.toString() : v),
         ),
     );
-    console.log(`NULL EXTREME ${path}`);
+    // Not stdout: a remote judge's stdout carries its scores.
+    console.error(`NULL EXTREME ${path}`);
 }
 
 /** One localized probe: a single quantity at one world-step of world 0 set to upstream's value plus
