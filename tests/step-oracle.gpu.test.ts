@@ -41,6 +41,7 @@ import {
     type WorldMeta,
 } from "./step-oracle";
 import { closeJudges, type Judge, serialJudge, sharedJudge } from "./step-oracle-judging";
+import { NativeReuse } from "./step-oracle-runs";
 import {
     type Localized,
     type LocalizedCandidate,
@@ -48,6 +49,7 @@ import {
     localizedVerdict,
     NULL_RUNS,
     threshold,
+    type WorldStepScore,
     type WorldStepTask,
 } from "./step-oracle-world";
 
@@ -149,10 +151,11 @@ interface Held {
     where: string;
 }
 
-/** Holds the port to upstream over a schedule. The port runs it first on the GPU, the native lane
- * stepping upstream from each of its states to carry the next state's contact caches; then every
- * distinct world-step (a scene's worlds that share actions share states) is judged once, fanned out
- * across worker threads each with its own oracle and lane; then the scores are summed in step order. */
+const nativeSteps = new NativeReuse();
+
+/** Holds the port to upstream over a schedule. The port runs it on the GPU, carrying native contact
+ * caches between steps and preparing port-independent ensembles during recording when caching.
+ * Each distinct state's port outputs are then scored by the workers and summed in step order. */
 async function hold(
     rows: SceneRows,
     scene: StepScene,
@@ -172,6 +175,7 @@ async function hold(
     judge: Judge = sharedJudge(),
 ): Promise<Held> {
     const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
+    const nativeStep = nativeSteps.wrap(oracle, scene);
     const held: Held = {
         errors: {},
         reported: {},
@@ -214,6 +218,9 @@ async function hold(
         meta: WorldMeta;
         port: StepResult;
     }[] = [];
+    const keyOf = (r: (typeof recorded)[number]) =>
+        JSON.stringify([encodeState(scene, r.state), r.meta]);
+    const preparing = new Map<string, Promise<WorldStepScore>>();
     try {
         const mass: Errors = {};
         compareMass(rows, oracle, mass);
@@ -245,8 +252,29 @@ async function hold(
             tamper?.(step, after);
             for (let w = 0; w < WORLDS; w++) {
                 const { meta, result: port } = portResult(rows, after, w);
-                recorded.push({ step, world: w, state: states[w], meta, port });
-                previous[w] = await oracle.step(states[w]);
+                const entry = { step, world: w, state: states[w], meta, port };
+                recorded.push(entry);
+                // The ensembles depend on the input and k, not on any world's port output.
+                // Start them while recording; keep final port grouping and scoring unchanged.
+                const requestKey = keyOf(entry);
+                if (cache && !preparing.has(requestKey)) {
+                    const ready = judge.judge(
+                        scene,
+                        {
+                            step,
+                            world: w,
+                            state: states[w],
+                            meta,
+                            ports: [],
+                            k: held.k,
+                            localized: false,
+                        },
+                        cache,
+                    );
+                    ready.catch(() => undefined);
+                    preparing.set(requestKey, ready);
+                }
+                previous[w] = await nativeStep(states[w]);
             }
             lap("native");
         }
@@ -255,8 +283,6 @@ async function hold(
     }
     // Judge each distinct state once, in parallel, every world's port from it scored against it.
     const started = performance.now();
-    const keyOf = (r: (typeof recorded)[number]) =>
-        JSON.stringify([encodeState(scene, r.state), r.meta]);
     const groups = new Map<string, WorldStepTask>();
     const where = recorded.map((r) => {
         const key = keyOf(r);
@@ -282,10 +308,11 @@ async function hold(
     });
     const firstOf = [...groups.values()];
     held.distinct = firstOf.length;
+    const prepared = await Promise.all(preparing.values());
     const judged = await Promise.all(firstOf.map((task) => judge.judge(scene, task, cache)));
     const scores = new Map(firstOf.map((t, n) => [t, judged[n]]));
     held.timing.judged = performance.now() - started;
-    for (const s of judged) {
+    for (const s of [...prepared, ...judged]) {
         held.timing.stochastic += s.time.stochastic;
         held.timing.scoring += s.time.scoring;
         for (const [key, v] of Object.entries(s.profile))

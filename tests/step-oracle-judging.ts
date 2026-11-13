@@ -1,9 +1,10 @@
 // The judges a process's holds share: one pool of worker threads (step-oracle.worker.ts, one per core,
 // each with an oracle and one lane per scene) here, or one remote judge (step-oracle-judge.ts) reached
 // over a pipe, so every hold the process runs, holds and probes alike, is judged on one pool at once.
+import { createHash } from "node:crypto";
 import { availableParallelism } from "node:os";
 import { buildStepOracle, buildStepOracleVfc } from "box3d-oracle/bin/oracle.ts";
-import type { StepScene } from "box3d-oracle/bin/step.ts";
+import { encodeState, type StepScene } from "box3d-oracle/bin/step.ts";
 import { BOX3D_SHA } from "./step-oracle";
 import { fromWire, toWire, type WorldStepScore, type WorldStepTask } from "./step-oracle-world";
 
@@ -17,11 +18,18 @@ export interface JudgeRequest {
 }
 type Answer = { score?: WorldStepScore; error?: string };
 
-/** Worker threads, one per core, each taking one request at a time. */
+type Group = {
+    key: string;
+    tasks: { request: JudgeRequest; scene: StepScene; resolve: (answer: Answer) => void }[];
+};
+
+/** Pending requests with one seeded input stay together; idle workers take the next input. */
 export class Pool {
     private readonly idle: Worker[];
-    private readonly waiting: ((worker: Worker) => void)[] = [];
     private readonly workers: Worker[];
+    private readonly waiting: Group[] = [];
+    private readonly groups = new Map<string, Group>();
+    private readonly owners = new Map<string, Worker>();
     private readonly scenes = new Map<string, StepScene>();
     constructor(size = availableParallelism()) {
         // Both builds once, here, before the workers that use them start.
@@ -37,18 +45,44 @@ export class Pool {
         if (request.scene) this.scenes.set(request.sceneKey, request.scene);
         const scene = this.scenes.get(request.sceneKey);
         if (!scene) throw new Error(`no scene for key ${request.sceneKey}`);
-        const worker = await new Promise<Worker>((resolve) =>
-            this.idle.length ? resolve(this.idle.pop()!) : this.waiting.push(resolve),
+        const key = createHash("sha256")
+            .update(request.sceneKey)
+            .update(encodeState(scene, request.task.state))
+            .digest("hex");
+        let group = this.groups.get(key);
+        if (!group) {
+            group = { key, tasks: [] };
+            this.groups.set(key, group);
+            this.waiting.push(group);
+        }
+        const answer = new Promise<Answer>((resolve) =>
+            group.tasks.push({ request, scene, resolve }),
         );
-        try {
-            return await new Promise<Answer>((resolve) => {
-                worker.onmessage = (event: MessageEvent) => resolve(event.data);
+        this.drain();
+        return answer;
+    }
+    private drain() {
+        while (this.idle.length && this.waiting.length) {
+            const group = this.waiting.shift()!;
+            const owner = this.owners.get(group.key);
+            const index = owner ? this.idle.indexOf(owner) : -1;
+            const worker = index < 0 ? this.idle.pop()! : this.idle.splice(index, 1)[0];
+            this.owners.set(group.key, worker);
+            void this.serve(worker, group);
+        }
+    }
+    private async serve(worker: Worker, group: Group) {
+        while (group.tasks.length) {
+            const { request, scene, resolve } = group.tasks.shift()!;
+            const answer = await new Promise<Answer>((done) => {
+                worker.onmessage = (event: MessageEvent) => done(event.data);
                 worker.postMessage({ ...request, scene, lanes: 1 });
             });
-        } finally {
-            if (this.waiting.length) this.waiting.shift()!(worker);
-            else this.idle.push(worker);
+            resolve(answer);
         }
+        this.groups.delete(group.key);
+        this.idle.push(worker);
+        this.drain();
     }
     close() {
         for (const worker of this.workers) worker.postMessage({});

@@ -2,11 +2,13 @@
 // and one lane per scene and cache, so decoding, bounding and scoring run beside the other workers'.
 import { openStepOracle, type StepOracle, type StepScene } from "box3d-oracle/bin/step.ts";
 import { BOX3D_SHA } from "./step-oracle";
+import { RunReuse } from "./step-oracle-runs";
 import { judge, type WorldStepTask } from "./step-oracle-world";
 
 declare const self: Worker;
 
 const oracles = new Map<string, Promise<StepOracle>>();
+const runs = new RunReuse();
 
 self.onmessage = async (event: MessageEvent) => {
     const { sceneKey, scene, cache, lanes, task } = event.data as {
@@ -29,6 +31,9 @@ self.onmessage = async (event: MessageEvent) => {
                 (oracle = openStepOracle(BOX3D_SHA, scene, undefined, {
                     lanes,
                     ...(cache ? { cache: `${cache}/spreads` } : {}),
+                }).then((opened) => {
+                    opened.independentRuns = runs.wrap(opened, scene);
+                    return opened;
                 })),
             );
         self.postMessage({ score: await judge(await oracle, scene, task, cache) });
