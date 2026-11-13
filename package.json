@@ -42,7 +42,7 @@
         "@biomejs/biome": "^2.5.13",
         "@dylanebert/shallot": "0.10.3",
         "@types/bun": "^1.4.3",
-        "box3d-oracle": "file:/Users/dylan.ebert/.worktrees/kex/box3d-oracle/rl-humanoid",
+        "box3d-oracle": "github:dylanebert/box3d-oracle#64137909d0c23ad3a7d1b3b0f2e242202a5c5e83",
         "webgpu": "^0.6.2"
     }
 }
