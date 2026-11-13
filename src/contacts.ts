@@ -336,17 +336,28 @@ fn restituteContact(i: u32) {
     }
     contacts[i]=c; saveVelocity(c.ids.x,va,wa); saveVelocity(c.ids.y,vb,wb);
 }
+fn coloredContact(lane: u32) -> u32 {
+    if dynamicContacts {
+        let world=lane/contactColorBound; let k=lane%contactColorBound;
+        if (world+1u)*contactsPerWorld>arrayLength(&contacts) { return 0xffffffffu; }
+        let start=contactIndexBase(world,color);
+        if k>=contactIndex[start] { return 0xffffffffu; }
+        return contactIndex[start+1u+k];
+    }
+    if lane<arrayLength(&contacts) && contacts[lane].ids.z==color { return lane; }
+    return 0xffffffffu;
+}
 @compute @workgroup_size(64) fn warmContacts(@builtin(global_invocation_id) id: vec3u) {
-    let i=id.x; if i<arrayLength(&contacts) && contacts[i].ids.z==color { warmContact(i); }
+    let i=coloredContact(id.x); if i!=0xffffffffu { warmContact(i); }
 }
 @compute @workgroup_size(64) fn solveContacts(@builtin(global_invocation_id) id: vec3u) {
-    let i=id.x; if i<arrayLength(&contacts) && contacts[i].ids.z==color { solveContact(i,true); }
+    let i=coloredContact(id.x); if i!=0xffffffffu { solveContact(i,true); }
 }
 @compute @workgroup_size(64) fn relaxContacts(@builtin(global_invocation_id) id: vec3u) {
-    let i=id.x; if i<arrayLength(&contacts) && contacts[i].ids.z==color { solveContact(i,false); }
+    let i=coloredContact(id.x); if i!=0xffffffffu { solveContact(i,false); }
 }
 @compute @workgroup_size(64) fn restitutionContacts(@builtin(global_invocation_id) id: vec3u) {
-    let i=id.x; if i<arrayLength(&contacts) && contacts[i].ids.z==color { restituteContact(i); }
+    let i=coloredContact(id.x); if i!=0xffffffffu { restituteContact(i); }
 }
 @compute @workgroup_size(64) fn storeContacts(@builtin(global_invocation_id) id: vec3u) {
     let i=id.x; if i>=arrayLength(&contacts) { return; }

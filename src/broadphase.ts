@@ -16,6 +16,12 @@ export const broadphase = /* wgsl */ `
 override shapesPerWorld: u32 = 1u;
 override contactsPerWorld: u32 = 1u;
 override dynamicContacts: bool = false;
+// Per world/color: count followed by at most one row per dynamic body.
+@group(0) @binding(6) var<storage,read_write> contactIndex: array<u32>;
+override contactColorBound: u32 = 1u;
+fn contactIndexBase(world: u32, c: u32) -> u32 {
+    return (world*23u+c)*(contactColorBound+1u);
+}
 const NONE = 0xffffffffu;
 const SPECULATIVE = 0.02;
 fn broadBase(world: u32) -> u32 { return world*(${BROAD_HEADER}u+8u*shapesPerWorld+2u*contactsPerWorld); }
@@ -91,6 +97,17 @@ fn assignColor(base: u32, i: u32) {
             assignColor(base,i); contacts[i].shapes.z=3u;
         } else if (flags&16u)!=0u {
             releaseColor(base,i); contacts[i].shapes.z=1u;
+        }
+    }
+    for (var c=0u; c<23u; c++) { contactIndex[contactIndexBase(w,c)]=0u; }
+    for (var r=0u; r<contactsPerWorld; r++) {
+        let i=w*contactsPerWorld+r; let c=contacts[i].ids.z;
+        if c<23u && contacts[i].ids.w>0u {
+            let start=contactIndexBase(w,c); let count=contactIndex[start];
+            // The host checks the bound's premises. Preserve an observable failure if
+            // coloring ever violates it, rather than writing into the next list.
+            if count>=contactColorBound { broad[base+2u]=1u; continue; }
+            contactIndex[start+1u+count]=i; contactIndex[start]=count+1u;
         }
     }
 }

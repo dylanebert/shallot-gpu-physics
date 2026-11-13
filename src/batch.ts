@@ -45,6 +45,8 @@ export class PhysicsBatch {
     private readonly contactCount: number;
     private readonly readback: GPUBuffer;
     private readonly group: GPUBindGroup;
+    private readonly contactIndex: GPUBuffer;
+    private readonly contactColorBound: number;
     private readonly pipelines = new Map<string, GPUComputePipeline>();
     private readonly colorJoints = new Map<number, { offset: number; count: number }>();
 
@@ -60,8 +62,31 @@ export class PhysicsBatch {
         const bodyBytes = worldCount * scene.bodyCount * BODY_FLOATS * 4;
         const jointBytes = worldCount * scene.jointCount * JOINT_FLOATS * 4;
         const contactBytes = Math.max(1, worldCount * this.contactCount) * CONTACT_FLOATS * 4;
+        // A color never repeats a dynamic body, and each pair has a dynamic endpoint.
+        // Thus a color has at most this many contacts, even when sharing static ground.
+        this.contactColorBound = Array.from({ length: scene.bodyCount }, (_, b) =>
+            scene.bodies[b * BODY_FLOATS + 24] > 0 ? 1 : 0,
+        ).reduce<number>((sum, n) => sum + n, 0);
+        if (scene.dynamicContacts) {
+            if (scene.bodyCount > 32 || !this.contactColorBound)
+                throw new Error("contact index requires 1–32 bodies and a dynamic endpoint");
+            for (let c = 0; c < this.contactCount; c++) {
+                const a = scene.contacts[c * CONTACT_FLOATS];
+                const b = scene.contacts[c * CONTACT_FLOATS + 1];
+                if (
+                    !(
+                        scene.bodies[a * BODY_FLOATS + 24] > 0 ||
+                        scene.bodies[b * BODY_FLOATS + 24] > 0
+                    )
+                )
+                    throw new Error("contact index requires a dynamic endpoint on every pair");
+            }
+        }
+        const indexBytes = scene.dynamicContacts
+            ? worldCount * 23 * (this.contactColorBound + 1) * 4
+            : 4;
         if (
-            Math.max(bodyBytes, jointBytes, contactBytes) >
+            Math.max(bodyBytes, jointBytes, contactBytes, indexBytes) >
                 device.limits.maxStorageBufferBindingSize ||
             Math.ceil(
                 (worldCount * Math.max(scene.bodyCount, scene.jointCount, this.contactCount)) / 64,
@@ -100,8 +125,12 @@ export class PhysicsBatch {
             size: bodyBytes,
             usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
         });
+        this.contactIndex = device.createBuffer({
+            size: indexBytes,
+            usage: GPUBufferUsage.STORAGE,
+        });
         const layout = device.createBindGroupLayout({
-            entries: [0, 1, 2, 3, 4, 5].map((binding) => ({
+            entries: [0, 1, 2, 3, 4, 5, 6].map((binding) => ({
                 binding,
                 visibility: GPUShaderStage.COMPUTE,
                 buffer: {
@@ -118,6 +147,7 @@ export class PhysicsBatch {
                 this.forces,
                 this.shapes,
                 this.broad,
+                this.contactIndex,
             ].map((buffer, binding) => ({
                 binding,
                 resource: { buffer },
@@ -187,6 +217,7 @@ export class PhysicsBatch {
                                 forceBody: scene.bodyCount === 3 ? 1 : 0,
                                 shapesPerWorld: Math.max(1, scene.shapes.length / SHAPE_FLOATS),
                                 contactsPerWorld: Math.max(1, this.contactCount),
+                                contactColorBound: Math.max(1, this.contactColorBound),
                                 dynamicContacts: scene.dynamicContacts ? 1 : 0,
                             },
                         },
@@ -245,7 +276,14 @@ export class PhysicsBatch {
             });
             pass.setPipeline(this.pipelines.get(`${name}/${color}`)!);
             pass.setBindGroup(0, this.group);
-            pass.dispatchWorkgroups(Math.ceil(count / 64));
+            if (
+                this.broadWords &&
+                ["warmContacts", "solveContacts", "relaxContacts", "restitutionContacts"].includes(
+                    name,
+                )
+            )
+                pass.dispatchWorkgroups(Math.ceil((this.worldCount * this.contactColorBound) / 64));
+            else pass.dispatchWorkgroups(Math.ceil(count / 64));
             pass.end();
         };
         // A stage hook for tests: true once the stop's stage has been encoded.
@@ -273,7 +311,9 @@ export class PhysicsBatch {
         dispatch("prepareJoints", this.worldCount * jointCount);
         if (this.broadWords) dispatch("updatePairs", this.worldCount);
         if (this.contactCount) dispatch("prepareContacts", this.worldCount * this.contactCount);
-        if (this.broadWords) dispatch("updateGraph", this.worldCount);
+        if (this.broadWords) {
+            dispatch("updateGraph", this.worldCount);
+        }
         for (let substep = 0; substep < 4; substep++) {
             dispatch("velocities", this.worldCount * bodyCount);
             if (stopped(substep, "velocities")) return;
@@ -361,6 +401,7 @@ export class PhysicsBatch {
         this.forces.destroy();
         this.shapes.destroy();
         this.broad.destroy();
+        this.contactIndex.destroy();
     }
 }
 

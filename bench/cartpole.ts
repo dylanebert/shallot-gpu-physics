@@ -89,23 +89,46 @@ try {
         async function rollout(synchronized: boolean) {
             let ms = 0;
             let rolloutStart = 0;
+            let encodingMs = 0;
+            const intervals: number[] = [];
             for (let i = 0; i < steps; i++) {
+                const encodingStart = performance.now();
                 const encoder = device.createCommandEncoder();
                 batch.encode(encoder);
                 const commands = encoder.finish();
+                encodingMs += performance.now() - encodingStart;
                 if (i === 0) rolloutStart = performance.now();
                 const start = performance.now();
                 device.queue.submit([commands]);
                 if (synchronized) {
                     await device.queue.onSubmittedWorkDone();
-                    ms += performance.now() - start;
+                    const elapsed = performance.now() - start;
+                    ms += elapsed;
+                    intervals.push(elapsed);
                 }
             }
             if (!synchronized) {
                 await device.queue.onSubmittedWorkDone();
                 ms = performance.now() - rolloutStart;
             }
-            return ms;
+            const sorted = intervals.toSorted((a, b) => a - b);
+            return {
+                ms,
+                encodingMs,
+                queueIntervals: synchronized
+                    ? {
+                          quartileTotalsMs: Array.from({ length: 4 }, (_, q) =>
+                              intervals
+                                  .slice(q * 250, (q + 1) * 250)
+                                  .reduce((sum, n) => sum + n, 0),
+                          ),
+                          p50: sorted[499],
+                          p95: sorted[949],
+                          p99: sorted[989],
+                          max: sorted[999],
+                      }
+                    : undefined,
+            };
         }
         for (const synchronized of [true, false]) {
             const boundary = synchronized ? "synchronized" : "asynchronous";
@@ -117,12 +140,13 @@ try {
             } while (performance.now() - warm < 2000);
             batch.reset();
             await device.queue.onSubmittedWorkDone();
-            const ms = await rollout(synchronized);
+            const measurement = await rollout(synchronized);
+            const { ms } = measurement;
             console.log(
                 JSON.stringify({
                     count,
                     boundary,
-                    ms,
+                    ...measurement,
                     worldStepsPerSecond: (count * steps * 1000) / ms,
                     simulatedSecondsPerSecond: (count * steps * 1000) / ms / 60,
                 }),
@@ -171,6 +195,13 @@ try {
                 ),
             }),
         );
+        if (batch instanceof HumanoidBatch) {
+            const lifecycle = await batch.lifecycle();
+            const stride = lifecycle.length / count;
+            for (let world = 0; world < count; world++)
+                if (lifecycle[world * stride + 2] !== 0)
+                    throw new Error(`Contact color/index bound overflow in world ${world}`);
+        }
         query.destroy();
         resolve.destroy();
         read.destroy();
