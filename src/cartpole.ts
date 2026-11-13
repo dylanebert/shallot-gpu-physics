@@ -83,6 +83,8 @@ export function cartpoleRows(): SceneRows {
         bodies[o + 1] = 1 + (pole ? 0.5 * Math.cos(cartpole.angle) : 0);
         bodies[o + 6] = pole ? Math.sin(cartpole.angle / 2) : 0;
         bodies[o + 7] = pole ? Math.cos(cartpole.angle / 2) : 1;
+        // The origin, which Box3D stores; each center of mass is at its origin.
+        bodies.copyWithin(o + 60, o, o + 3);
         const mass = pole ? cartpole.poleMass : cartpole.cartMass;
         bodies[o + 24] = 1 / mass;
         if (pole) {

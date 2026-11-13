@@ -10,7 +10,7 @@ struct Point {
     stored: vec4f, // persisted normal impulse, feature id
 }
 struct Shape {
-    info: vec4u, // body, kind (0 capsule, 1 sphere, 2 box)
+    info: vec4u, // body, kind (0 capsule, 1 sphere, 2 box), unused, zero (fence's word)
     a: vec4f, // capsule center 1 or sphere center, radius
     b: vec4f, // capsule center 2, sphere center or box half extents
 }
@@ -41,6 +41,10 @@ fn clipSegment(segment: Clip, normal: vec3f, offset: f32) -> Clip {
     }
     return result;
 }
+// WGSL lets an implementation reassociate: the A10G's driver computed (anchor + originA) - originB,
+// losing an ulp of a coordinate meters from the world origin, where Box3D takes the origins' exact
+// difference first. Or-ing in a word the compiler cannot see, always zero, keeps a value whole.
+fn fence(v: vec3f, zero: u32) -> vec3f { return bitcast<vec3f>(bitcast<vec3u>(v)|vec3u(zero)); }
 // Box3D's math_functions.h in its operation order, where manifold inputs are ill-conditioned.
 fn dot3(a: vec3f, b: vec3f) -> f32 { return a.x*b.x+a.y*b.y+a.z*b.z; }
 fn cross3(a: vec3f, b: vec3f) -> vec3f { return vec3f(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x); }
@@ -209,9 +213,10 @@ fn capsules(a1: vec3f, a2: vec3f, ra: f32, b1: vec3f, b2: vec3f, rb: f32) -> Loc
     }
     let a=bodies[c.ids.x]; let b=bodies[c.ids.y];
     let sa=shapes[c.shapes.x]; let sb=shapes[c.shapes.y];
-    // Shape B in body A's origin frame, as b3InvMulWorldTransforms from origins b3FinalizeBodiesTask derives.
-    let originA=a.p.xyz-rotateVector(a.q,a.center.xyz); let originB=b.p.xyz-rotateVector(b.q,b.center.xyz);
-    let relativeQ=invMulQuat(a.q,b.q); let relativeP=invRotateVector(a.q,originB-originA);
+    // Shape B in body A's origin frame, as b3InvMulWorldTransforms from the stored origins.
+    let originA=a.origin.xyz; let originB=b.origin.xyz;
+    let originAB=fence(originA-originB,sa.info.w);
+    let relativeQ=invMulQuat(a.q,b.q); let relativeP=invRotateVector(a.q,-originAB);
     let b1=rotateVector(relativeQ,sb.a.xyz)+relativeP;
     let b2=rotateVector(relativeQ,sb.b.xyz)+relativeP;
     var m: Local;
@@ -228,7 +233,7 @@ fn capsules(a1: vec3f, a2: vec3f, ra: f32, b1: vec3f, b2: vec3f, rb: f32) -> Loc
     var anchorsA: array<vec3f,2>; var anchorsB: array<vec3f,2>; let separations=m.separations; let features=m.features;
     for(var k=0u;k<count;k++) {
         let anchor=mulMV(matrixA,m.positions[k]);
-        anchorsA[k]=anchor-centerA; anchorsB[k]=(anchor+(originA-originB))-centerB;
+        anchorsA[k]=anchor-centerA; anchorsB[k]=(anchor+originAB)-centerB;
     }
     c.normal=vec4f(n,0); c.t1=vec4f(perpendicular(n),0); c.t2=vec4f(cross(c.t1.xyz,n),0);
     c.ca=vec4f(0); c.cb=vec4f(0); var weight=0.0;

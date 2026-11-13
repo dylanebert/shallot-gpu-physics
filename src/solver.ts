@@ -10,7 +10,8 @@ struct Body {
     ix: vec4f, iy: vec4f, iz: vec4f,
     localX: vec4f, localY: vec4f, localZ: vec4f, center: vec4f,
     torque: vec4f, // world N·m held over every substep of the step
-    reserved0: vec4f, reserved1: vec4f,
+    origin: vec4f, // Box3D's stored body origin, from b3FinalizeBodiesTask; read wherever Box3D reads it
+    reserved1: vec4f,
 }
 struct Joint {
     ids: vec4u, // endpoints, kind (0 prismatic, 1 revolute, 2 spherical, 3 filter), color
@@ -306,7 +307,10 @@ fn coloredJoint(lane: u32) -> u32 {
 }
 @compute @workgroup_size(64) fn finalize(@builtin(global_invocation_id) id: vec3u) {
     let i=id.x; if i>=arrayLength(&bodies) { return; }
-    bodies[i].p += bodies[i].dp;
-    bodies[i].q = normalize(quat(bodies[i].dq,bodies[i].q));
+    var b = bodies[i];
+    b.p += b.dp;
+    b.q = normalize(quat(b.dq,b.q));
+    b.origin = vec4f(b.p.xyz-rotateVector(b.q,b.center.xyz),0);
+    bodies[i] = b;
 }
 `;

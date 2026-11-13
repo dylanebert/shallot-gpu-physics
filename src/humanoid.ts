@@ -936,6 +936,8 @@ export function humanoidRows(): SceneRows {
         // b3TransformWorldPoint of the center from the authored float32 pose, as Box3D places it.
         const r = rotate32(body.rotation.map(r32), body.center as F3);
         bodies.set([...body.position.map((p, k) => r32(r32(p) + r[k])), 0, ...body.rotation], o);
+        // The origin Box3D stores: the authored position.
+        bodies.set(body.position.map(r32), o + 60);
         bodies[o + 23] = 1;
         bodies[o + 24] = body.mass > 0 ? 1 / body.mass : 0;
         for (let col = 0; col < 3; col++)

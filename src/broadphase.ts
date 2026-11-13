@@ -104,7 +104,7 @@ fn writeFat(o: u32, lower: vec3f, upper: vec3f) {
     if (w+1u)*contactsPerWorld>arrayLength(&contacts) { return; }
     let shape=shapes[s]; let body=bodies[w*bodiesPerWorld+shape.info.x];
     if body.mass.x==0.0 { return; }
-    let origin=body.p.xyz-rotate(body.q,body.center.xyz);
+    let origin=body.origin.xyz;
     let p1=origin+rotate(body.q,shape.a.xyz); let p2=origin+rotate(body.q,shape.b.xyz);
     let r=vec3f(shape.a.w);
     let lower=min(p1,p2)-r-vec3f(SPECULATIVE); let upper=max(p1,p2)+r+vec3f(SPECULATIVE);

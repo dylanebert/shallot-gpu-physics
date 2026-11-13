@@ -58,6 +58,8 @@ export class CartpoleBatch extends PhysicsBatch {
     bodies[pole+6u] = sin(0.5*s.y); bodies[pole+7u] = cos(0.5*s.y);
     bodies[pole+8u] = s.z-0.5*cos(s.y)*s.w;
     bodies[pole+9u] = -0.5*sin(s.y)*s.w; bodies[pole+14u] = s.w;
+    // Each center of mass is at its body's origin.
+    bodies[cart+60u] = bodies[cart]; bodies[pole+60u] = bodies[pole]; bodies[pole+61u] = bodies[pole+1u];
     let jb = w * ${2 * JOINT_FLOATS}u;
     for (var i=0u; i<${2 * JOINT_FLOATS}u; i++) { joints[jb+i] = initialJoints[i]; }
     for (var j=0u; j<2u; j++) {

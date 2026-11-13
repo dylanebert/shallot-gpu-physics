@@ -124,7 +124,7 @@ export function ragdollRows(): SceneRows {
     endpoints.push([7, 9]);
     // Box3D colors joints as they are created, which public ECS authoring does in spawn order.
     const colors = colorJoints(endpoints, new Set(bones.map((_, i) => i + 1)));
-    bodies[1] = -1;
+    bodies[1] = bodies[61] = -1;
     bodies[7] = 1;
     bodies[23] = 1;
     for (let i = 0; i < bones.length; i++) {
@@ -137,6 +137,8 @@ export function ragdollRows(): SceneRows {
             [bone.refP[0] + rc[0], f(2 + f(bone.refP[1])) + rc[1], bone.refP[2] + rc[2], 0, ...q],
             o,
         );
+        // The origin Box3D stores: the authored position.
+        bodies.set([bone.refP[0], f(2 + f(bone.refP[1])), bone.refP[2]], o + 60);
         bodies[o + 23] = 1;
         bodies.set(center, o + 52);
         const d = bone.cap2.map((v, k) => v - bone.cap1[k]);

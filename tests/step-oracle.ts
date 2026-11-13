@@ -258,24 +258,9 @@ function liveContacts(r: ReturnType<typeof worldRows>) {
     );
 }
 
-const fr = Math.fround;
-/** b3RotateVector in float32, in its operation order. */
-function rotate32(q: ArrayLike<number>, v: ArrayLike<number>): V3 {
-    const cross = (a: ArrayLike<number>, b: ArrayLike<number>): V3 => [
-        fr(fr(a[1] * b[2]) - fr(a[2] * b[1])),
-        fr(fr(a[2] * b[0]) - fr(a[0] * b[2])),
-        fr(fr(a[0] * b[1]) - fr(a[1] * b[0])),
-    ];
-    const t1 = cross(q, v);
-    const t2 = t1.map((x, k) => fr(x + fr(q[3] * v[k])));
-    const t3 = cross(q, t2);
-    return [0, 1, 2].map((k) => fr(v[k] + fr(2 * t3[k]))) as V3;
-}
-
 /** The step lane's state from one world's rows and upstream's previous result for that world.
- * The port stores no body origin; it is its center of mass less the rotated local center, as
- * b3FinalizeBodiesTask derives it. The port runs no GJK, so a contact's convex cache is the one
- * upstream's previous step left for the same contact, or empty for a new one. Scenes without
+ * Each body's origin is the one the port stores, as Box3D does. The port runs no GJK, so a contact's
+ * convex cache is the one upstream's previous step left for the same contact, or empty for a new one. Scenes without
  * contact lifecycle rows carry no shapes, so their fat AABBs are upstream's and touch no pair,
  * since the only shapes are joined. `force` is the port's x-force on its force body. */
 export function portState(
@@ -289,9 +274,8 @@ export function portState(
     const forceBody = scene.bodyCount === 3 ? 1 : -1;
     const bodies = Array.from({ length: scene.bodyCount }, (_, i) => {
         const b = r.bodies.subarray(i * BODY_FLOATS, (i + 1) * BODY_FLOATS);
-        const center = rotate32(b.subarray(4, 8), b.subarray(52, 55));
         return {
-            origin: [0, 1, 2].map((k) => fr(b[k] - center[k])) as V3,
+            origin: [b[60], b[61], b[62]] as V3,
             center: [b[0], b[1], b[2]] as V3,
             rotation: [b[4], b[5], b[6], b[7]] as [number, number, number, number],
             linearVelocity: [b[8], b[9], b[10]] as V3,
