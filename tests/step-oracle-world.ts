@@ -107,17 +107,33 @@ export const nullScoresKey = (
         )
         .digest("hex");
 const nullScoresPath = (cache: string, key: string) => join(cache, "null-scores", `${key}.json`);
-export function readNullScores(cache: string, key: string): NullScores | undefined {
+interface NullEnsemble {
+    scores: NullScores;
+    at: (string | null)[];
+}
+export function readNullScores(cache: string, key: string): NullEnsemble | undefined {
     const path = nullScoresPath(cache, key);
-    return existsSync(path)
-        ? JSON.parse(readFileSync(path, "utf8"), (_, v) => (v === "Infinity" ? Infinity : v))
+    if (!existsSync(path)) return undefined;
+    const value = JSON.parse(readFileSync(path, "utf8"), (_, v) =>
+        v === "Infinity" ? Infinity : v,
+    );
+    // Old score-only entries cannot reproduce a fresh verdict's diagnostics.
+    return Array.isArray(value.scores) &&
+        Array.isArray(value.at) &&
+        value.scores.length === value.at.length
+        ? value
         : undefined;
 }
-export function writeNullScores(cache: string, key: string, scores: NullScores) {
+export function writeNullScores(
+    cache: string,
+    key: string,
+    scores: NullScores,
+    at: (string | null)[],
+) {
     const path = nullScoresPath(cache, key);
     atomicWrite(
         path,
-        JSON.stringify(scores, (_, v) => (v === Infinity ? "Infinity" : v)),
+        JSON.stringify({ scores, at }, (_, v) => (v === Infinity ? "Infinity" : v)),
     );
 }
 
@@ -483,7 +499,7 @@ export type ScoreSummary = Omit<Scored, "result">;
 
 /** A judged state: each port's score or its discrete mismatch and whether a flipped step it chose
  * changed a contact cache the next state reads (the hold records states from the direct step), each
- * null run's score and, where computed here, where its largest ratio fell, the localized candidates,
+ * null run's score and where its largest ratio fell, the localized candidates,
  * and where its time went. */
 export interface WorldStepScore {
     scored: (ScoreSummary | string)[];
@@ -524,8 +540,8 @@ export async function judge(
                 k,
             ),
         );
-    const nullAt: (string | null)[] = new Array(NULL_RUNS).fill(null);
-    let nulls = cachedNulls;
+    const nullAt: (string | null)[] = cachedNulls?.at ?? new Array(NULL_RUNS).fill(null);
+    let nulls = cachedNulls?.scores;
     if (!nulls) {
         nulls = [];
         for (const stand of stands!) {
@@ -564,7 +580,7 @@ export async function judge(
                 });
             }
         }
-        if (cache && nullKey) writeNullScores(cache, nullKey, nulls);
+        if (cache && nullKey) writeNullScores(cache, nullKey, nulls, nullAt);
     }
     const caches = (r: StepResult) => JSON.stringify(r.contacts.map((c) => [c.id, c.cache]));
     const cacheDiverges = scored.map(
