@@ -20,9 +20,9 @@ import { conjugate, parts, qmul, swingAngle, twistAngle } from "../src/humanoid"
 
 setDefaultTimeout(Math.max(TIMEOUT.gpu, 120_000));
 
-/** A smoke test: whole-rollout parity holds 64 and 76 steps for the two schedules on the M4 Max
- * before float noise, amplified chaotically once the body is on the ground, passes 1e-3; this
- * horizon of 42 steps reaches every limit and the ground. */
+/** A smoke test: whole-rollout parity holds 68 and 76 steps for the two schedules on the M4 Max, 68
+ * and 75 on the A10G, at 1 and 1024 worlds, before float noise, amplified chaotically once the body is
+ * on the ground, passes 1e-3; this horizon of 42 steps reaches every limit and the ground. */
 const STEPS = 42;
 const BLOCK = 20;
 /** Full-scale torques held for 20 steps then reversed: schedule 0 drives every motor together,

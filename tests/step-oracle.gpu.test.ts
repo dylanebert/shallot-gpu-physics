@@ -14,18 +14,15 @@ import {
 import { ACTION_COUNT, type BatchRows, CartpoleBatch, HumanoidBatch, RagdollBatch } from "../src";
 import { PhysicsBatch } from "../src/batch";
 import { cartpoleRows } from "../src/cartpole";
-import { CONTACT_FLOATS } from "../src/contacts";
-import {
-    conjugate,
-    humanoidModel,
-    humanoidRows,
-    parts,
-    qmul,
-    swingAngle,
-    twistAngle,
-} from "../src/humanoid";
+import { humanoidRows } from "../src/humanoid";
 import { ragdollRows } from "../src/ragdoll";
 import { BODY_FLOATS, type SceneRows } from "../src/scene";
+import {
+    HUMANOID_REACHED,
+    HUMANOID_STEPS,
+    HumanoidCoverage,
+    humanoidActions,
+} from "./humanoid-schedule";
 import {
     BOX3D_SHA,
     cartpoleScene,
@@ -542,24 +539,11 @@ stochastic(
     },
 );
 
-/** Full-scale torques held 20 steps then reversed, every motor together on even worlds and in
- * alternating phases on odd ones, as the whole-rollout smoke test drives them. */
-const humanoidActions = (step: number, world: number) =>
-    Float32Array.from({ length: ACTION_COUNT }, (_, m) =>
-        (Math.floor((step - 1) / 20) + (world % 2 === 0 ? 0 : 3 + m)) % 2 === 0 ? 1 : -1,
-    );
-
 async function holdHumanoid(steps: number) {
     const { app, device: gpu } = await device();
     const batch = new HumanoidBatch(gpu, WORLDS);
     const rows = humanoidRows();
-    const model = humanoidModel();
-    // Each joint's extremes over the port's held run, per world: revolute angle, cone, twist.
-    const reached = Array.from({ length: WORLDS }, () =>
-        model.joints.map(() => ({ low: Infinity, high: -Infinity, cone: 0 })),
-    );
-    let lowest = Infinity;
-    const touched = new Set<string>();
+    const coverage = new HumanoidCoverage(WORLDS);
     try {
         const held = await hold(
             rows,
@@ -567,39 +551,7 @@ async function holdHumanoid(steps: number) {
             batch,
             steps,
             () => 0,
-            (_, after) => {
-                const bodies = new Float32Array(after.bodies.buffer);
-                for (let w = 0; w < WORLDS; w++) {
-                    const q = (b: number) => {
-                        const o = (w * rows.bodyCount + b) * BODY_FLOATS + 4;
-                        return Array.from(bodies.subarray(o, o + 4));
-                    };
-                    model.joints.forEach((joint, j) => {
-                        const rel = qmul(
-                            conjugate(qmul(q(joint.a), joint.frameA)),
-                            qmul(q(joint.b), joint.frameB),
-                        );
-                        const r = reached[w][j];
-                        r.low = Math.min(r.low, twistAngle(rel));
-                        r.high = Math.max(r.high, twistAngle(rel));
-                        r.cone = Math.max(r.cone, swingAngle(rel));
-                    });
-                    for (let b = 1; b < rows.bodyCount; b++)
-                        lowest = Math.min(
-                            lowest,
-                            bodies[(w * rows.bodyCount + b) * BODY_FLOATS + 1],
-                        );
-                    const contacts = after.contacts;
-                    const per = contacts.length / WORLDS;
-                    for (let o = w * per; o < (w + 1) * per; o += CONTACT_FLOATS)
-                        if (contacts[o + 3])
-                            touched.add(
-                                [contacts[o + 4], contacts[o + 5]]
-                                    .map((shape) => model.shapes[shape].kind)
-                                    .join("/"),
-                            );
-                }
-            },
+            (_, after) => coverage.observe(after),
             (step) => {
                 gpu.queue.writeBuffer(
                     batch.actions,
@@ -617,37 +569,15 @@ async function holdHumanoid(steps: number) {
             undefined,
             LOCALIZED,
         );
-        // Degrees short of each limit, negative once past it; a lock's band is the default pose's
-        // twist ±1 degree, from its spring target.
-        const deg = (x: number) => (x * 180) / Math.PI;
-        const shortfall = reached.map((joints) =>
-            joints.map((r, j) => {
-                const joint = model.joints[j];
-                if (joint.kind === "revolute")
-                    return [deg(r.low - joint.lower), deg(joint.upper - r.high)];
-                const locked = parts[joint.b - 1].hinges.length === 2;
-                const rest = twistAngle(joint.target);
-                const [lower, upper] = locked
-                    ? [rest - Math.PI / 180, rest + Math.PI / 180]
-                    : [joint.lower, joint.upper];
-                return [deg(joint.cone - r.cone), deg(r.low - lower), deg(upper - r.high)];
-            }),
-        );
         // The full schedule drives every joint past its limits and every pair kind into contact.
-        if (steps === 1500) {
-            for (const joints of shortfall)
-                for (const s of joints.flat()) expect(s).toBeLessThanOrEqual(0);
-            expect([...touched].sort()).toEqual(["0/0", "0/1", "1/1", "2/0", "2/1"]);
-            expect(lowest).toBeLessThan(0.1);
-        }
+        if (steps === HUMANOID_STEPS) expect(coverage.verdict()).toEqual(HUMANOID_REACHED);
         console.log(
             JSON.stringify({
                 scene: "humanoid",
                 steps,
                 worlds: WORLDS,
                 ...summary(held),
-                pairKinds: [...touched].sort(),
-                shortfall: shortfall.map((w) => w.map((s) => s.map(Math.round))),
+                ...coverage.summary(),
                 adapter: app.world.gpu.adapter,
             }),
         );
@@ -659,8 +589,8 @@ async function holdHumanoid(steps: number) {
 }
 
 stochastic(
-    `humanoid: every world at every step of ${schedule(24, 1500)} torque-driven steps equals upstream's step from the port's state`,
-    () => holdHumanoid(schedule(24, 1500)),
+    `humanoid: every world at every step of ${schedule(24, HUMANOID_STEPS)} torque-driven steps equals upstream's step from the port's state`,
+    () => holdHumanoid(schedule(24, HUMANOID_STEPS)),
 );
 
 // The expected-error test: each perturbed port stage, and a gross readback error where a world may be
