@@ -91,18 +91,35 @@ try {
             let rolloutStart = 0;
             let encodingMs = 0;
             const intervals: number[] = [];
+            const wallStartMs = Date.now();
+            const clockStart = performance.now();
+            const stepTimings: {
+                startMs: number;
+                encodingMs: number;
+                submitMs: number;
+                completionMs: number;
+            }[] = [];
             for (let i = 0; i < steps; i++) {
                 const encodingStart = performance.now();
                 const encoder = device.createCommandEncoder();
                 batch.encode(encoder);
                 const commands = encoder.finish();
-                encodingMs += performance.now() - encodingStart;
+                const encodedMs = performance.now() - encodingStart;
+                encodingMs += encodedMs;
                 if (i === 0) rolloutStart = performance.now();
                 const start = performance.now();
                 device.queue.submit([commands]);
+                const submitted = performance.now();
                 if (synchronized) {
                     await device.queue.onSubmittedWorkDone();
-                    const elapsed = performance.now() - start;
+                    const done = performance.now();
+                    const elapsed = done - start;
+                    stepTimings.push({
+                        startMs: start - clockStart,
+                        encodingMs: encodedMs,
+                        submitMs: submitted - start,
+                        completionMs: done - submitted,
+                    });
                     ms += elapsed;
                     intervals.push(elapsed);
                 }
@@ -115,6 +132,8 @@ try {
             return {
                 ms,
                 encodingMs,
+                wallStartMs,
+                stepTimings: synchronized ? stepTimings : undefined,
                 queueIntervals: synchronized
                     ? {
                           quartileTotalsMs: Array.from({ length: 4 }, (_, q) =>

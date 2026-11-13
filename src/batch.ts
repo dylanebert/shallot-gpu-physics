@@ -166,7 +166,12 @@ export class PhysicsBatch {
                 solver +
                     contacts +
                     broadphase +
-                    `\nconst jointOrder = array<u32, ${jointOrder.length}>(${jointOrder.map((j) => `${j}u`).join(",")});`,
+                    `\nconst jointOrder = array<u32, ${jointOrder.length}>(${jointOrder.map((j) => `${j}u`).join(",")});` +
+                    fusedColors(
+                        scene,
+                        this.colorJoints,
+                        device.limits.maxComputeWorkgroupsPerDimension,
+                    ),
             ),
             label: "Box3D soft-step stages",
         });
@@ -186,6 +191,10 @@ export class PhysicsBatch {
             "relaxContacts",
             "restitutionContacts",
             "storeContacts",
+            "warmColored",
+            "solveColored",
+            "relaxColored",
+            "restitutionColored",
             ...(scene.dynamicContacts ? ["updatePairs", "updateGraph", "finalizeShapes"] : []),
         ]) {
             const jointColored = entryPoint.endsWith("Stage");
@@ -276,7 +285,14 @@ export class PhysicsBatch {
             });
             pass.setPipeline(this.pipelines.get(`${name}/${color}`)!);
             pass.setBindGroup(0, this.group);
-            if (
+            if (name.endsWith("Colored"))
+                pass.dispatchWorkgroups(
+                    Math.min(this.worldCount, this.device.limits.maxComputeWorkgroupsPerDimension),
+                    Math.ceil(
+                        this.worldCount / this.device.limits.maxComputeWorkgroupsPerDimension,
+                    ),
+                );
+            else if (
                 this.broadWords &&
                 ["warmContacts", "solveContacts", "relaxContacts", "restitutionContacts"].includes(
                     name,
@@ -298,6 +314,12 @@ export class PhysicsBatch {
             joint: string,
             contact: string,
         ) => {
+            // Color-specific diagnostic stops retain the old prefix path; ordinary stage
+            // stops and all complete steps execute the fused world workgroup.
+            if (stop?.color === undefined) {
+                dispatch(`${stage}Colored`, this.worldCount);
+                return stopped(substep, stage);
+            }
             for (const color of colors) {
                 const count = this.colorJoints.get(color)!.count;
                 if (count) dispatch(joint, this.worldCount * count, color);
@@ -323,8 +345,7 @@ export class PhysicsBatch {
             if (stopped(substep, "positions")) return;
             if (coloredStage(substep, "relax", "relaxStage", "relaxContacts")) return;
         }
-        for (const color of contactColors)
-            dispatch("restitutionContacts", this.worldCount * this.contactCount, color);
+        if (this.contactCount) dispatch("restitutionColored", this.worldCount);
         if (this.contactCount) dispatch("storeContacts", this.worldCount * this.contactCount);
         // Joint impulses are accumulated directly in their persistent rows.
         dispatch("finalize", this.worldCount * bodyCount);
@@ -403,6 +424,72 @@ export class PhysicsBatch {
         this.broad.destroy();
         this.contactIndex.destroy();
     }
+}
+
+function fusedColors(
+    scene: SceneRows,
+    joints: Map<number, { offset: number; count: number }>,
+    worldStride: number,
+): string {
+    const values = (xs: number[]) => xs.map((n) => `${n}u`).join(",");
+    return /* wgsl */ `
+const fusedColors = array<u32, ${scene.colors.length}>(${values(scene.colors)});
+const fusedOffsets = array<u32, ${scene.colors.length}>(${values(scene.colors.map((c) => joints.get(c)!.offset))});
+const fusedCounts = array<u32, ${scene.colors.length}>(${values(scene.colors.map((c) => joints.get(c)!.count))});
+fn coloredWorld(world: u32, lane: u32, mode: u32) {
+    for (var c=0u; c<${scene.colors.length}u; c++) {
+        let current=fusedColors[c];
+        if mode<3u {
+            for (var k=lane; k<fusedCounts[c]; k+=64u) {
+                let i=world*jointsPerWorld+jointOrder[fusedOffsets[c]+k];
+                if mode==0u { warm(i); } else { solve(i,mode==1u); }
+            }
+        }
+        // Joint and contact colors share dynamic-body exclusion. The barrier also
+        // preserves the old joint-dispatch-before-contact-dispatch ordering explicitly.
+        storageBarrier(); workgroupBarrier();
+        if dynamicContacts {
+            let start=contactIndexBase(world,current);
+            for (var k=lane; k<contactIndex[start]; k+=64u) {
+                let i=contactIndex[start+1u+k];
+                if mode==0u { warmContact(i); }
+                else if mode==3u { restituteContact(i); }
+                else { solveContact(i,mode==1u); }
+            }
+        } else {
+            for (var k=lane; k<contactsPerWorld; k+=64u) {
+                let i=world*contactsPerWorld+k;
+                if i<arrayLength(&contacts) && contacts[i].ids.z==current {
+                    if mode==0u { warmContact(i); }
+                    else if mode==3u { restituteContact(i); }
+                    else { solveContact(i,mode==1u); }
+                }
+            }
+        }
+        storageBarrier(); workgroupBarrier();
+    }
+}
+@compute @workgroup_size(64) fn warmColored(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let world=group.x+group.y*${worldStride}u;
+    if world*bodiesPerWorld>=arrayLength(&bodies) { return; }
+    coloredWorld(world,lane,0u);
+}
+@compute @workgroup_size(64) fn solveColored(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let world=group.x+group.y*${worldStride}u;
+    if world*bodiesPerWorld>=arrayLength(&bodies) { return; }
+    coloredWorld(world,lane,1u);
+}
+@compute @workgroup_size(64) fn relaxColored(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let world=group.x+group.y*${worldStride}u;
+    if world*bodiesPerWorld>=arrayLength(&bodies) { return; }
+    coloredWorld(world,lane,2u);
+}
+@compute @workgroup_size(64) fn restitutionColored(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let world=group.x+group.y*${worldStride}u;
+    if world*bodiesPerWorld>=arrayLength(&bodies) { return; }
+    coloredWorld(world,lane,3u);
+}
+`;
 }
 
 /** One world's contact lifecycle state before its first step: Box3D's fat AABBs at shape
