@@ -289,7 +289,7 @@ export function dumpExtreme(
 }
 
 /** One localized probe: a single quantity at one world-step of world 0 set to upstream's value plus
- * 2, 10 and 100 times its tolerance (along x for a vector), the readback alone changed. A world-step
+ * 0.01 (negative control), 2, 10 and 100 times its tolerance (along x for a vector). Only the readback changes. A world-step
  * offers, per place, its candidate with the largest tolerance over the floor (`high`, ratio that
  * ratio) and its first on the floor (`floor`); the hold picks among them. */
 export interface Localized {
@@ -300,6 +300,7 @@ export interface Localized {
     tolerance: number;
     model: string;
     cleanExceed: number;
+    cleanRatio: number;
     multiples: {
         m: number;
         exceed: number;
@@ -309,10 +310,44 @@ export interface Localized {
         caughtBy?: string;
     }[];
 }
-export const MULTIPLES = [2, 10, 100];
+export const MULTIPLES = [0.01, 2, 10, 100];
+
+export function localizedVerdict(
+    probe: Localized,
+    held: { threshold: number; ratioThreshold: number },
+): Localized {
+    return {
+        ...probe,
+        multiples: probe.multiples.map((m) => {
+            // Require the injected world-step alone to cross the schedule's threshold, from a
+            // clean world-step that did not already cross it. No other step can catch this probe.
+            const count = m.exceed;
+            const largestRatio = m.ratio;
+            return {
+                ...m,
+                count,
+                largest: largestRatio,
+                caughtBy:
+                    [
+                        probe.cleanExceed <= held.threshold && count > held.threshold
+                            ? "count"
+                            : "",
+                        probe.cleanRatio <= held.ratioThreshold &&
+                        largestRatio > held.ratioThreshold
+                            ? "ratio"
+                            : "",
+                    ]
+                        .filter(Boolean)
+                        .join("+") || "missed",
+            };
+        }),
+    };
+}
 
 /** A world-step's localized candidates, each with its tampered scores. */
-export type LocalizedCandidate = Omit<Localized, "step" | "cleanExceed"> & { ratio: number };
+export type LocalizedCandidate = Omit<Localized, "step" | "cleanExceed" | "cleanRatio"> & {
+    ratio: number;
+};
 
 async function localizedCandidates(
     meta: WorldMeta,

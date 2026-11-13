@@ -45,6 +45,7 @@ import {
     type Localized,
     type LocalizedCandidate,
     largest,
+    localizedVerdict,
     NULL_RUNS,
     threshold,
     type WorldStepTask,
@@ -290,7 +291,11 @@ async function hold(
         for (const [key, v] of Object.entries(s.profile))
             held.oracleProfile[key] = (held.oracleProfile[key] ?? 0) + v;
     }
-    const candidates: (LocalizedCandidate & { step: number; cleanExceed: number })[] = [];
+    const candidates: (LocalizedCandidate & {
+        step: number;
+        cleanExceed: number;
+        cleanRatio: number;
+    })[] = [];
     recorded.forEach((r, n) => {
         const { step, world: w } = r;
         const judged = scores.get(where[n].task)!;
@@ -320,7 +325,12 @@ async function hold(
         held.topRatios.length = Math.min(2, held.topRatios.length);
         if (w === 0)
             for (const c of judged.candidates)
-                candidates.push({ ...c, step, cleanExceed: scored.exceed });
+                candidates.push({
+                    ...c,
+                    step,
+                    cleanExceed: scored.exceed,
+                    cleanRatio: largest(scored.errors),
+                });
         if (largest(scored.errors) > held.ratio) {
             held.ratio = largest(scored.errors);
             const worst = Object.entries(scored.errors).sort((x, y) => y[1] - x[1])[0];
@@ -371,28 +381,7 @@ async function hold(
         for (const c of [high, floor]) {
             if (!c) continue;
             const { ratio: _, ...probe } = c;
-            held.localized.push({
-                ...probe,
-                multiples: probe.multiples.map((m) => {
-                    const count = held.count - probe.cleanExceed + m.exceed;
-                    const elsewhere =
-                        held.topRatios.find((t) => t.step !== probe.step || t.world !== 0)?.ratio ??
-                        0;
-                    const largestRatio = Math.max(elsewhere, m.ratio);
-                    return {
-                        ...m,
-                        count,
-                        largest: largestRatio,
-                        caughtBy:
-                            [
-                                count > held.threshold ? "count" : "",
-                                largestRatio > held.ratioThreshold ? "ratio" : "",
-                            ]
-                                .filter(Boolean)
-                                .join("+") || "missed",
-                    };
-                }),
-            });
+            held.localized.push(localizedVerdict(probe, held));
         }
     }
     // The exclusion guard, fixed with the rule, still bounds how much of a scene may be excluded.
@@ -784,6 +773,34 @@ stochastic("cold, warm and partly warm result caches give bit-equal holds", asyn
     } finally {
         rmSync(cold, { recursive: true, force: true });
         rmSync(partial, { recursive: true, force: true });
+    }
+});
+
+stochastic("localized injections have a below-threshold negative control", async () => {
+    const { app, device: gpu } = await device();
+    const batch = new RagdollBatch(gpu, WORLDS);
+    try {
+        const held = await hold(
+            ragdollRows(),
+            ragdollScene(),
+            batch,
+            6,
+            () => 0,
+            undefined,
+            undefined,
+            undefined,
+            true,
+        );
+        expect(held.localized.length).toBeGreaterThan(0);
+        for (const probe of held.localized) {
+            const control = probe.multiples.find((m) => m.m === 0.01)!;
+            expect(control.ratio).toBeLessThanOrEqual(held.ratioThreshold);
+            expect(control.caughtBy).toBe("missed");
+            expect(probe.multiples.find((m) => m.m === 100)!.caughtBy).not.toBe("missed");
+        }
+    } finally {
+        batch.dispose();
+        app.dispose();
     }
 });
 
