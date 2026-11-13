@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import os from "node:os";
 import { setupGlobals } from "@dylanebert/shallot/webgpu";
 import { CartpoleBatch, HumanoidBatch, RagdollBatch } from "../src";
+import { GpuLoadGate } from "./gpu-load";
 import { hostLoad } from "./load";
 
 const steps = 1000;
@@ -73,6 +74,11 @@ console.log(
 console.log(
     "Boundaries: synchronized = sum of 1000 per-step submit-to-queue-completion wall intervals, encoding excluded, like testspeed's captured-step launch+synchronize; WebGPU submits newly encoded command buffers, not a reusable CUDA graph. Asynchronous = first submit through final queue completion of one 1000-step rollout, including subsequent encoding/submission, without intermediate waits. Both exclude compilation, reset and warm-up; neither reads state back. Timestamp diagnostic is a separate original-start 1000-step rollout, summed per-dispatch GPU durations; query resolve/map excluded. No resets or host action writes within rollouts. Humanoid holds all 21 controls at +0.25, applying motor torques on device each step; other scenes have no actions. Port dt=1/60, four substeps; humanoid XML dt=0.005 (cartpole 0.01). Humanoid translation groups hinges into cone limits, loses twist, uses one spring per group and no armature; MuJoCo reduced-coordinate and Box3D maximal-coordinate solvers differ. testspeed default world count is 8192; other counts explicitly selected on both paths.",
 );
+const gpuGate =
+    !diagnostic && os.platform() === "linux"
+        ? new GpuLoadGate(process.pid, (value) => console.log(JSON.stringify(value)))
+        : undefined;
+await gpuGate?.start();
 try {
     for (const count of counts) {
         const batch =
@@ -159,7 +165,9 @@ try {
             } while (performance.now() - warm < 2000);
             batch.reset();
             await device.queue.onSubmittedWorkDone();
+            gpuGate?.window(boundary, "begin", count);
             const measurement = await rollout(synchronized);
+            gpuGate?.window(boundary, "end", count);
             const { ms } = measurement;
             console.log(
                 JSON.stringify({
@@ -184,6 +192,7 @@ try {
         const totals: Record<string, number> = {};
         batch.reset();
         await device.queue.onSubmittedWorkDone();
+        gpuGate?.window("timestamp-profile", "begin", count);
         for (let i = 0; i < steps; i++) {
             const names: string[] = [];
             const encoder = device.createCommandEncoder();
@@ -206,6 +215,7 @@ try {
             });
             read.unmap();
         }
+        gpuGate?.window("timestamp-profile", "end", count);
         console.log(
             JSON.stringify({
                 count,
@@ -229,6 +239,8 @@ try {
     }
     load("end");
     clocks();
+    const gpuResult = await gpuGate?.stop();
+    invalid ||= gpuResult !== undefined && !gpuResult.valid;
     console.log(
         diagnostic
             ? "DIAGNOSTIC: ungated Mac run, not qualification"
@@ -236,5 +248,6 @@ try {
     );
     if (invalid && !diagnostic) process.exitCode = 1;
 } finally {
+    await gpuGate?.stop();
     device.destroy();
 }
