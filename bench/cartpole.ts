@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import os from "node:os";
 import { setupGlobals } from "@dylanebert/shallot/webgpu";
-import { CartpoleBatch, RagdollBatch } from "../src";
+import { CartpoleBatch, HumanoidBatch, RagdollBatch } from "../src";
 import { hostLoad } from "./load";
 
 const steps = 1000;
@@ -9,9 +9,12 @@ const args = process.argv.slice(2);
 const diagnostic = args[0] === "--diagnostic";
 if (diagnostic) args.shift();
 if (diagnostic && os.platform() !== "darwin") throw new Error("Ungated diagnostics are Mac-only");
-const scene = args[0] === "ragdoll" ? args.shift()! : "cartpole";
+const scene = ["ragdoll", "humanoid"].includes(args[0] ?? "") ? args.shift()! : "cartpole";
 const counts = args.map(Number);
-if (!counts.length) counts.push(1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072);
+if (!counts.length)
+    counts.push(
+        ...(scene === "humanoid" ? [2048] : [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072]),
+    );
 let invalid = false;
 function load(label: string) {
     const snapshot = hostLoad();
@@ -68,14 +71,18 @@ console.log(
     }),
 );
 console.log(
-    "Boundaries: synchronized = sum of 1000 per-step submit-to-queue-completion wall intervals, encoding excluded, like testspeed's captured-step launch+synchronize; WebGPU submits newly encoded command buffers, not a reusable CUDA graph. Asynchronous = first submit through final queue completion of one 1000-step rollout, including subsequent encoding/submission, without intermediate waits. Both exclude compilation, reset and warm-up; neither reads state back. Timestamp diagnostic is a separate original-start 1000-step rollout, summed per-dispatch GPU durations; query resolve/map excluded. No actions or resets within rollouts. Port dt=1/60, four substeps; XML dt=0.01, MuJoCo solver, damping and limit response differ. testspeed default world count is 8192; other counts explicitly selected on both paths.",
+    "Boundaries: synchronized = sum of 1000 per-step submit-to-queue-completion wall intervals, encoding excluded, like testspeed's captured-step launch+synchronize; WebGPU submits newly encoded command buffers, not a reusable CUDA graph. Asynchronous = first submit through final queue completion of one 1000-step rollout, including subsequent encoding/submission, without intermediate waits. Both exclude compilation, reset and warm-up; neither reads state back. Timestamp diagnostic is a separate original-start 1000-step rollout, summed per-dispatch GPU durations; query resolve/map excluded. No resets or host action writes within rollouts. Humanoid holds all 21 controls at +0.25, applying motor torques on device each step; other scenes have no actions. Port dt=1/60, four substeps; humanoid XML dt=0.005 (cartpole 0.01). Humanoid translation groups hinges into cone limits, loses twist, uses one spring per group and no armature; MuJoCo reduced-coordinate and Box3D maximal-coordinate solvers differ. testspeed default world count is 8192; other counts explicitly selected on both paths.",
 );
 try {
     for (const count of counts) {
         const batch =
-            scene === "ragdoll"
-                ? new RagdollBatch(device, count)
-                : new CartpoleBatch(device, count);
+            scene === "humanoid"
+                ? new HumanoidBatch(device, count)
+                : scene === "ragdoll"
+                  ? new RagdollBatch(device, count)
+                  : new CartpoleBatch(device, count);
+        if (batch instanceof HumanoidBatch)
+            device.queue.writeBuffer(batch.actions, 0, new Float32Array(count * 21).fill(0.25));
         console.log(
             JSON.stringify({ count, bodyBytes: batch.bodies.size, jointBytes: batch.joints.size }),
         );
