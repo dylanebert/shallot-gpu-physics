@@ -2,8 +2,9 @@
 // worker threads (step-oracle.worker.ts): the scoring the ensemble consistency test sums, the result
 // cache it reads, and the localized candidates qualify-oracle measures.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { atomicWrite } from "box3d-oracle/bin/atomic.ts";
 import { oracleCacheDirectory } from "box3d-oracle/bin/oracle.ts";
 import {
     encodeState,
@@ -114,12 +115,10 @@ export function readNullScores(cache: string, key: string): NullScores | undefin
 }
 export function writeNullScores(cache: string, key: string, scores: NullScores) {
     const path = nullScoresPath(cache, key);
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(
-        `${path}.tmp`,
+    atomicWrite(
+        path,
         JSON.stringify(scores, (_, v) => (v === Infinity ? "Infinity" : v)),
     );
-    renameSync(`${path}.tmp`, path);
 }
 
 /** A world-step's upstream spreads, the flipped ones computed once on demand and shared between the
