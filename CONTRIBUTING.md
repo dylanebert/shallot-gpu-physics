@@ -21,3 +21,4 @@ bun run test
 - A host that runs a lane holds it to the Mac's native chains first: `bun tests/chains.ts verify <digests> native` and `... nearest`, bit for bit.
 - Profile before optimizing, and change one thing per measurement: a hold's JSON carries wall time by part (`timing`) and the oracle's split (`oracleProfile`; `B3_ORACLE_PROFILE=1` adds the lanes' own), and each change's before and after go in its commit.
 - A verdict depends only on its declared inputs: every run is seeded from its key, so a cached result is the one computed fresh, and a hold judged cold, warm or partly warm is bit-equal.
+- The 4/948 exchangeable-null bound covers rejection by the two continuous statistics only. No whole-verdict false-red bound including structural checks is established. Keep discrete checks exact: a mismatch fails the scene.

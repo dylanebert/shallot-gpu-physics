@@ -44,10 +44,12 @@ import {
  * 0.5% with confidence 95%, and both at once with confidence at least 90%. Unconditionally, a fresh
  * score exchangeable with the null runs' (a port whose only difference is rounding distributed as
  * Verificarlo's) exceeds one threshold with probability at most (r + 1)/(M + 1) = 2/948, and either
- * with at most 4/948, about 0.42%; that is the verdict's false-red rate. No false-pass rate for a bug
- * follows: the probes measure sensitivity, not a rate, and a single localized error up to a scene's
- * ratio threshold passes. Fixed before any scene ran under them. Discrete state is still held exactly
- * and outside the statistics: a mismatch fails the scene.
+ * with at most 4/948, about 0.42%: rejection by the two continuous statistics only. No whole-verdict
+ * false-red bound including structural checks is established. The final humanoid ensemble recorded
+ * in receipt 5e1badb had discrete mismatches in 23/947 null schedules. Discrete state remains exact
+ * and outside the statistics: a mismatch fails the scene. No false-pass rate for a bug follows:
+ * the probes measure sensitivity, not a rate, and a single localized error up to a scene's ratio
+ * threshold passes. These thresholds were fixed before any scene ran under them.
  *
  * bun run qualify-oracle --short caches each world-step's spread and null scores in box3d-oracle's
  * cache, keyed by the exact state, the oracle's identity and this harness's code, so a candidate that
