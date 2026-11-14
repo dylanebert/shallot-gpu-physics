@@ -1,0 +1,2 @@
+stage: 6
+finding: Qualification remains red: companion box3d-oracle 46d3201's sandbox suite fails test/publication.test.ts:20 twice (cold-publication git hardlink different from source). Read-only inspection confirmed both logs; no matching red on main 6413790 was available, so calling this existing is unsubstantiated under the review requirement. Mac main publication passes. Armature implementation and Mac 35-pass suite plus separate 1500-step reach pass; no dynamics defect found. Clear this finding with same-host main evidence or a correction, not by discounting the red.
