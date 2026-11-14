@@ -147,6 +147,15 @@ export function humanoidScene(): StepScene {
             type: i === 0 ? ("static" as const) : ("dynamic" as const),
             position: b.position,
             rotation: b.rotation,
+            ...(i > 0 && parts[i - 1].hinges.some((h) => h.armature !== 0)
+                ? {
+                      massData: {
+                          mass: b.mass,
+                          center: b.center,
+                          inertia: b.inertia as [number, number, number, number, number, number],
+                      },
+                  }
+                : {}),
         })),
         shapes: [
             {

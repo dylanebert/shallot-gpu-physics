@@ -10,10 +10,16 @@ import {
     Shape,
     ShapeKind,
     SphericalJoint,
+    type System,
     Transform,
     type World,
 } from "@dylanebert/shallot";
-import { PhysicsWorldDefinition } from "@dylanebert/shallot/standard/physics";
+import {
+    PhysicsWorldDefinition,
+    SyncPhysicsConstraintsSystem,
+    SyncPhysicsSystem,
+    setMassData,
+} from "@dylanebert/shallot/standard/physics";
 import { NO_ID } from "./broadphase";
 import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "./contacts";
 import { BODY_FLOATS, colorJoints, JOINT_FLOATS, type SceneRows } from "./scene";
@@ -26,6 +32,7 @@ interface Hinge {
     range: [number, number];
     stiffness: number;
     damping: number;
+    armature: number;
 }
 /** A capsule from `from` to `to`, or a sphere at `from`. */
 interface Geom {
@@ -51,6 +58,7 @@ const big = (axis: V3, pos: V3, range: [number, number], stiffness = 10): Hinge 
     range,
     stiffness,
     damping: 5,
+    armature: 0.01, // Inherited from humanoid.xml's body-class joint default.
 });
 const small = (axis: V3, pos: V3, range: [number, number], stiffness = 1): Hinge => ({
     axis,
@@ -58,6 +66,7 @@ const small = (axis: V3, pos: V3, range: [number, number], stiffness = 1): Hinge
     range,
     stiffness,
     damping: 0.2,
+    armature: 0.01, // Inherited from humanoid.xml's body-class joint default.
 });
 const O: V3 = [0, 0, 0];
 /** humanoid.xml's bodies in MuJoCo's z-up body frames. Jointless head and hands are
@@ -437,7 +446,7 @@ function geomMass32(g: Geom): { mass: number; center: F3; inertia: C3 } {
     };
 }
 /** b3UpdateBodyMassData in float32: shapes in Box3D's body list order, newest first. */
-function box3dMass(geoms: readonly Geom[]) {
+function box3dMass(geoms: readonly Geom[], hinges: readonly Hinge[]) {
     const masses = geoms.map(geomMass32).reverse();
     let mass = 0;
     let center: F3 = [0, 0, 0];
@@ -459,6 +468,16 @@ function box3dMass(geoms: readonly Geom[]) {
             [ixz, iyz, r32(m.mass * r32(r32(x * x) + r32(y * y)))],
         ];
         inertia = addMM32(inertia, addMM32(m.inertia, steiner));
+    }
+    // Box3D has no joint-space armature: carry each rotor on its child body.
+    // Unlike MuJoCo, this also resists absolute, not just relative, rotation.
+    for (const hinge of hinges) {
+        const axis = unit(hinge.axis);
+        for (let row = 0; row < 3; row++) {
+            for (let col = 0; col < 3; col++) {
+                inertia[row][col] = r32(inertia[row][col] + hinge.armature * axis[row] * axis[col]);
+            }
+        }
     }
     // b3InvertT: columns are the cofactor rows over the determinant.
     const det = dot32(inertia[0], cross32(inertia[1], inertia[2]));
@@ -559,7 +578,7 @@ export function humanoidModel() {
         },
     ];
     parts.forEach((part, i) => {
-        const { mass, center, inverseInertia, inertia } = box3dMass(part.geoms);
+        const { mass, center, inverseInertia, inertia } = box3dMass(part.geoms, part.hinges);
         bodies.push({
             position: rotate(UP, worldPoses[i].position),
             rotation: qmul(UP, worldPoses[i].rotation),
@@ -790,6 +809,30 @@ export function spawnHumanoid(world: World): number[] {
                 upperTwistAngle: joint.upper,
             });
     }
+    // The public mass override needs the first body sync, before constraints or solve.
+    const installArmature: System = {
+        name: "humanoid-armature",
+        group: "fixed",
+        after: [SyncPhysicsSystem],
+        before: [SyncPhysicsConstraintsSystem],
+        update(world) {
+            for (let i = 1; i < entities.length; i++) {
+                const body = model.bodies[i];
+                const [xx, xy, xz, yy, yz, zz] = body.inertia;
+                setMassData(world, entities[i], {
+                    mass: body.mass,
+                    center: { x: body.center[0], y: body.center[1], z: body.center[2] },
+                    inertia: {
+                        cx: { x: xx, y: xy, z: xz },
+                        cy: { x: xy, y: yy, z: yz },
+                        cz: { x: xz, y: yz, z: zz },
+                    },
+                });
+            }
+            world.removeSystem(installArmature);
+        },
+    };
+    world.addSystem(installArmature);
     return entities;
 }
 
