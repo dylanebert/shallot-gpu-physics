@@ -6,16 +6,18 @@ import {
     Body,
     BodyType,
     Hulls,
+    type Plugin,
     RevoluteJoint,
+    recoverResource,
     Shape,
     ShapeKind,
     SphericalJoint,
-    type System,
     Transform,
     type World,
 } from "@dylanebert/shallot";
 import {
     PhysicsWorldDefinition,
+    StandardPhysicsPlugin,
     SyncPhysicsConstraintsSystem,
     SyncPhysicsSystem,
     setMassData,
@@ -722,9 +724,13 @@ export function humanoidModel() {
 
 /** Playground's HumanoidWalk scene: a box ground whose top face is y = 0, then the 13 bodies of
  * `parts` in their default pose. Returns the ground and body entities in that order.
+ * Requires HumanoidPlugin and StandardPhysicsPlugin in the app composition; callable in setup.
  * Sets gravity, MuJoCo's friction mixing, and turns off continuous collision and contact
  * recycling, which the port does not have. */
 export function spawnHumanoid(world: World): number[] {
+    const armature = world.resource(HumanoidArmature);
+    if (!armature.composed)
+        throw new Error("spawnHumanoid requires HumanoidPlugin in the app's plugins");
     const definition = world.resource(PhysicsWorldDefinition);
     definition.gravity = { x: 0, y: -GRAVITY, z: 0 };
     definition.enableContinuous = false;
@@ -809,32 +815,55 @@ export function spawnHumanoid(world: World): number[] {
                 upperTwistAngle: joint.upper,
             });
     }
-    // The public mass override needs the first body sync, before constraints or solve.
-    const installArmature: System = {
-        name: "humanoid-armature",
-        group: "fixed",
-        after: [SyncPhysicsSystem],
-        before: [SyncPhysicsConstraintsSystem],
-        update(world) {
-            for (let i = 1; i < entities.length; i++) {
-                const body = model.bodies[i];
-                const [xx, xy, xz, yy, yz, zz] = body.inertia;
-                setMassData(world, entities[i], {
-                    mass: body.mass,
-                    center: { x: body.center[0], y: body.center[1], z: body.center[2] },
-                    inertia: {
-                        cx: { x: xx, y: xy, z: xz },
-                        cy: { x: xy, y: yy, z: yz },
-                        cz: { x: xz, y: yz, z: zz },
-                    },
-                });
-            }
-            world.removeSystem(installArmature);
-        },
-    };
-    world.addSystem(installArmature);
+    armature.pending.push({ entities, bodies: model.bodies });
     return entities;
 }
+
+const HumanoidArmature = {
+    create: () => ({
+        composed: false,
+        pending: [] as { entities: number[]; bodies: ReturnType<typeof humanoidModel>["bodies"] }[],
+    }),
+};
+
+/** Compose with StandardPhysicsPlugin for setup-time spawning and recoverable armature installation. */
+export const HumanoidPlugin: Plugin = {
+    name: "Humanoid",
+    dependencies: [StandardPhysicsPlugin],
+    recovery(world) {
+        world.resource(HumanoidArmature).composed = true;
+        return recoverResource(HumanoidArmature)(world);
+    },
+    systems: [
+        {
+            name: "humanoid-armature",
+            group: "fixed",
+            after: [SyncPhysicsSystem],
+            before: [SyncPhysicsConstraintsSystem],
+            update(world) {
+                const state = world.resource(HumanoidArmature);
+                // The override requires bound bodies. Shape mass edits, not ordinary ticks,
+                // replace it; StandardPhysicsPlugin recovers installed solver mass data.
+                for (const { entities, bodies } of state.pending) {
+                    for (let i = 1; i < entities.length; i++) {
+                        const body = bodies[i];
+                        const [xx, xy, xz, yy, yz, zz] = body.inertia;
+                        setMassData(world, entities[i], {
+                            mass: body.mass,
+                            center: { x: body.center[0], y: body.center[1], z: body.center[2] },
+                            inertia: {
+                                cx: { x: xx, y: xy, z: xz },
+                                cy: { x: xy, y: yy, z: yz },
+                                cz: { x: xz, y: yz, z: zz },
+                            },
+                        });
+                    }
+                }
+                state.pending.length = 0;
+            },
+        },
+    ],
+};
 
 /** World-space motor axes for body rotations indexed as `humanoidModel().bodies`. */
 export function motorAxes(model: ReturnType<typeof humanoidModel>, rotations: readonly Q4[]): V3[] {

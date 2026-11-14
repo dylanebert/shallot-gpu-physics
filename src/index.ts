@@ -11,6 +11,7 @@ export { cartpole, spawnCartpole } from "./cartpole";
 export {
     ACTION_COUNT,
     applyHumanoidActions,
+    HumanoidPlugin,
     humanoidModel,
     spawnHumanoid,
 } from "./humanoid";

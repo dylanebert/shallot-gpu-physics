@@ -11,6 +11,7 @@ import {
     ACTION_COUNT,
     applyHumanoidActions,
     HumanoidBatch,
+    HumanoidPlugin,
     humanoidModel,
     type Pose,
     spawnHumanoid,
@@ -81,7 +82,11 @@ for (const count of [1, 1024]) {
                 let entities: number[] = [];
                 const app = await openGpuApp({
                     defaults: false,
-                    plugins: [StandardPhysicsPlugin, { name: "humanoid GPU test", gpu: {} }],
+                    plugins: [
+                        StandardPhysicsPlugin,
+                        HumanoidPlugin,
+                        { name: "humanoid GPU test", gpu: {} },
+                    ],
                     setup(world) {
                         entities = spawnHumanoid(world);
                     },
