@@ -8,7 +8,7 @@
         "@biomejs/biome": "^2.5.13",
         "@dylanebert/shallot": "0.10.3",
         "@types/bun": "^1.4.3",
-        "box3d-oracle": "file:../../box3d-oracle/rl-humanoid",
+        "box3d-oracle": "github:dylanebert/box3d-oracle#b8353ef7738409087e6e9d3e48646a763f821505",
         "webgpu": "^0.6.2",
       },
       "peerDependencies": {
@@ -107,7 +107,7 @@
 
     "ast-kit": ["ast-kit@2.2.0", "", { "dependencies": { "@babel/parser": "^7.28.5", "pathe": "^2.0.3" } }, "sha512-m1Q/RaVOnTp9JxPX+F+Zn7IcLYMzM8kZofDImfsKZd8MbR+ikdOzTeztStWqfrqIxZnYWryyI9ePm3NGjnZgGw=="],
 
-    "box3d-oracle": ["box3d-oracle@file:../../box3d-oracle/rl-humanoid", {}],
+    "box3d-oracle": ["box3d-oracle@github:dylanebert/box3d-oracle#b8353ef", {}, "dylanebert-box3d-oracle-b8353ef", "sha512-RQ8SdRl3/4twRmmA+/xaeqpM5trIA5WFe/ZUNnsDTsJe/1Zz+fQ1+cTNgVsKZnNl3aeKYHvkpp003NaZL+s8JQ=="],
 
     "bun-types": ["bun-types@1.4.3", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-tinRJNGOmUN+tEAsn2y2e942n9JHRHR42iUYzDH75NmhJqVBokGSQkkfSFdNWwsANIdrK6ACH9t01M452YyTwg=="],
 
