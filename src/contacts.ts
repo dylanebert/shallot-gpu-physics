@@ -362,8 +362,7 @@ fn coloredContact(lane: u32) -> u32 {
 @compute @workgroup_size(64) fn storeContacts(@builtin(global_invocation_id) id: vec3u) {
     let i=id.x; if i>=arrayLength(&contacts) { return; }
     var c=contacts[i];
-    c.storedF=vec4f(c.friction.x*c.t1.xyz+c.friction.y*c.t2.xyz,c.friction.w); c.storedR=c.rolling;
-    for(var k=0u;k<c.ids.w;k++) { c.points[k].stored.x=c.points[k].impulse.x; }
-    contacts[i]=c;
+    contacts[i].storedF=vec4f(c.friction.x*c.t1.xyz+c.friction.y*c.t2.xyz,c.friction.w); contacts[i].storedR=c.rolling;
+    for(var k=0u;k<c.ids.w;k++) { contacts[i].points[k].stored.x=c.points[k].impulse.x; }
 }
 `;
