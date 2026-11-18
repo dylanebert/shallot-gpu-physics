@@ -1,0 +1,2 @@
+stage: 2
+finding: The Go1 Check does not independently hold Playground's actuator gain: src/go1.ts:183,376,453 feed both drive implementations; tests/go1-stage.gpu.test.ts:139-151 uses its literal 35 only for saturation coverage and compares torques against go1Torques, which shares GO1_KP. In a disposable copy changing only GO1_KP from 35 to 34 left all four Go1 GPU tests green (including the 1- and 8192-world oracle cases). That admits a weaker unsaturated drive while claiming the Playground position actuator was preserved. HEAD itself has the correct gain.
