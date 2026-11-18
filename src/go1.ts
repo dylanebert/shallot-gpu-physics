@@ -682,7 +682,11 @@ export function go1Rows(groundHalfExtent = GO1_GROUND_HALF_EXTENT): SceneRows {
         contacts.set([0, body, NO_ID, 0, 0, i + 1, 0, 0], c);
         materials[c + 8] = GO1_FOOT.friction;
     });
-    const contactColors = Array.from({ length: 23 }, (_, i) => i);
+    // Box3D tries color 22 first for static contacts. Each foot is on a
+    // different dynamic body and no joint occupies that color, so no foot
+    // can fall back to a lower color, even as contacts end and restart.
+    const contactColors = [22];
+    if (colors.includes(22)) throw new Error("Go1 joints must leave color 22 free");
     return {
         gravity: [0, -9.81, 0],
         bodyCount,
