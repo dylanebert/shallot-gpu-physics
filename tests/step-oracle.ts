@@ -230,7 +230,6 @@ function boxSphereCache(scene: SceneRows, words: Uint32Array, floats: Float32Arr
         scene.shapes.length,
     );
     if (
-        !scene.cachedBoxSphere ||
         shapes[words[o + 4] * SHAPE_FLOATS + 1] !== SHAPE_KIND.box ||
         shapes[words[o + 5] * SHAPE_FLOATS + 1] !== SHAPE_KIND.sphere
     )

@@ -164,7 +164,7 @@ export class PhysicsBatch {
         const module = device.createShaderModule({
             code: (options.shader ?? ((code: string) => code))(
                 solver +
-                    contacts(scene.cachedBoxSphere) +
+                    contacts +
                     broadphase +
                     `\nconst jointOrder = array<u32, ${jointOrder.length}>(${jointOrder.map((j) => `${j}u`).join(",")});` +
                     fusedColors(

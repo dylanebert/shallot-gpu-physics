@@ -694,6 +694,5 @@ export function go1Rows(groundHalfExtent = GO1_GROUND_HALF_EXTENT): SceneRows {
         colors: [...new Set([...colors, ...contactColors])].sort((a, b) => a - b),
         contactColors,
         dynamicContacts: true,
-        cachedBoxSphere: true,
     };
 }

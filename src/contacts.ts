@@ -5,7 +5,7 @@ import { boxSphereGjk } from "./box-sphere";
 export const CONTACT_FLOATS = 84;
 export const SHAPE_FLOATS = 12;
 export const SHAPE_KIND = { capsule: 0, sphere: 1, box: 2 } as const;
-export const contacts = (cachedBoxSphere = false) => /* wgsl */ `
+export const contacts = /* wgsl */ `
 struct Point {
     ra: vec4f, rb: vec4f,
     impulse: vec4f, // normal, total normal, incoming speed, lever arm
@@ -132,10 +132,7 @@ fn boxCapsule(ext: vec3f, p: vec3f, q: vec3f, r: f32) -> Local {
     }
     return m;
 }
-${
-    cachedBoxSphere
-        ? boxSphereGjk +
-          /* wgsl */ `
+${boxSphereGjk}
 // b3CollideHullAndSphere, with the box's ordered point and plane proxies.
 fn boxSphere(ext: vec3f, c: vec3f, r: f32, cache: ptr<function,vec2f>, z: u32) -> Local {
     var m: Local;
@@ -159,29 +156,6 @@ fn boxSphere(ext: vec3f, c: vec3f, r: f32, cache: ptr<function,vec2f>, z: u32) -
     let cb=c-fence(r*m.n,z);
     m.positions[0]=0.5*ca+0.5*cb;
     return m;
-}`
-        : /* wgsl */ `
-// Legacy scenes retain their qualified analytic path. Go1's large ground
-// requires the upstream witness arithmetic, not the exact closest box point.
-fn boxSphereAnalytic(ext: vec3f, c: vec3f, r: f32) -> Local {
-    var m: Local;
-    let closest=clamp(c,-ext,ext); let distance=length(c-closest);
-    if distance>r+0.02 { return m; }
-    m.count=1u;
-    if distance>100.0*1.1920929e-7 {
-        m.n=(c-closest)/distance; m.separations[0]=distance-r;
-        m.positions[0]=0.5*(closest+c-r*m.n);
-    } else {
-        var best=-3.4028234e38; var normal=X;
-        let faces=array<vec3f,6>(X,-X,Y,-Y,Z,-Z);
-        for (var k=0u; k<6u; k++) {
-            let face=faces[k]; let s=dot(face,c)-dot(abs(face),ext);
-            if s>best { best=s; normal=face; }
-        }
-        m.n=normal; m.separations[0]=best-r; m.positions[0]=0.5*(c+c-r*normal);
-    }
-    return m;
-}`
 }
 // Box3D b3CollideSpheres and b3CollideCapsuleAndSphere: center b against segment a1-a2.
 fn segmentSphere(a1: vec3f, a2: vec3f, ra: f32, b: vec3f, rb: f32) -> Local {
@@ -254,10 +228,10 @@ fn capsules(a1: vec3f, a2: vec3f, ra: f32, b1: vec3f, b2: vec3f, rb: f32) -> Loc
     let b1=rotateVector(relativeQ,sb.a.xyz)+relativeP;
     let b2=rotateVector(relativeQ,sb.b.xyz)+relativeP;
     var m: Local;
-    ${cachedBoxSphere ? "var cache=vec2f(c.material.w,c.normal.w);" : ""}
+    var cache=vec2f(c.material.w,c.normal.w);
     if sa.info.y==2u {
         if sb.info.y==0u { m=boxCapsule(sa.b.xyz,b1,b2,sb.a.w); } else {
-            m=${cachedBoxSphere ? "boxSphere(sa.b.xyz,b1,sb.a.w,&cache,sa.info.w)" : "boxSphereAnalytic(sa.b.xyz,b1,sb.a.w)"};
+            m=boxSphere(sa.b.xyz,b1,sb.a.w,&cache,sa.info.w);
         }
     } else if sb.info.y==1u {
         m=segmentSphere(sa.a.xyz,sa.b.xyz,sa.a.w,b1,sb.a.w);
@@ -272,7 +246,7 @@ fn capsules(a1: vec3f, a2: vec3f, ra: f32, b1: vec3f, b2: vec3f, rb: f32) -> Loc
         let anchor=mulMV(matrixA,m.positions[k]);
         anchorsA[k]=anchor-centerA; anchorsB[k]=(anchor+originAB)-centerB;
     }
-    ${cachedBoxSphere ? "c.material.w=cache.x; c.normal=vec4f(n,cache.y);" : "c.normal=vec4f(n,0);"} c.t1=vec4f(perpendicular(n),0); c.t2=vec4f(cross(c.t1.xyz,n),0);
+    c.material.w=cache.x; c.normal=vec4f(n,cache.y); c.t1=vec4f(perpendicular(n),0); c.t2=vec4f(cross(c.t1.xyz,n),0);
     c.ca=vec4f(0); c.cb=vec4f(0); var weight=0.0;
     for(var k=0u;k<count;k++) {
         // Use prior manifold's feature ids to recover normal impulses.
