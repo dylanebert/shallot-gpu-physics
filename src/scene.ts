@@ -25,6 +25,8 @@ export interface SceneRows {
     /** Contacts enter colors as they touch, as Box3D's constraint graph adds them;
      * otherwise each row keeps the color it was built with. */
     dynamicContacts?: boolean;
+    /** Use Box3D's cached hull–sphere witness path for box/sphere pairs. */
+    cachedBoxSphere?: boolean;
 }
 /** Greedy coloring: static endpoints do not occupy a color. */
 export function colorJoints(

@@ -214,6 +214,14 @@ for (const count of [1, 8192]) {
                         c.manifold?.points.map((p) => p.featureId) ?? [],
                     ]);
                 expect(contacts(port)).toEqual(contacts(previous));
+                if (step === 0) {
+                    // The 50 m hull's first shallow contact has a native float32
+                    // witness normal measurably off the analytic top-face normal.
+                    const native = previous.contacts[0].manifold!.normal;
+                    const actual = port.contacts[0].manifold!.normal;
+                    expect(Math.hypot(native[0], native[2])).toBeGreaterThan(4e-4);
+                    expect(distance(actual, native)).toBeLessThan(1e-4);
+                }
                 expect(port.joints.map((j) => j.color)).toEqual(
                     previous.joints.map((j) => j.color),
                 );

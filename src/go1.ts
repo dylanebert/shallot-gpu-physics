@@ -329,7 +329,7 @@ export function spawnGo1(world: World, groundHalfExtent = GO1_GROUND_HALF_EXTENT
     return entities;
 }
 
-export const GO1_GROUND_HALF_EXTENT = 16;
+export const GO1_GROUND_HALF_EXTENT = 50;
 const dot = (a: readonly number[], b: readonly number[]) => a.reduce((s, x, i) => s + x * b[i], 0);
 const clamp = (x: number, limit: number) => Math.min(limit, Math.max(-limit, x));
 
@@ -694,5 +694,6 @@ export function go1Rows(groundHalfExtent = GO1_GROUND_HALF_EXTENT): SceneRows {
         colors: [...new Set([...colors, ...contactColors])].sort((a, b) => a - b),
         contactColors,
         dynamicContacts: true,
+        cachedBoxSphere: true,
     };
 }

@@ -38,6 +38,7 @@ fn fatOverlap(base: u32, s1: u32, s2: u32) -> bool {
 fn clearState(i: u32) {
     contacts[i].ids.z=NONE; contacts[i].ids.w=0u;
     contacts[i].storedF=vec4f(0); contacts[i].storedR=vec4f(0);
+    contacts[i].material.w=0.0; contacts[i].normal.w=0.0;
 }
 // b3UpdateBroadPhasePairs: a pair begins when fat AABBs overlap, in pair-key order.
 @compute @workgroup_size(64) fn updatePairs(@builtin(global_invocation_id) id: vec3u) {

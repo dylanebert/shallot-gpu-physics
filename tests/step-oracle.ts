@@ -17,7 +17,7 @@ import {
 import type { BatchRows } from "../src";
 import { BROAD_HEADER } from "../src/broadphase";
 import { cartpole } from "../src/cartpole";
-import { CONTACT_FLOATS, SHAPE_FLOATS } from "../src/contacts";
+import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "../src/contacts";
 import { humanoidModel, parts } from "../src/humanoid";
 import { bones, normalized, radians } from "../src/ragdoll";
 import { BODY_FLOATS, JOINT_FLOATS, type SceneRows } from "../src/scene";
@@ -222,6 +222,29 @@ export function humanoidScene(): StepScene {
 }
 
 const NONE = 0xffffffff;
+
+function boxSphereCache(scene: SceneRows, words: Uint32Array, floats: Float32Array, o: number) {
+    const shapes = new Uint32Array(
+        scene.shapes.buffer,
+        scene.shapes.byteOffset,
+        scene.shapes.length,
+    );
+    if (
+        !scene.cachedBoxSphere ||
+        shapes[words[o + 4] * SHAPE_FLOATS + 1] !== SHAPE_KIND.box ||
+        shapes[words[o + 5] * SHAPE_FLOATS + 1] !== SHAPE_KIND.sphere
+    )
+        return undefined;
+    const packed = floats[o + 11];
+    // b3ContactCache starts with metric, uint16 count, then the two arrays of uint8 indices.
+    const index = (i: number) => (packed >>> (3 + 3 * i)) & 7;
+    return [
+        words[o + 15],
+        (packed & 7) | (index(0) << 16) | (index(1) << 24),
+        index(2) | (index(3) << 8),
+        0,
+    ];
+}
 /** The port's joint rows' warm-start impulses in box3d-oracle's JOINT_IMPULSES order, by row kind. */
 const JOINT_LANES: Record<number, number[]> = {
     // Prismatic: perpendicular (linear.xy), angular (angular.xyz), no spring or motor, limits (bounds.xy).
@@ -268,8 +291,8 @@ function liveContacts(r: ReturnType<typeof worldRows>) {
 }
 
 /** The step lane's state from one world's rows and upstream's previous result for that world.
- * Each body's origin is the one the port stores, as Box3D does. The port runs no GJK, so a contact's
- * convex cache is the one upstream's previous step left for the same contact, or empty for a new one. Scenes without
+ * Each body's origin is the one the port stores, as Box3D does. Convex pairs without a ported cache
+ * use upstream's previous cache for the same contact, or an empty cache for a new one. Scenes without
  * contact lifecycle rows carry no shapes, so their fat AABBs are upstream's and touch no pair,
  * since the only shapes are joined. `force` is the port's x-force on its force body. */
 export function portState(
@@ -328,7 +351,10 @@ export function portState(
                 (p) => p.id === w[o + 7] && p.shapeA === w[o + 4] && p.shapeB === w[o + 5],
             );
             return {
-                cache: prior?.cache ?? new Array(CACHE_WORDS).fill(0),
+                cache:
+                    boxSphereCache(scene, w, x, o) ??
+                    prior?.cache ??
+                    new Array(CACHE_WORDS).fill(0),
                 id: w[o + 7],
                 shapeA: w[o + 4],
                 shapeB: w[o + 5],
