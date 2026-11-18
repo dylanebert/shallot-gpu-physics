@@ -677,7 +677,9 @@ export function go1Rows(groundHalfExtent = GO1_GROUND_HALF_EXTENT): SceneRows {
     feet.forEach((body, i) => {
         const s = (i + 1) * SHAPE_FLOATS;
         shapeIds.set([body, SHAPE_KIND.sphere], s);
-        shapes.set([...GO1_FOOT.center, GO1_FOOT.radius, ...GO1_FOOT.center, 0], s + 4);
+        // Box3D 3362633 src/shape.c:27–75: sphere margin is 1/8 radius, capped at 0.05 m.
+        const margin = Math.min(0.05, 0.125 * GO1_FOOT.radius);
+        shapes.set([...GO1_FOOT.center, GO1_FOOT.radius, ...GO1_FOOT.center, margin], s + 4);
         const c = i * CONTACT_FLOATS;
         contacts.set([0, body, NO_ID, 0, 0, i + 1, 0, 0], c);
         materials[c + 8] = GO1_FOOT.friction;
