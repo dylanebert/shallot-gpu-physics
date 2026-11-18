@@ -8,6 +8,7 @@ import { BODY_FLOATS, JOINT_FLOATS } from "./scene";
 export type { BatchRows, Pose, StageStop } from "./batch";
 
 export { cartpole, spawnCartpole } from "./cartpole";
+export { applyGo1Targets, GO1_HOME, Go1Batch, Go1Plugin, go1Model, spawnGo1 } from "./go1";
 export {
     ACTION_COUNT,
     applyHumanoidActions,

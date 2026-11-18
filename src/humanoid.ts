@@ -318,7 +318,7 @@ export const swingAngle = (q: readonly number[]) =>
 type M3 = number[][];
 const madd = (a: M3, b: M3, s = 1): M3 => a.map((row, i) => row.map((x, j) => x + s * b[i][j]));
 const eye = (s: number): M3 => [0, 1, 2].map((i) => [0, 1, 2].map((j) => (i === j ? s : 0)));
-function invert(m: M3): M3 {
+export function invert(m: M3): M3 {
     const c = [
         cross(m[1] as V3, m[2] as V3),
         cross(m[2] as V3, m[0] as V3),
