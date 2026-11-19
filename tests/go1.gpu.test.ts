@@ -121,11 +121,13 @@ test("one spawned Go1 installs MJCF mass and armature and agrees with the port",
         expect(seen.size).toBe(12);
         const expectedMass = [5.204, 0.68, 1.009, 0.195862];
         const expectedTrace = [
-            0.0716565 + 0.0630105 + 0.0168101,
-            0.000734064 + 0.000468438 + 0.000398719 + 0.005,
-            0.00478717 + 0.00460903 + 0.000709268 + 0.005,
-            0.00149767 + 0.00148468 + 0.0000358427 + 0.005,
-        ];
+            [0.0716565, 0.0630105, 0.0168101],
+            [0.000734064, 0.000468438, 0.000398719],
+            [0.00478717, 0.00460903, 0.000709268],
+            [0.00149767, 0.00148468, 0.0000358427],
+        ].map((moments, kind) =>
+            moments.reduce((trace, moment) => trace + Math.max(moment, 2e-4), kind ? 0.005 : 0),
+        );
         for (const [i, e] of entities.slice(1).entries()) {
             const mass = getMassData(app.world, e)!;
             const kind = i === 0 ? 0 : 1 + ((i - 1) % 3);

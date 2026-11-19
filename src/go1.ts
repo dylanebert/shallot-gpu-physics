@@ -179,6 +179,9 @@ const hinges = {
 
 export const GO1_HOME = [0.1, 0.9, -1.8, -0.1, 0.9, -1.8, 0.1, 0.9, -1.8, -0.1, 0.9, -1.8] as const;
 export const GO1_ARMATURE = 0.005;
+// Box3D's maximal-coordinate solve cannot hold the knee's perpendicular lock
+// under full drive with the calf's MJCF long-axis moment of 3.58427e-5 kg m².
+const GO1_MIN_PRINCIPAL_MOMENT = 2e-4; // kg m²
 export const GO1_KP = 35;
 export const GO1_KD = 0.5;
 export const GO1_FOOT = { center: [0, 0, -0.213], radius: 0.023, friction: 0.6 } as const;
@@ -205,10 +208,11 @@ export function go1Model() {
             rotate(principalFrame, [0, 1, 0]),
             rotate(principalFrame, [0, 0, 1]),
         ];
+        const flooredMoments = moments.map((moment) => Math.max(moment, GO1_MIN_PRINCIPAL_MOMENT));
         const inertia = axes.map((_, row) =>
             axes.map(
                 (__, col) =>
-                    axes.reduce((v, axis, k) => v + moments[k] * axis[row] * axis[col], 0) +
+                    axes.reduce((v, axis, k) => v + flooredMoments[k] * axis[row] * axis[col], 0) +
                     (hinge ? GO1_ARMATURE * hinge.axis[row] * hinge.axis[col] : 0),
             ),
         );
