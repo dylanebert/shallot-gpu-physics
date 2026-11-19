@@ -1,9 +1,10 @@
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { install } from "./toolchain";
 
 const root = join(import.meta.dir, "..");
 const prefix = await install();
+const headers = join(dirname(require.resolve("node-api-headers/package.json")), "include");
 mkdirSync(join(root, "build"), { recursive: true });
 for (const fmad of [true, false]) {
     const command = [
@@ -18,7 +19,7 @@ for (const fmad of [true, false]) {
         "-prec-div=true",
         "-prec-sqrt=true",
         "-ftz=false",
-        `-I${join(root, "node_modules/node-api-headers/include")}`,
+        `-I${headers}`,
         `-L${join(prefix, "lib")}`,
         `-Xlinker=-rpath,${join(prefix, "lib")}`,
         "-o",

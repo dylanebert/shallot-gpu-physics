@@ -28,6 +28,9 @@
     "files": [
         "LICENSE-BOX3D",
         "src",
+        "native",
+        "scripts",
+        "cuda.json",
         "!src/**/*.test.ts"
     ],
     "scripts": {
@@ -40,12 +43,14 @@
     "peerDependencies": {
         "@dylanebert/shallot": "^0.10.3"
     },
+    "dependencies": {
+        "node-api-headers": "1.9.0"
+    },
     "devDependencies": {
         "@biomejs/biome": "^2.5.13",
         "@dylanebert/shallot": "0.10.3",
         "@types/bun": "^1.4.3",
         "box3d-oracle": "github:dylanebert/box3d-oracle#90ebe1ebdaa48a52bf28f66373acc5bf49782e8f",
-        "node-api-headers": "1.9.0",
         "webgpu": "^0.6.2"
     }
 }

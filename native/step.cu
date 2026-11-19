@@ -603,6 +603,22 @@ napi_value command(napi_env env, napi_callback_info info) {
         profile.read(static_cast<float *>(out.data));
         break;
     }
+    case 13: {
+        napi_value result;
+        check(napi_create_object(env, &result));
+        const char *names[] = {"bodies", "joints", "targets", "resetMask", "resetStates"};
+        const Buffer *buffers[] = {&s.rows[0], &s.rows[1], &s.targets, &s.mask, &s.states};
+        for (unsigned i = 0; i < 5; ++i) {
+            napi_value address;
+            check(napi_create_bigint_uint64(env, reinterpret_cast<uintptr_t>(buffers[i]->data), &address));
+            check(napi_set_named_property(env, result, names[i], address));
+        }
+        return result;
+    }
+    case 14:
+        LAUNCH(resetWorlds, blocks(s.worlds), s.words(s.rows), s.words(s.initial), s.nb, s.worlds,
+               s.mask.as<unsigned>(), s.states.as<Q>());
+        break;
     default:
         throw std::runtime_error("Unknown CUDA operation");
     }

@@ -6,6 +6,14 @@ import { CONTACT_FLOATS, SHAPE_FLOATS } from "./contacts";
 import { GO1_HOME, GO1_KP, go1Joints, go1Model, go1Rows } from "./go1";
 import { BODY_FLOATS, JOINT_FLOATS } from "./scene";
 
+export interface Go1DevicePointers {
+    bodies: bigint;
+    joints: bigint;
+    targets: bigint;
+    resetMask: bigint;
+    resetStates: bigint;
+}
+
 interface Addon {
     create(
         worlds: number,
@@ -22,6 +30,7 @@ interface Addon {
         order: Uint32Array,
         offsets: Uint32Array,
     ): object;
+    command(handle: object, op: 13): Go1DevicePointers;
     command(
         handle: object,
         op: number,
@@ -174,6 +183,13 @@ export class CudaGo1Batch {
     }
     reset(mask: Uint32Array, states: Float32Array) {
         this.#addon.command(this.#handle, 7, mask, states);
+    }
+    /** Borrowed addresses in the current CUDA context, valid until dispose(). */
+    devicePointers(): Go1DevicePointers {
+        return this.#addon.command(this.#handle, 13);
+    }
+    resetFromDevice() {
+        this.#addon.command(this.#handle, 14);
     }
     writeBodies(wordOffset: number, data: Float32Array) {
         this.#addon.command(this.#handle, 12, wordOffset, data);
