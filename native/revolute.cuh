@@ -70,6 +70,12 @@ __device__ float limitImpulse(float c, float speed, float mass, float old, bool 
     }
     return fmaxf(old - s.y * mass * (speed + bias) - s.z * old, 0) - old;
 }
+// Clamp spherical limit increments before accumulating them, as Box3D does.
+__device__ float sphericalLimit(float c, float speed, float mass, float old, bool useBias) {
+    const V s = c <= 0 && useBias ? softness() : V{0, 1, 0};
+    const float bias = c > 0 ? c * (1.0f / h) : s.x * c;
+    return fmaxf(-s.y * mass * (speed + bias) - s.z * old, -old);
+}
 using P = float2;
 __device__ P operator+(P a, P b) {
     return {a.x + b.x, a.y + b.y};
@@ -100,6 +106,8 @@ __device__ void saveVelocity(Body &b, V v, V w) {
     }
 }
 __device__ void warm(Body *bodies, const Joint &j) {
+    if (j.ids.z == 3)
+        return;
     auto &a = bodies[j.ids.x];
     auto &b = bodies[j.ids.y];
     const auto ia = inertia(a), ib = inertia(b);
@@ -120,12 +128,36 @@ __device__ void warm(Body *bodies, const Joint &j) {
         return;
     }
     const V p = xyz(j.linear);
-    const V angular = j.angular.x * xyz(j.axisX) + j.angular.y * xyz(j.axisY) +
-                      (j.spring.x + j.motor.x + j.bounds.x - j.bounds.y) * xyz(j.axisZ);
+    const V angular =
+        j.ids.z == 2 ? xyz(j.spring) + xyz(j.motor) - j.bounds.z * xyz(j.swingAxis) +
+                          (j.bounds.x - j.bounds.y) * xyz(j.twistAxis)
+                    : j.angular.x * xyz(j.axisX) + j.angular.y * xyz(j.axisY) +
+                          (j.spring.x + j.motor.x + j.bounds.x - j.bounds.y) * xyz(j.axisZ);
     saveVelocity(a, xyz(a.v) - a.mass.x * p, xyz(a.w) - ia * (cross(ra, p) + angular));
     saveVelocity(b, xyz(b.v) + b.mass.x * p, xyz(b.w) + ib * (cross(rb, p) + angular));
 }
+// Box3D's symmetric point-constraint solve: form the six entries of K and
+// apply its cofactors before scaling by the inverse determinant.
+__device__ V pointConstraint(Matrix ia, Matrix ib, V ra, V rb, float m, V rhs) {
+    const float axy = ra.z * ia.y.y - ra.y * ia.z.y, axz = ra.z * ia.y.z - ra.y * ia.z.z;
+    const float bxy = rb.z * ib.y.y - rb.y * ib.z.y, bxz = rb.z * ib.y.z - rb.y * ib.z.z;
+    const V ay = ra.x * ia.z - ra.z * ia.x, az = ra.y * ia.x - ra.x * ia.y;
+    const V by = rb.x * ib.z - rb.z * ib.x, bz = rb.y * ib.x - rb.x * ib.y;
+    const float xx = (axy * ra.z - axz * ra.y) + (bxy * rb.z - bxz * rb.y) + m;
+    const float yy = (ay.z * ra.x - ay.x * ra.z) + (by.z * rb.x - by.x * rb.z) + m;
+    const float zz = (az.x * ra.y - az.y * ra.x) + (bz.x * rb.y - bz.y * rb.x) + m;
+    const float xy = (ay.y * ra.z - ay.z * ra.y) + (by.y * rb.z - by.z * rb.y);
+    const float xz = (az.y * ra.z - az.z * ra.y) + (bz.y * rb.z - bz.z * rb.y);
+    const float yz = (az.z * ra.x - az.x * ra.z) + (bz.z * rb.x - bz.x * rb.z);
+    const V cx = {yy * zz - yz * yz, xz * yz - xy * zz, xy * yz - yy * xz};
+    const V cy = {cx.y, xx * zz - xz * xz, xy * xz - xx * yz};
+    const V cz = {cx.z, cy.z, xx * yy - xy * xy};
+    const float det = dot(V{xx, xy, xz}, cx);
+    return fabsf(det) > 1000 * FLT_MIN ? (1 / det) * (Matrix{cx, cy, cz} * rhs) : V{};
+}
 __device__ void solve(Body *bodies, Joint &j, bool useBias) {
+    if (j.ids.z == 3)
+        return;
     auto &a = bodies[j.ids.x];
     auto &b = bodies[j.ids.y];
     const auto ia = inertia(a), ib = inertia(b), isum = ia + ib;
@@ -191,50 +223,88 @@ __device__ void solve(Body *bodies, Joint &j, bool useBias) {
     const V cs = useBias ? softness() : V{0, 1, 0};
     const float mm = a.mass.x + b.mass.x;
     if (j.options.w != 0) {
-        const V ss = soft(j.options.x, j.options.y), axis = xyz(j.axisZ);
-        const V iAxisA = ia * axis, iAxisB = ib * axis;
-        const float angle = twist(rel);
-        const float impulse =
-            -ss.y * j.axisZ.w * (dot(wb - wa, axis) + ss.x * angle) - ss.z * j.spring.x;
-        j.spring.x += impulse;
-        wa -= impulse * iAxisA;
-        wb += impulse * iAxisB;
-        const float old = j.motor.x, cap = h * j.options.z;
-        j.motor.x = clamp(old - j.axisZ.w * dot(wb - wa, axis), -cap, cap);
-        const float delta = j.motor.x - old;
-        wa -= delta * iAxisA;
-        wb += delta * iAxisB;
-        const float dl =
-            limitImpulse(angle - j.limits.x, dot(wb - wa, axis), j.axisZ.w, j.bounds.x, useBias);
+        const V ss = soft(j.options.x, j.options.y);
+        const float angle = twist(rel), cap = h * j.options.z;
+        const Q axisMass = j.ids.z == 2 ? j.twistAxis : j.axisZ;
+        const V axis = xyz(axisMass), iAxisA = ia * axis, iAxisB = ib * axis;
+        if (j.ids.z == 2) {
+            const Matrix mass = inverse(isum);
+            // b3DeltaQuatToRotation(rel, goal), negated and rotated by qa.
+            const Q source = dot(rel, j.goal) < 0 ? -rel : rel;
+            const V rotation = 2.0f * xyz(quat(j.goal + (-source), conjugate(source)));
+            const V c = -rotate(qa, rotation);
+            const V impulse = -ss.y * (mass * (wb - wa + ss.x * c)) - ss.z * xyz(j.spring);
+            j.spring = pack(xyz(j.spring) + impulse);
+            wa -= ia * impulse;
+            wb += ib * impulse;
+            const V old = xyz(j.motor);
+            V total = old - mass * (wb - wa);
+            const float speed = length(total);
+            if (speed > cap)
+                total = (cap / speed) * total;
+            const V delta = total - old;
+            j.motor = pack(total);
+            wa -= ia * delta;
+            wb += ib * delta;
+        } else {
+            const float impulse =
+                -ss.y * axisMass.w * (dot(wb - wa, axis) + ss.x * angle) - ss.z * j.spring.x;
+            j.spring.x += impulse;
+            wa -= impulse * iAxisA;
+            wb += impulse * iAxisB;
+            const float old = j.motor.x;
+            j.motor.x = clamp(old - axisMass.w * dot(wb - wa, axis), -cap, cap);
+            const float delta = j.motor.x - old;
+            wa -= delta * iAxisA;
+            wb += delta * iAxisB;
+        }
+        const float dl = j.ids.z == 2
+            ? sphericalLimit(angle - j.limits.x, dot(wb - wa, axis), axisMass.w, j.bounds.x, useBias)
+            : limitImpulse(angle - j.limits.x, dot(wb - wa, axis), axisMass.w, j.bounds.x, useBias);
         j.bounds.x += dl;
         wa -= dl * iAxisA;
         wb += dl * iAxisB;
-        const float du =
-            limitImpulse(j.limits.y - angle, dot(wa - wb, axis), j.axisZ.w, j.bounds.y, useBias);
+        const float du = j.ids.z == 2
+            ? sphericalLimit(j.limits.y - angle, dot(wa - wb, axis), axisMass.w, j.bounds.y, useBias)
+            : limitImpulse(j.limits.y - angle, dot(wa - wb, axis), axisMass.w, j.bounds.y, useBias);
         j.bounds.y += du;
         wa += du * iAxisA;
         wb -= du * iAxisB;
+        if (j.ids.z == 2) {
+            const float swingAngle = 2.0f * atan2b(sqrtf(dot(xy(rel), xy(rel))),
+                                                  sqrtf(rel.z * rel.z + rel.w * rel.w));
+            const V swing = xyz(j.swingAxis);
+            const float ds = sphericalLimit(j.limits.z - swingAngle, dot(wa - wb, swing),
+                                          j.swingAxis.w, j.bounds.z, useBias);
+            j.bounds.z += ds;
+            wa += ds * (ia * swing);
+            wb -= ds * (ib * swing);
+        }
     }
-    const V x = {1, 0, 0}, y = {0, 1, 0};
-    const V px = 0.5f * rotate(qa, rel.w * x + cross(xyz(rel), x));
-    const V py = 0.5f * rotate(qa, rel.w * y + cross(xyz(rel), y));
-    j.axisX = pack(px);
-    j.axisY = pack(py);
-    const V wr = wb - wa;
-    const P speed = {dot(wr, px), dot(wr, py)};
-    const P sol =
-        solve2(dot(px, isum * px), dot(px, isum * py), dot(py, isum * py), speed + cs.x * xy(rel));
-    const P impulse = -cs.y * sol - cs.z * xy(j.angular), angularTotal = xy(j.angular) + impulse;
-    j.angular = {angularTotal.x, angularTotal.y, 0, 0};
-    const V angular = impulse.x * px + impulse.y * py;
-    wa -= ia * angular;
-    wb += ib * angular;
+    if (j.ids.z == 1) {
+        const V x = {1, 0, 0}, y = {0, 1, 0};
+        const V px = 0.5f * rotate(qa, rel.w * x + cross(xyz(rel), x));
+        const V py = 0.5f * rotate(qa, rel.w * y + cross(xyz(rel), y));
+        j.axisX = pack(px);
+        j.axisY = pack(py);
+        const V wr = wb - wa;
+        const P speed = {dot(wr, px), dot(wr, py)};
+        const P sol = solve2(dot(px, isum * px), dot(px, isum * py), dot(py, isum * py),
+                             speed + cs.x * xy(rel));
+        const P impulse = -cs.y * sol - cs.z * xy(j.angular), angularTotal = xy(j.angular) + impulse;
+        j.angular = {angularTotal.x, angularTotal.y, 0, 0};
+        const V angular = impulse.x * px + impulse.y * py;
+        wa -= ia * angular;
+        wb += ib * angular;
+    }
     const V cdot = vb + cross(wb, rb) - va - cross(wa, ra);
     const V separation = xyz(b.dp) - xyz(a.dp) + (rb - ra) + xyz(j.dc);
     const Matrix sa = skew(ra), sb = skew(rb);
     const Matrix k =
         Matrix{{mm, 0, 0}, {0, mm, 0}, {0, 0, mm}} - (mul(sa, mul(ia, sa)) + mul(sb, mul(ib, sb)));
-    const V p = -cs.y * (inverse(k) * (cdot + cs.x * separation)) - cs.z * xyz(j.linear);
+    const V rhs = cdot + cs.x * separation;
+    const V response = j.ids.z == 2 ? pointConstraint(ia, ib, ra, rb, mm, rhs) : inverse(k) * rhs;
+    const V p = -cs.y * response - cs.z * xyz(j.linear);
     j.linear = pack(xyz(j.linear) + p);
     va -= a.mass.x * p;
     vb += b.mass.x * p;

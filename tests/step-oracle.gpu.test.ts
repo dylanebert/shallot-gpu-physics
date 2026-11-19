@@ -11,7 +11,7 @@ import {
     type StepScene,
     type StepState,
 } from "box3d-oracle/bin/step.ts";
-import { ACTION_COUNT, type BatchRows, CartpoleBatch, HumanoidBatch, RagdollBatch } from "../src";
+import { ACTION_COUNT, type BatchRows, CartpoleBatch, RagdollBatch } from "../src";
 import { PhysicsBatch } from "../src/batch";
 import { cartpoleRows } from "../src/cartpole";
 import { go1Rows } from "../src/go1";
@@ -21,6 +21,7 @@ import { BODY_FLOATS, JOINT_FLOATS, type SceneRows } from "../src/scene";
 import { CARTPOLE_BACKENDS } from "./cartpole-backend";
 import { GO1_BACKENDS, type Go1Backend } from "./go1-backend";
 import { GO1_STEPS, go1Target } from "./go1-schedule";
+import { HUMANOID_BACKENDS, type HumanoidBackend } from "./humanoid-backend";
 import {
     HUMANOID_REACHED,
     HUMANOID_STEPS,
@@ -546,9 +547,7 @@ stochastic(
     },
 );
 
-async function holdHumanoid(steps: number) {
-    const { app, device: gpu } = await device();
-    const batch = new HumanoidBatch(gpu, WORLDS);
+async function holdHumanoid(batch: HumanoidBackend, steps: number) {
     const rows = humanoidRows();
     const coverage = new HumanoidCoverage(WORLDS);
     try {
@@ -560,18 +559,14 @@ async function holdHumanoid(steps: number) {
             () => 0,
             (_, after) => coverage.observe(after),
             (step) => {
-                gpu.queue.writeBuffer(
-                    batch.actions,
-                    0,
+                batch.setActions(
                     Float32Array.from(
                         { length: WORLDS * ACTION_COUNT },
                         (_, i) =>
                             humanoidActions(step, Math.floor(i / ACTION_COUNT))[i % ACTION_COUNT],
                     ),
                 );
-                const encoder = gpu.createCommandEncoder();
-                batch.encodeActions(encoder);
-                gpu.queue.submit([encoder.finish()]);
+                batch.applyActions();
             },
             undefined,
             LOCALIZED,
@@ -585,20 +580,22 @@ async function holdHumanoid(steps: number) {
                 worlds: WORLDS,
                 ...summary(held),
                 ...coverage.summary(),
-                adapter: app.world.gpu.adapter,
+                adapter: batch.adapter,
             }),
         );
         expect(held.consistent).toBe(true);
     } finally {
         batch.dispose();
-        app.dispose();
     }
 }
 
-stochastic(
-    `humanoid: every world at every step of ${schedule(24, HUMANOID_STEPS)} torque-driven steps equals upstream's step from the port's state`,
-    () => holdHumanoid(schedule(24, HUMANOID_STEPS)),
-);
+for (const backend of HUMANOID_BACKENDS) {
+    const run = backend.skip ? test.concurrent.skip : stochastic;
+    run(
+        `${backend.name}: humanoid: every world at every step of ${schedule(24, HUMANOID_STEPS)} torque-driven steps equals upstream's step from the port's state`,
+        async () => holdHumanoid(await backend.open(WORLDS), schedule(24, HUMANOID_STEPS)),
+    );
+}
 
 // The solver-stage API returns snapshots, but the pinned oracle's spread only
 // scores whole-step quantities. Report the whole steps containing crossings.

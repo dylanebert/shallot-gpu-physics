@@ -133,8 +133,7 @@ export class HumanoidBatch extends PhysicsBatch {
     private readonly resetGroup: GPUBindGroup;
     private readonly template: GPUBuffer;
 
-    constructor(device: GPUDevice, worldCount: number) {
-        const scene = humanoidRows();
+    constructor(device: GPUDevice, worldCount: number, scene = humanoidRows()) {
         super(device, worldCount, scene);
         const storage = (size: number) =>
             device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });

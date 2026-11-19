@@ -1,4 +1,4 @@
-// Derived from Box3D joint.c, prismatic_joint.c, revolute_joint.c and solver.c.
+// Derived from Box3D joint.c, prismatic_joint.c, revolute_joint.c, spherical_joint.c and solver.c.
 // Copyright (c) 2026 Erin Catto. MIT license: ../LICENSE-BOX3D.
 #include <cuda_runtime.h>
 #include <node_api.h>
@@ -143,6 +143,8 @@ __global__ void prepareJoints(const Body *bodies, Joint *joints, unsigned count)
     if (i >= count)
         return;
     auto &j = joints[i];
+    if (j.ids.z == 3)
+        return;
     const auto &a = bodies[j.ids.x];
     const auto &b = bodies[j.ids.y];
     j.qa = quat(a.q, j.localQA);
@@ -191,6 +193,7 @@ __global__ void velocities(Body *bodies, unsigned count, V gravity, const float 
 #include "revolute.cuh"
 #include "box-sphere.cuh"
 #include "contacts.cuh"
+#include "actions.cuh"
 
 struct WordRows {
     unsigned *data[4];
@@ -223,6 +226,8 @@ __global__ void resetWorlds(WordRows rows, WordRows initial, unsigned nb, unsign
         for (unsigned k = 0; k < rows.words[i]; ++k)
             rows.data[i][world * rows.words[i] + k] =
                 initial.data[i][k] + idOffset(i, k, world, nb);
+    if (!states)
+        return;
     auto bodies = reinterpret_cast<Body *>(rows.data[0]) + world * nb;
     if (planar.halfLength > 0) {
         const Q s = states[world];
@@ -278,7 +283,7 @@ struct Buffer {
 struct Step {
     Buffer rows[4], backup[4], initial[4], drives, targets;
     Buffer shapes, colors, order, offsets, contactIndex, mask, states, mismatch;
-    Buffer forces;
+    Buffer forces, motors, motorGroups, actions;
     unsigned worlds, nb, nj, forceBody = 0;
     PlanarReset planar{};
     V gravity;
@@ -370,9 +375,16 @@ struct StepEvents {
         LAUNCH(__VA_ARGS__);                                                                       \
         if (profile) profile->end();                                                               \
     } while (false)
+void applyMotorActions(Step &s) {
+    LAUNCH(applyActions, blocks(s.worlds), s.scene.bodies, s.nb, s.worlds,
+           s.actions.as<float>(), s.motors.as<Motor>(), s.motors.bytes / sizeof(Motor),
+           s.motorGroups.as<MotorGroup>(), s.motorGroups.bytes / sizeof(MotorGroup));
+}
 void advance(Step &s, unsigned substep, unsigned stage, StepEvents *profile = nullptr) {
     if (profile) profile->begin();
     apply(s);
+    if (s.actions.bytes)
+        applyMotorActions(s);
     if (profile) profile->end();
     const unsigned nb = s.worlds * s.nb, nj = s.worlds * s.nj;
     const auto scene = s.scene;
@@ -419,10 +431,10 @@ napi_value guarded(napi_env env, napi_callback_info info) {
     }
 }
 napi_value create(napi_env env, napi_callback_info info) {
-    size_t argc = 15;
-    napi_value args[15];
+    size_t argc = 18;
+    napi_value args[18];
     check(napi_get_cb_info(env, info, &argc, args, nullptr, nullptr));
-    if (argc != 15)
+    if (argc != 18)
         throw std::runtime_error(
             "Expected dimensions, gravity, rows, drive, shapes and color schedule");
     auto s = std::make_unique<Step>();
@@ -458,8 +470,8 @@ napi_value create(napi_env env, napi_callback_info info) {
         if (i == 1) {
             const auto data = static_cast<const unsigned *>(host.data);
             for (size_t k = 0; k < host.bytes / 4; k += 92)
-                if (data[k + 2] > 1)
-                    throw std::runtime_error("CUDA step only supports prismatic and revolute joints");
+                if (data[k + 2] > 3)
+                    throw std::runtime_error("Unsupported CUDA joint type");
         }
         upload(s->rows[i], host);
         s->backup[i].allocate(host.bytes);
@@ -495,15 +507,14 @@ napi_value create(napi_env env, napi_callback_info info) {
         return value;
     };
     for (unsigned i = 0; i < ns; ++i)
-        if (kind(i) != 1 && kind(i) != 2)
-            throw std::runtime_error("CUDA Go1 only supports box and sphere shapes");
+        if (kind(i) > 2)
+            throw std::runtime_error("Unsupported CUDA shape type");
     const auto hostContacts =
         static_cast<const unsigned *>(view(env, args[6], napi_uint32_array).data);
     for (unsigned i = 0; i < nc; ++i) {
         const unsigned a = hostContacts[84 * i + 4], b = hostContacts[84 * i + 5];
-        if (a >= ns || b >= ns || kind(a) != 2 || kind(b) != 1)
-            throw std::runtime_error(
-                "CUDA Go1 only supports box–sphere contact pairs in that order");
+        if (a >= ns || b >= ns || kind(b) == 2 || (kind(a) == 1 && kind(b) != 1))
+            throw std::runtime_error("Unsupported CUDA contact pair order");
     }
     unsigned bound = 0;
     const auto bodyRows = view(env, args[4], napi_uint32_array);
@@ -517,8 +528,41 @@ napi_value create(napi_env env, napi_callback_info info) {
     upload(s->offsets, offsets);
     if (nc)
         s->contactIndex.allocate(size_t(s->worlds) * 23 * (bound + 1) * 4);
+    const auto motors = view(env, args[15], napi_uint32_array);
+    const auto groups = view(env, args[16], napi_uint32_array);
+    if (motors.bytes % sizeof(Motor) || groups.bytes % sizeof(MotorGroup) ||
+        bool(motors.bytes) != bool(groups.bytes))
+        throw std::runtime_error("Invalid motor table dimensions");
+    if (motors.bytes) {
+        const unsigned nm = motors.bytes / sizeof(Motor);
+        auto motor = static_cast<const unsigned *>(motors.data);
+        for (unsigned i = 0; i < nm; ++i) {
+            const unsigned frame = motor[8 * i + 4], a = motor[8 * i + 5], b = motor[8 * i + 6];
+            if (frame == none ? (a >= nm || b >= nm || motor[8 * a + 4] >= s->nb ||
+                                 motor[8 * b + 4] >= s->nb) : frame >= s->nb)
+                throw std::runtime_error("Invalid motor frame");
+        }
+        auto group = static_cast<const unsigned *>(groups.data);
+        for (size_t i = 0; i < groups.bytes / 4; i += 6) {
+            const unsigned count = group[i + 2];
+            if (group[i] >= s->nb || group[i + 1] >= s->nb || count < 1 || count > 3)
+                throw std::runtime_error("Invalid motor group");
+            for (unsigned k = 0; k < count; ++k)
+                if (group[i + 3 + k] >= nm)
+                    throw std::runtime_error("Invalid motor index");
+        }
+        upload(s->motors, motors);
+        upload(s->motorGroups, groups);
+        s->actions.allocate(size_t(s->worlds) * nm * sizeof(float));
+        check(cudaMemset(s->actions.data, 0, s->actions.bytes));
+    }
     s->mask.allocate(s->worlds * 4);
-    s->states.allocate(size_t(s->worlds) * (s->planar.halfLength > 0 ? 1 : (s->nb - 1) * 4) * sizeof(Q));
+    check(cudaMemset(s->mask.data, 0, s->mask.bytes));
+    const bool templateReset = integer(env, args[17]) != 0;
+    if (!templateReset) {
+        const unsigned resetVec4s = s->planar.halfLength > 0 ? 1 : (s->nb - 1) * 4;
+        s->states.allocate(size_t(s->worlds) * resetVec4s * sizeof(Q));
+    }
     s->mismatch.allocate(4);
     s->scene = {s->worlds,
                 s->nb,
@@ -611,7 +655,8 @@ napi_value command(napi_env env, napi_callback_info info) {
         if (mask.bytes != s.mask.bytes || states.bytes != s.states.bytes)
             throw std::runtime_error("Invalid reset size");
         check(cudaMemcpy(s.mask.data, mask.data, mask.bytes, cudaMemcpyHostToDevice));
-        check(cudaMemcpy(s.states.data, states.data, states.bytes, cudaMemcpyHostToDevice));
+        if (states.bytes)
+            check(cudaMemcpy(s.states.data, states.data, states.bytes, cudaMemcpyHostToDevice));
         LAUNCH(resetWorlds, blocks(s.worlds), s.words(s.rows), s.words(s.initial), s.nb, s.worlds,
                s.mask.as<unsigned>(), s.states.as<Q>(), s.planar);
         break;
@@ -657,9 +702,9 @@ napi_value command(napi_env env, napi_callback_info info) {
     case 13: {
         napi_value result;
         check(napi_create_object(env, &result));
-        const char *names[] = {"bodies", "joints", "targets", "resetMask", "resetStates", "forces"};
-        const Buffer *buffers[] = {&s.rows[0], &s.rows[1], &s.targets, &s.mask, &s.states, &s.forces};
-        for (unsigned i = 0; i < 6; ++i) {
+        const char *names[] = {"bodies", "joints", "targets", "resetMask", "resetStates", "forces", "actions"};
+        const Buffer *buffers[] = {&s.rows[0], &s.rows[1], &s.targets, &s.mask, &s.states, &s.forces, &s.actions};
+        for (unsigned i = 0; i < 7; ++i) {
             if (!buffers[i]->bytes)
                 continue;
             napi_value address;
@@ -672,15 +717,22 @@ napi_value command(napi_env env, napi_callback_info info) {
         LAUNCH(resetWorlds, blocks(s.worlds), s.words(s.rows), s.words(s.initial), s.nb, s.worlds,
                s.mask.as<unsigned>(), s.states.as<Q>(), s.planar);
         break;
-    case 15: {
+    case 15:
+    case 16: {
         if (argc != 3)
-            throw std::runtime_error("Expected forces");
+            throw std::runtime_error("Expected input values");
+        const auto &dest = op == 15 ? s.forces : s.actions;
         const auto src = view(env, args[2], napi_float32_array);
-        if (!s.forces.bytes || src.bytes != s.forces.bytes)
-            throw std::runtime_error("Invalid force size");
-        check(cudaMemcpy(s.forces.data, src.data, src.bytes, cudaMemcpyHostToDevice));
+        if (!dest.bytes || src.bytes != dest.bytes)
+            throw std::runtime_error("Invalid input size");
+        check(cudaMemcpy(dest.data, src.data, src.bytes, cudaMemcpyHostToDevice));
         break;
     }
+    case 17:
+        if (!s.actions.bytes)
+            throw std::runtime_error("No action table");
+        applyMotorActions(s);
+        break;
     default:
         throw std::runtime_error("Unknown CUDA operation");
     }

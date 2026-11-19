@@ -5,6 +5,7 @@ import { broadStride } from "./broadphase";
 import { cartpoleRows } from "./cartpole";
 import { CONTACT_FLOATS, SHAPE_FLOATS } from "./contacts";
 import { GO1_HOME, GO1_KP, go1Joints, go1Model, go1Rows } from "./go1";
+import { humanoidModel, humanoidRows, motorGroups } from "./humanoid";
 import { BODY_FLOATS, JOINT_FLOATS, type SceneRows } from "./scene";
 
 interface ResetDevicePointers {
@@ -20,6 +21,10 @@ export interface Go1DevicePointers extends ResetDevicePointers {
 
 export interface CartpoleDevicePointers extends ResetDevicePointers {
     forces: bigint;
+}
+
+export interface HumanoidDevicePointers extends Omit<ResetDevicePointers, "resetStates"> {
+    actions: bigint;
 }
 
 interface Addon {
@@ -39,8 +44,14 @@ interface Addon {
         offsets: Uint32Array,
         forceBody: number,
         planarReset: Float32Array,
+        motors: Uint32Array,
+        groups: Uint32Array,
+        templateReset: number,
     ): object;
-    command(handle: object, op: 13): Go1DevicePointers & CartpoleDevicePointers;
+    command(
+        handle: object,
+        op: 13,
+    ): Go1DevicePointers & CartpoleDevicePointers & HumanoidDevicePointers;
     command(
         handle: object,
         op: number,
@@ -65,7 +76,7 @@ function loadCudaStep(): Addon {
     return createRequire(import.meta.url)(path.pathname);
 }
 
-function words(floats: Float32Array): Uint32Array {
+function words<T extends ArrayBufferLike>(floats: Float32Array<T>): Uint32Array<T> {
     return new Uint32Array(floats.buffer, floats.byteOffset, floats.length);
 }
 
@@ -95,6 +106,9 @@ class CudaStep {
             drive = new Float32Array(),
             forceBody = 0xffffffff,
             planarReset = new Float32Array(),
+            motors = new Uint32Array(),
+            groups = new Uint32Array(),
+            templateReset = false,
         } = {},
     ) {
         if (!Number.isSafeInteger(worldCount) || worldCount < 1)
@@ -142,6 +156,9 @@ class CudaStep {
             offsets,
             forceBody,
             planarReset,
+            motors,
+            groups,
+            Number(templateReset),
         );
     }
     step(stop?: StageStop) {
@@ -167,12 +184,15 @@ class CudaStep {
         this.addon.command(this.handle, 4);
     }
     rows(worlds = this.worldCount): BatchRows {
-        const [bodies, joints, contacts, broad] = this.#sizes.map((words, i) => {
-            const out = new Uint32Array(words * worlds);
-            this.addon.command(this.handle, 5, i, out);
-            return out;
-        });
+        const [bodies, joints, contacts, broad] = this.#sizes.map((_, i) =>
+            this.readRows(i, worlds),
+        );
         return { bodies, joints, contacts, broad };
+    }
+    protected readRows(i: number, worlds = this.worldCount) {
+        const out = new Uint32Array(this.#sizes[i] * worlds);
+        this.addon.command(this.handle, 5, i, out);
+        return out;
     }
     shared(step: number, stage: string): BatchRows {
         const mask = this.addon.command(this.handle, 8);
@@ -270,6 +290,54 @@ export class CudaCartpoleBatch extends CudaStep {
     }
     /** Borrowed addresses in the current CUDA context, valid until dispose(). */
     devicePointers(): CartpoleDevicePointers {
+        return this.addon.command(this.handle, 13);
+    }
+}
+
+export class CudaHumanoidBatch extends CudaStep {
+    constructor(worldCount: number, scene = humanoidRows()) {
+        const model = humanoidModel();
+        const rows = new Float32Array(8 * model.motors.length);
+        const motors = words(rows);
+        model.motors.forEach((m, i) => {
+            const o = 8 * i;
+            rows[o + 3] = m.gear;
+            if (m.frame === "between") {
+                motors.set([0xffffffff, m.first, m.last], o + 4);
+                rows[o + 7] = m.sign;
+            } else {
+                rows.set(m.axis, o);
+                motors[o + 4] = m.frame === "a" ? m.a : m.b;
+            }
+        });
+        const groups = Uint32Array.from(
+            motorGroups().flatMap((group) => {
+                const { a, b } = model.motors[group[0]];
+                return [a, b, group.length, group[0], group[1] ?? 0, group[2] ?? 0];
+            }),
+        );
+        super(worldCount, scene, { motors, groups, templateReset: true });
+    }
+    values() {
+        return new Float32Array(this.readRows(0).buffer);
+    }
+    firstWorldContacts() {
+        return this.readRows(2, 1);
+    }
+    lifecycle() {
+        return this.readRows(3);
+    }
+    override reset(mask: Uint32Array) {
+        super.reset(mask, new Float32Array());
+    }
+    setActions(actions: Float32Array) {
+        this.addon.command(this.handle, 16, actions);
+    }
+    applyActions() {
+        this.addon.command(this.handle, 17);
+    }
+    /** Borrowed addresses in the current CUDA context, valid until dispose(). */
+    devicePointers(): HumanoidDevicePointers {
         return this.addon.command(this.handle, 13);
     }
 }

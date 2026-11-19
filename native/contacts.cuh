@@ -175,10 +175,11 @@ __global__ void finalizeShapes(Scene s) {
 }
 
 struct Manifold {
-    V normal, position;
-    float separation;
-    bool touching;
+    V normal;
+    unsigned count;
+    struct { V position; float separation, feature; } points[2];
 };
+#include "capsule.cuh"
 __device__ Manifold boxSphere(V ext, V c, float radius, P &cache) {
     const auto witness = boxPointDistance(ext, c, cache);
     cache = witness.cache;
@@ -188,10 +189,11 @@ __device__ Manifold boxSphere(V ext, V c, float radius, P &cache) {
         return {};
     }
     Manifold m{};
-    m.touching = true;
+    m.count = 1;
+    auto &point = m.points[0];
     if (distance > 100 * FLT_EPSILON) {
         m.normal = (1.0f / distance) * (witness.b - witness.a);
-        m.separation = distance - radius;
+        point.separation = distance - radius;
     } else {
         const V faces[] = {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
         float best = -FLT_MAX;
@@ -202,11 +204,11 @@ __device__ Manifold boxSphere(V ext, V c, float radius, P &cache) {
                 m.normal = face;
             }
         }
-        m.separation = best - radius;
+        point.separation = best - radius;
     }
     const V ca = c - roundedScale(gjkDot(c - witness.a, m.normal), m.normal);
     const V cb = c - roundedScale(radius, m.normal);
-    m.position = 0.5f * ca + 0.5f * cb;
+    point.position = 0.5f * ca + 0.5f * cb;
     return m;
 }
 __device__ Q invMulQuat(Q a, Q b) {
@@ -249,7 +251,16 @@ __global__ void prepareContacts(Scene s) {
     const V relativeP = invRotate(a.q, -originAB);
     const V center = rotate(relativeQ, xyz(sb.a)) + relativeP;
     P cache = {c.material.w, c.normal.w};
-    const auto m = boxSphere(xyz(sa.b), center, sb.a.w, cache);
+    const V end = rotate(relativeQ, xyz(sb.b)) + relativeP;
+    Manifold m;
+    if (sa.info.y == 2) {
+        m = sb.info.y == 0 ? boxCapsule(xyz(sa.b), center, end, sb.a.w)
+                           : boxSphere(xyz(sa.b), center, sb.a.w, cache);
+    } else if (sb.info.y == 1) {
+        m = segmentSphere(xyz(sa.a), xyz(sa.b), sa.a.w, center, sb.a.w, sa.info.y == 1);
+    } else {
+        m = capsules(xyz(sa.a), xyz(sa.b), sa.a.w, center, end, sb.a.w);
+    }
     const Matrix ma = matrixFromQuat(a.q);
     const V n = ma * m.normal, t1 = perpendicular(n), t2 = cross(t1, n);
     c.material.w = cache.x;
@@ -259,35 +270,48 @@ __global__ void prepareContacts(Scene s) {
     c.ca = {};
     c.cb = {};
     const bool wasTouching = (c.shapes.z & 2) != 0;
-    if (m.touching && !wasTouching)
+    if (m.count && !wasTouching)
         c.shapes.z |= 8;
-    if (!m.touching && wasTouching)
+    if (!m.count && wasTouching)
         c.shapes.z |= 16;
-    if (!m.touching) {
+    if (!m.count) {
         c.ids.w = 0;
         c.storedF = {};
         c.storedR = {};
         s.contacts[i] = c;
         return;
     }
-    const V anchor = ma * m.position;
-    const V ra = anchor - rotate(a.q, xyz(a.center));
-    const V rb = (anchor + originAB) - rotate(b.q, xyz(b.center));
     const auto ia = inertia(a), ib = inertia(b);
-    const V an = cross(ra, n), bn = cross(rb, n);
     const float mm = a.mass.x + b.mass.x;
-    const float old = c.ids.w && c.points[0].stored.y == 0 ? c.points[0].stored.x : 0;
-    Point p{};
-    p.ra = pack(ra, m.separation - dot(rb - ra, n));
-    p.rb = pack(rb, reciprocal(mm + dot(an, ia * an) + dot(bn, ib * bn)));
-    p.impulse = {old, 0, dot(n, xyz(b.v) + cross(xyz(b.w), rb) - xyz(a.v) - cross(xyz(a.w), ra)),
-                 0};
-    p.stored = {old, 0, m.separation, 0};
-    const float w = clamp(2.0f - m.separation * (1.0f / speculative), 1e-10f, 1);
-    const V ca = (1.0f / w) * (w * ra), cb = (1.0f / w) * (w * rb);
-    p.impulse.w = length(ra - ca);
-    c.ids.w = 1;
-    c.points[0] = p;
+    const V centerA = rotate(a.q, xyz(a.center)), centerB = rotate(b.q, xyz(b.center));
+    Point points[2];
+    V sumA{}, sumB{};
+    float weight = 0;
+    for (unsigned k = 0; k < m.count; ++k) {
+        const auto mp = m.points[k];
+        const V anchor = ma * mp.position;
+        const V ra = anchor - centerA, rb = (anchor + originAB) - centerB;
+        const V an = cross(ra, n), bn = cross(rb, n);
+        float old = 0;
+        for (unsigned j = 0; j < c.ids.w; ++j)
+            if (c.points[j].stored.y == mp.feature)
+                old = c.points[j].stored.x;
+        auto &p = points[k];
+        p.ra = pack(ra, mp.separation - dot(rb - ra, n));
+        p.rb = pack(rb, reciprocal(mm + dot(an, ia * an) + dot(bn, ib * bn)));
+        p.impulse = {old, 0, dot(n, xyz(b.v) + cross(xyz(b.w), rb) - xyz(a.v) - cross(xyz(a.w), ra)), 0};
+        p.stored = {old, mp.feature, mp.separation, 0};
+        const float w = clamp(2.0f - mp.separation * (1.0f / speculative), 1e-10f, 1);
+        sumA += w * ra;
+        sumB += w * rb;
+        weight += w;
+    }
+    const V ca = (1.0f / weight) * sumA, cb = (1.0f / weight) * sumB;
+    c.ids.w = m.count;
+    for (unsigned k = 0; k < m.count; ++k) {
+        points[k].impulse.w = length(xyz(points[k].ra) - ca);
+        c.points[k] = points[k];
+    }
     c.ca = pack(ca);
     c.cb = pack(cb);
     const V a1 = cross(ca, t1), a2 = cross(ca, t2), b1 = cross(cb, t1), b2 = cross(cb, t2);
