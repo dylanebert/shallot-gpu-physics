@@ -178,9 +178,15 @@ export class CudaGo1Batch {
     writeJoints(offset: number, data: Float32Array) {
         this.#addon.command(this.#handle, 10, offset, data);
     }
+    synchronize() {
+        this.#addon.command(this.#handle, 6);
+    }
+    profileStep(microseconds: Float32Array) {
+        this.#addon.command(this.#handle, 11, microseconds);
+    }
     validationError(): string | undefined {
         try {
-            this.#addon.command(this.#handle, 6);
+            this.synchronize();
         } catch (error) {
             return error instanceof Error ? error.message : String(error);
         }

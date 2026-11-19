@@ -300,41 +300,81 @@ void apply(Step &s) {
 unsigned blocks(unsigned count) {
     return (count + 63) / 64;
 }
+struct StepEvents {
+    static constexpr unsigned launches = 30;
+    cudaEvent_t events[launches][2]{};
+    unsigned count = 0;
+    ~StepEvents() {
+        for (auto &pair : events)
+            for (auto event : pair)
+                if (event)
+                    cudaEventDestroy(event);
+    }
+    void create() {
+        for (auto &pair : events)
+            for (auto &event : pair)
+                check(cudaEventCreate(&event));
+    }
+    void begin() {
+        if (count == launches)
+            throw std::runtime_error("CUDA profile launch count exceeded");
+        check(cudaEventRecord(events[count][0]));
+    }
+    void end() { check(cudaEventRecord(events[count++][1])); }
+    void read(float *out) {
+        if (count != launches)
+            throw std::runtime_error("Unexpected CUDA profile launch count");
+        check(cudaDeviceSynchronize());
+        for (unsigned i = 0; i < count; ++i) {
+            float ms;
+            check(cudaEventElapsedTime(&ms, events[i][0], events[i][1]));
+            out[i] = ms * 1000;
+        }
+    }
+};
 #define LAUNCH(kernel, grid, ...)                                                                  \
     do {                                                                                           \
         kernel<<<grid, 64>>>(__VA_ARGS__);                                                         \
         check(cudaGetLastError());                                                                 \
     } while (false)
-void advance(Step &s, unsigned substep, unsigned stage) {
+#define PROFILE_LAUNCH(...)                                                                       \
+    do {                                                                                           \
+        if (profile) profile->begin();                                                             \
+        LAUNCH(__VA_ARGS__);                                                                       \
+        if (profile) profile->end();                                                               \
+    } while (false)
+void advance(Step &s, unsigned substep, unsigned stage, StepEvents *profile = nullptr) {
+    if (profile) profile->begin();
     apply(s);
+    if (profile) profile->end();
     const unsigned nb = s.worlds * s.nb, nj = s.worlds * s.nj;
     const auto scene = s.scene;
-    LAUNCH(prepareBodies, blocks(nb), scene.bodies, nb);
-    LAUNCH(prepareJoints, blocks(nj), scene.bodies, scene.joints, nj);
-    LAUNCH(updatePairs, blocks(s.worlds), scene);
-    LAUNCH(prepareContacts, blocks(s.worlds * scene.nc), scene);
-    LAUNCH(updateGraph, blocks(s.worlds), scene);
+    PROFILE_LAUNCH(prepareBodies, blocks(nb), scene.bodies, nb);
+    PROFILE_LAUNCH(prepareJoints, blocks(nj), scene.bodies, scene.joints, nj);
+    PROFILE_LAUNCH(updatePairs, blocks(s.worlds), scene);
+    PROFILE_LAUNCH(prepareContacts, blocks(s.worlds * scene.nc), scene);
+    PROFILE_LAUNCH(updateGraph, blocks(s.worlds), scene);
     for (unsigned i = 0; i < 4; ++i) {
-        LAUNCH(velocities, blocks(nb), scene.bodies, nb, s.gravity);
+        PROFILE_LAUNCH(velocities, blocks(nb), scene.bodies, nb, s.gravity);
         if (i == substep && stage == 0)
             return;
-        LAUNCH(colored<Warm>, s.worlds, scene);
+        PROFILE_LAUNCH(colored<Warm>, s.worlds, scene);
         if (i == substep && stage == 1)
             return;
-        LAUNCH(colored<Solve>, s.worlds, scene);
+        PROFILE_LAUNCH(colored<Solve>, s.worlds, scene);
         if (i == substep && stage == 2)
             return;
-        LAUNCH(positions, blocks(nb), scene.bodies, nb);
+        PROFILE_LAUNCH(positions, blocks(nb), scene.bodies, nb);
         if (i == substep && stage == 3)
             return;
-        LAUNCH(colored<Relax>, s.worlds, scene);
+        PROFILE_LAUNCH(colored<Relax>, s.worlds, scene);
         if (i == substep && stage == 4)
             return;
     }
-    LAUNCH(colored<Restitution>, s.worlds, scene);
-    LAUNCH(storeContacts, blocks(s.worlds * scene.nc), scene);
-    LAUNCH(finalize, blocks(nb), scene.bodies, nb);
-    LAUNCH(finalizeShapes, blocks(s.worlds * scene.ns), scene);
+    PROFILE_LAUNCH(colored<Restitution>, s.worlds, scene);
+    PROFILE_LAUNCH(storeContacts, blocks(s.worlds * scene.nc), scene);
+    PROFILE_LAUNCH(finalize, blocks(nb), scene.bodies, nb);
+    PROFILE_LAUNCH(finalizeShapes, blocks(s.worlds * scene.ns), scene);
 }
 template <napi_value (*Fn)(napi_env, napi_callback_info)>
 napi_value guarded(napi_env env, napi_callback_info info) {
@@ -547,6 +587,18 @@ napi_value command(napi_env env, napi_callback_info info) {
             throw std::runtime_error("Invalid joint write size");
         check(cudaMemcpy(s.rows[1].as<char>() + offset, source.data, source.bytes,
                          cudaMemcpyHostToDevice));
+        break;
+    }
+    case 11: {
+        if (argc != 3)
+            throw std::runtime_error("Expected CUDA profile destination");
+        const auto out = view(env, args[2], napi_float32_array);
+        if (out.bytes != StepEvents::launches * sizeof(float))
+            throw std::runtime_error("Invalid CUDA profile destination size");
+        StepEvents profile;
+        profile.create();
+        advance(s, none, none, &profile);
+        profile.read(static_cast<float *>(out.data));
         break;
     }
     default:
