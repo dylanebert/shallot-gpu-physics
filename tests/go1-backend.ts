@@ -15,6 +15,7 @@ export interface Go1Backend {
     /** Apply targets, then advance the solver. */
     step(stop?: StageStop): void;
     rows(): Promise<BatchRows>;
+    writeBodies(wordOffset: number, data: Float32Array): void;
     writeJoints(wordOffset: number, data: Float32Array): void;
     /** Snapshot bodies, joints, contacts and broad-phase rows on device. */
     capture(): void;
@@ -47,6 +48,7 @@ async function openCuda(worldCount: number): Promise<Go1Backend> {
         applyTargets: batch.applyTargets.bind(batch),
         step: batch.step.bind(batch),
         rows: async () => batch.rows(),
+        writeBodies: batch.writeBodies.bind(batch),
         writeJoints: batch.writeJoints.bind(batch),
         capture: batch.capture.bind(batch),
         restore: batch.restore.bind(batch),
@@ -101,6 +103,10 @@ async function openWebGpu(worldCount: number): Promise<Go1Backend> {
             rows() {
                 flush();
                 return batch.rows();
+            },
+            writeBodies(wordOffset, data) {
+                flush();
+                device.queue.writeBuffer(batch.bodies, wordOffset * 4, data);
             },
             writeJoints(wordOffset, data) {
                 flush();

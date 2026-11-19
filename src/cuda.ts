@@ -175,6 +175,9 @@ export class CudaGo1Batch {
     reset(mask: Uint32Array, states: Float32Array) {
         this.#addon.command(this.#handle, 7, mask, states);
     }
+    writeBodies(wordOffset: number, data: Float32Array) {
+        this.#addon.command(this.#handle, 12, wordOffset, data);
+    }
     writeJoints(offset: number, data: Float32Array) {
         this.#addon.command(this.#handle, 10, offset, data);
     }

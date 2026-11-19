@@ -507,7 +507,8 @@ napi_value command(napi_env env, napi_callback_info info) {
     if (!owner)
         throw std::runtime_error("CUDA step is disposed");
     auto &s = *owner;
-    switch (integer(env, args[1])) {
+    const unsigned op = integer(env, args[1]);
+    switch (op) {
     case 0: {
         if (argc != 3)
             throw std::runtime_error("Expected targets");
@@ -529,7 +530,7 @@ napi_value command(napi_env env, napi_callback_info info) {
     }
     case 3:
     case 4: {
-        const bool capture = integer(env, args[1]) == 3;
+        const bool capture = op == 3;
         for (unsigned i = 0; i < 4; ++i)
             if (s.rows[i].bytes)
                 check(cudaMemcpy(capture ? s.backup[i].data : s.rows[i].data,
@@ -578,15 +579,16 @@ napi_value command(napi_env env, napi_callback_info info) {
     case 9:
         owner.reset();
         break;
-    case 10: {
+    case 10: // Joints
+    case 12: { // Bodies
         if (argc != 4)
-            throw std::runtime_error("Expected joint offset and rows");
+            throw std::runtime_error("Expected row offset and data");
+        auto &row = s.rows[op == 10 ? 1 : 0];
         const size_t offset = size_t(integer(env, args[2])) * 4;
         const auto source = view(env, args[3], napi_float32_array);
-        if (offset > s.rows[1].bytes || source.bytes > s.rows[1].bytes - offset)
-            throw std::runtime_error("Invalid joint write size");
-        check(cudaMemcpy(s.rows[1].as<char>() + offset, source.data, source.bytes,
-                         cudaMemcpyHostToDevice));
+        if (offset > row.bytes || source.bytes > row.bytes - offset)
+            throw std::runtime_error("Invalid row write size");
+        check(cudaMemcpy(row.as<char>() + offset, source.data, source.bytes, cudaMemcpyHostToDevice));
         break;
     }
     case 11: {
