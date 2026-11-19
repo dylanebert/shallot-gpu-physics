@@ -18,6 +18,7 @@ import { go1Rows } from "../src/go1";
 import { humanoidRows } from "../src/humanoid";
 import { ragdollRows } from "../src/ragdoll";
 import { BODY_FLOATS, JOINT_FLOATS, type SceneRows } from "../src/scene";
+import { CARTPOLE_BACKENDS } from "./cartpole-backend";
 import { GO1_BACKENDS, type Go1Backend } from "./go1-backend";
 import { GO1_STEPS, go1Target } from "./go1-schedule";
 import {
@@ -160,7 +161,7 @@ const nativeSteps = new NativeReuse();
 async function hold(
     rows: SceneRows,
     scene: StepScene,
-    batch: Pick<PhysicsBatch, "rows" | "step">,
+    batch: Pick<PhysicsBatch, "rows" | "step"> & { setForces?(forces: Float32Array): void },
     steps: number,
     force: (step: number, world: number) => number,
     /** For tests that perturb the port's rows after a step, before they are held. */
@@ -230,8 +231,7 @@ async function hold(
         const previous = Array.from({ length: WORLDS }, () => oracle.initial);
         for (let step = 1; step <= steps; step++) {
             const forces = Array.from({ length: WORLDS }, (_, w) => force(step, w));
-            if (batch instanceof CartpoleBatch)
-                batch.device.queue.writeBuffer(batch.forces, 0, Float32Array.from(forces));
+            batch.setForces?.(Float32Array.from(forces));
             let mark = performance.now();
             const lap = (part: keyof Held["timing"]) => {
                 const now = performance.now();
@@ -477,39 +477,40 @@ async function device() {
     return { app, device: app.world.gpu.device };
 }
 
-stochastic(
-    "cartpole: every world at every step of the forced schedule equals upstream's step from the port's state",
-    async () => {
-        const { app, device: gpu } = await device();
-        const batch = new CartpoleBatch(gpu, WORLDS);
-        try {
-            const held = await hold(
-                cartpoleRows(),
-                cartpoleScene(),
-                batch,
-                schedule(60, 600),
-                (step, w) => (step <= 150 ? 10 : -10) * (w % 2 === 0 ? 1 : -1),
-                undefined,
-                undefined,
-                undefined,
-                LOCALIZED,
-            );
-            console.log(
-                JSON.stringify({
-                    scene: "cartpole",
-                    steps: schedule(60, 600),
-                    worlds: WORLDS,
-                    ...summary(held),
-                    adapter: app.world.gpu.adapter,
-                }),
-            );
-            expect(held.consistent).toBe(true);
-        } finally {
-            batch.dispose();
-            app.dispose();
-        }
-    },
-);
+for (const backend of CARTPOLE_BACKENDS) {
+    const run = backend.skip ? test.concurrent.skip : stochastic;
+    run(
+        `${backend.name}: cartpole: every world at every step of the forced schedule equals upstream's step from the port's state`,
+        async () => {
+            const batch = await backend.open(WORLDS);
+            try {
+                const held = await hold(
+                    cartpoleRows(),
+                    cartpoleScene(),
+                    batch,
+                    schedule(60, 600),
+                    (step, w) => (step <= 150 ? 10 : -10) * (w % 2 === 0 ? 1 : -1),
+                    undefined,
+                    undefined,
+                    undefined,
+                    LOCALIZED,
+                );
+                console.log(
+                    JSON.stringify({
+                        scene: "cartpole",
+                        steps: schedule(60, 600),
+                        worlds: WORLDS,
+                        ...summary(held),
+                        adapter: batch.adapter,
+                    }),
+                );
+                expect(held.consistent).toBe(true);
+            } finally {
+                batch.dispose();
+            }
+        },
+    );
+}
 
 stochastic(
     "ragdoll: every world at every step of the fall equals upstream's step from the port's state",

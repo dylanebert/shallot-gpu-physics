@@ -1,4 +1,4 @@
-// Derived from Box3D joint.c, revolute_joint.c and solver.c.
+// Derived from Box3D joint.c, prismatic_joint.c, revolute_joint.c and solver.c.
 // Copyright (c) 2026 Erin Catto. MIT license: ../LICENSE-BOX3D.
 #include <cuda_runtime.h>
 #include <node_api.h>
@@ -163,7 +163,8 @@ __global__ void prepareJoints(const Body *bodies, Joint *joints, unsigned count)
     j.swingAxis = pack(swing, reciprocal(dot(swing, mul(sum, swing))));
     j.twistAxis = pack(jac, reciprocal(dot(jac, mul(sum, jac))));
 }
-__global__ void velocities(Body *bodies, unsigned count, V gravity) {
+__global__ void velocities(Body *bodies, unsigned count, V gravity, const float *forces,
+                           unsigned nb, unsigned forceBody) {
     auto i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count)
         return;
@@ -171,6 +172,8 @@ __global__ void velocities(Body *bodies, unsigned count, V gravity) {
     if (b.mass.x == 0)
         return;
     b.v = pack(xyz(b.v) + h * gravity, b.v.w);
+    if (forces && i % nb == forceBody)
+        b.v.x += h * b.mass.x * forces[i / nb];
     b.w = pack(xyz(b.w) + h * mul(inertia(b), xyz(b.torque)), b.w.w);
     const Q q = quat(b.dq, b.q);
     const Matrix il = inverse({xyz(b.localX), xyz(b.localY), xyz(b.localZ)});
@@ -207,8 +210,12 @@ __global__ void compare(WordRows rows, unsigned nb, unsigned *result) {
             }
         }
 }
+struct PlanarReset {
+    unsigned base, link;
+    float pivotHeight, halfLength;
+};
 __global__ void resetWorlds(WordRows rows, WordRows initial, unsigned nb, unsigned worlds,
-                            const unsigned *mask, const Q *states) {
+                            const unsigned *mask, const Q *states, PlanarReset planar) {
     const unsigned world = blockIdx.x * blockDim.x + threadIdx.x;
     if (world >= worlds || !mask[world])
         return;
@@ -217,6 +224,22 @@ __global__ void resetWorlds(WordRows rows, WordRows initial, unsigned nb, unsign
             rows.data[i][world * rows.words[i] + k] =
                 initial.data[i][k] + idOffset(i, k, world, nb);
     auto bodies = reinterpret_cast<Body *>(rows.data[0]) + world * nb;
+    if (planar.halfLength > 0) {
+        const Q s = states[world];
+        auto &base = bodies[planar.base];
+        auto &link = bodies[planar.link];
+        const float x = -planar.halfLength * sinf(s.y), y = planar.halfLength * cosf(s.y);
+        base.origin.x = base.p.x = s.x;
+        base.v.x = s.z;
+        link.origin.x = link.p.x = s.x + x;
+        link.origin.y = link.p.y = planar.pivotHeight + y;
+        link.q.z = sinf(0.5f * s.y);
+        link.q.w = cosf(0.5f * s.y);
+        link.v.x = s.z - y * s.w;
+        link.v.y = x * s.w;
+        link.w.z = s.w;
+        return;
+    }
     for (unsigned i = 1; i < nb; ++i) {
         const auto state = states + 4 * (world * (nb - 1) + i - 1);
         auto &b = bodies[i];
@@ -255,7 +278,9 @@ struct Buffer {
 struct Step {
     Buffer rows[4], backup[4], initial[4], drives, targets;
     Buffer shapes, colors, order, offsets, contactIndex, mask, states, mismatch;
-    unsigned worlds, nb, nj;
+    Buffer forces;
+    unsigned worlds, nb, nj, forceBody = 0;
+    PlanarReset planar{};
     V gravity;
     Scene scene;
     WordRows words(const Buffer (&buffers)[4]) const {
@@ -292,6 +317,8 @@ unsigned integer(napi_env env, napi_value arg) {
     return result;
 }
 void apply(Step &s) {
+    if (!s.drives.bytes)
+        return;
     applyTargets<<<(s.worlds + 63) / 64, 64>>>(s.rows[0].as<Body>(), s.rows[1].as<Joint>(),
                                                s.drives.as<Drive>(), s.targets.as<float>(),
                                                s.worlds, s.nb, s.nj);
@@ -351,11 +378,14 @@ void advance(Step &s, unsigned substep, unsigned stage, StepEvents *profile = nu
     const auto scene = s.scene;
     PROFILE_LAUNCH(prepareBodies, blocks(nb), scene.bodies, nb);
     PROFILE_LAUNCH(prepareJoints, blocks(nj), scene.bodies, scene.joints, nj);
-    PROFILE_LAUNCH(updatePairs, blocks(s.worlds), scene);
-    PROFILE_LAUNCH(prepareContacts, blocks(s.worlds * scene.nc), scene);
-    PROFILE_LAUNCH(updateGraph, blocks(s.worlds), scene);
+    if (scene.nc) {
+        PROFILE_LAUNCH(updatePairs, blocks(s.worlds), scene);
+        PROFILE_LAUNCH(prepareContacts, blocks(s.worlds * scene.nc), scene);
+        PROFILE_LAUNCH(updateGraph, blocks(s.worlds), scene);
+    }
     for (unsigned i = 0; i < 4; ++i) {
-        PROFILE_LAUNCH(velocities, blocks(nb), scene.bodies, nb, s.gravity);
+        PROFILE_LAUNCH(velocities, blocks(nb), scene.bodies, nb, s.gravity,
+                       s.forces.as<float>(), s.nb, s.forceBody);
         if (i == substep && stage == 0)
             return;
         PROFILE_LAUNCH(colored<Warm>, s.worlds, scene);
@@ -371,10 +401,13 @@ void advance(Step &s, unsigned substep, unsigned stage, StepEvents *profile = nu
         if (i == substep && stage == 4)
             return;
     }
-    PROFILE_LAUNCH(colored<Restitution>, s.worlds, scene);
-    PROFILE_LAUNCH(storeContacts, blocks(s.worlds * scene.nc), scene);
+    if (scene.nc) {
+        PROFILE_LAUNCH(colored<Restitution>, s.worlds, scene);
+        PROFILE_LAUNCH(storeContacts, blocks(s.worlds * scene.nc), scene);
+    }
     PROFILE_LAUNCH(finalize, blocks(nb), scene.bodies, nb);
-    PROFILE_LAUNCH(finalizeShapes, blocks(s.worlds * scene.ns), scene);
+    if (scene.ns)
+        PROFILE_LAUNCH(finalizeShapes, blocks(s.worlds * scene.ns), scene);
 }
 template <napi_value (*Fn)(napi_env, napi_callback_info)>
 napi_value guarded(napi_env env, napi_callback_info info) {
@@ -386,10 +419,10 @@ napi_value guarded(napi_env env, napi_callback_info info) {
     }
 }
 napi_value create(napi_env env, napi_callback_info info) {
-    size_t argc = 13;
-    napi_value args[13];
+    size_t argc = 15;
+    napi_value args[15];
     check(napi_get_cb_info(env, info, &argc, args, nullptr, nullptr));
-    if (argc != 13)
+    if (argc != 15)
         throw std::runtime_error(
             "Expected dimensions, gravity, rows, drive, shapes and color schedule");
     auto s = std::make_unique<Step>();
@@ -399,6 +432,21 @@ napi_value create(napi_env env, napi_callback_info info) {
     const auto gravity = view(env, args[3], napi_float32_array);
     if (!s->worlds || s->worlds > 65535 || s->nb < 2 || s->nb > 32 || !s->nj || gravity.bytes != 12)
         throw std::runtime_error("Invalid scene dimensions");
+    s->forceBody = integer(env, args[13]);
+    if (s->forceBody < s->nb) {
+        s->forces.allocate(s->worlds * sizeof(float));
+        check(cudaMemset(s->forces.data, 0, s->forces.bytes));
+    } else if (s->forceBody != none) {
+        throw std::runtime_error("Invalid force body");
+    }
+    const auto planar = view(env, args[14], napi_float32_array);
+    if (planar.bytes) {
+        const auto p = static_cast<const float *>(planar.data);
+        if (planar.bytes != 16 || !(p[0] >= 0 && p[0] < s->nb && p[1] >= 0 &&
+                                    p[1] < s->nb && p[3] > 0))
+            throw std::runtime_error("Invalid planar reset geometry");
+        s->planar = {unsigned(p[0]), unsigned(p[1]), p[2], p[3]};
+    }
     const auto g = static_cast<const float *>(gravity.data);
     s->gravity = {g[0], g[1], g[2]};
     for (unsigned i = 0; i < 4; ++i) {
@@ -410,32 +458,34 @@ napi_value create(napi_env env, napi_callback_info info) {
         if (i == 1) {
             const auto data = static_cast<const unsigned *>(host.data);
             for (size_t k = 0; k < host.bytes / 4; k += 92)
-                if (data[k + 2] != 1)
-                    throw std::runtime_error("CUDA Go1 only supports revolute joints");
+                if (data[k + 2] > 1)
+                    throw std::runtime_error("CUDA step only supports prismatic and revolute joints");
         }
         upload(s->rows[i], host);
         s->backup[i].allocate(host.bytes);
         upload(s->initial[i], {host.data, host.bytes / s->worlds});
     }
     const auto drive = view(env, args[8], napi_float32_array);
-    if (drive.bytes != 13 * 4 * s->nj)
-        throw std::runtime_error("Invalid drive size");
-    // Drive has float4 alignment; transfer packed TS rows through aligned host rows.
-    auto padded = std::make_unique<Drive[]>(s->nj);
-    auto d = static_cast<const float *>(drive.data);
-    for (unsigned j = 0; j < s->nj; ++j, d += 13)
-        padded[j] = {
-            {d[0], d[1], d[2], d[3]}, {d[4], d[5], d[6], d[7]}, {d[8], d[9], d[10], d[11]}, d[12]};
-    upload(s->drives, {padded.get(), sizeof(Drive) * s->nj});
-    s->targets.allocate(sizeof(float) * s->worlds * s->nj);
+    if (drive.bytes) {
+        if (drive.bytes != 13 * 4 * s->nj)
+            throw std::runtime_error("Invalid drive size");
+        // Drive has float4 alignment; transfer packed TS rows through aligned host rows.
+        auto padded = std::make_unique<Drive[]>(s->nj);
+        auto d = static_cast<const float *>(drive.data);
+        for (unsigned j = 0; j < s->nj; ++j, d += 13)
+            padded[j] = {{d[0], d[1], d[2], d[3]}, {d[4], d[5], d[6], d[7]},
+                         {d[8], d[9], d[10], d[11]}, d[12]};
+        upload(s->drives, {padded.get(), sizeof(Drive) * s->nj});
+        s->targets.allocate(sizeof(float) * s->worlds * s->nj);
+    }
     const auto shapes = view(env, args[9], napi_float32_array);
     const auto colors = view(env, args[10], napi_uint32_array);
     const auto order = view(env, args[11], napi_uint32_array);
     const auto offsets = view(env, args[12], napi_uint32_array);
     const unsigned ns = shapes.bytes / sizeof(Shape), nc = s->initial[2].bytes / sizeof(Contact);
     const unsigned broadWords = s->initial[3].bytes / 4;
-    if (!nc || !ns || shapes.bytes % sizeof(Shape) || s->initial[2].bytes % sizeof(Contact) ||
-        broadWords != broadHeader + 8 * ns + 2 * nc || order.bytes != 4 * s->nj ||
+    if (bool(nc) != bool(ns) || shapes.bytes % sizeof(Shape) || s->initial[2].bytes % sizeof(Contact) ||
+        broadWords != (nc ? broadHeader + 8 * ns + 2 * nc : 0) || order.bytes != 4 * s->nj ||
         offsets.bytes != 24 * 4)
         throw std::runtime_error("Invalid shape, contact, broad-phase or joint order dimensions");
     const auto hostShapes = static_cast<const float *>(shapes.data);
@@ -465,9 +515,10 @@ napi_value create(napi_env env, napi_callback_info info) {
     upload(s->colors, colors);
     upload(s->order, order);
     upload(s->offsets, offsets);
-    s->contactIndex.allocate(size_t(s->worlds) * 23 * (bound + 1) * 4);
+    if (nc)
+        s->contactIndex.allocate(size_t(s->worlds) * 23 * (bound + 1) * 4);
     s->mask.allocate(s->worlds * 4);
-    s->states.allocate(size_t(s->worlds) * (s->nb - 1) * 4 * sizeof(Q));
+    s->states.allocate(size_t(s->worlds) * (s->planar.halfLength > 0 ? 1 : (s->nb - 1) * 4) * sizeof(Q));
     s->mismatch.allocate(4);
     s->scene = {s->worlds,
                 s->nb,
@@ -562,7 +613,7 @@ napi_value command(napi_env env, napi_callback_info info) {
         check(cudaMemcpy(s.mask.data, mask.data, mask.bytes, cudaMemcpyHostToDevice));
         check(cudaMemcpy(s.states.data, states.data, states.bytes, cudaMemcpyHostToDevice));
         LAUNCH(resetWorlds, blocks(s.worlds), s.words(s.rows), s.words(s.initial), s.nb, s.worlds,
-               s.mask.as<unsigned>(), s.states.as<Q>());
+               s.mask.as<unsigned>(), s.states.as<Q>(), s.planar);
         break;
     }
     case 8: {
@@ -606,9 +657,11 @@ napi_value command(napi_env env, napi_callback_info info) {
     case 13: {
         napi_value result;
         check(napi_create_object(env, &result));
-        const char *names[] = {"bodies", "joints", "targets", "resetMask", "resetStates"};
-        const Buffer *buffers[] = {&s.rows[0], &s.rows[1], &s.targets, &s.mask, &s.states};
-        for (unsigned i = 0; i < 5; ++i) {
+        const char *names[] = {"bodies", "joints", "targets", "resetMask", "resetStates", "forces"};
+        const Buffer *buffers[] = {&s.rows[0], &s.rows[1], &s.targets, &s.mask, &s.states, &s.forces};
+        for (unsigned i = 0; i < 6; ++i) {
+            if (!buffers[i]->bytes)
+                continue;
             napi_value address;
             check(napi_create_bigint_uint64(env, reinterpret_cast<uintptr_t>(buffers[i]->data), &address));
             check(napi_set_named_property(env, result, names[i], address));
@@ -617,8 +670,17 @@ napi_value command(napi_env env, napi_callback_info info) {
     }
     case 14:
         LAUNCH(resetWorlds, blocks(s.worlds), s.words(s.rows), s.words(s.initial), s.nb, s.worlds,
-               s.mask.as<unsigned>(), s.states.as<Q>());
+               s.mask.as<unsigned>(), s.states.as<Q>(), s.planar);
         break;
+    case 15: {
+        if (argc != 3)
+            throw std::runtime_error("Expected forces");
+        const auto src = view(env, args[2], napi_float32_array);
+        if (!s.forces.bytes || src.bytes != s.forces.bytes)
+            throw std::runtime_error("Invalid force size");
+        check(cudaMemcpy(s.forces.data, src.data, src.bytes, cudaMemcpyHostToDevice));
+        break;
+    }
     default:
         throw std::runtime_error("Unknown CUDA operation");
     }

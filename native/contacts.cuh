@@ -450,8 +450,8 @@ template <Mode mode> __global__ void colored(Scene s) {
             }
         // Preserve joint-before-contact dispatch order, then fence the next color.
         __syncthreads();
-        const auto list = index(s, world, color);
-        for (unsigned j = lane; j < list[0]; j += 64) {
+        const auto list = s.nc ? index(s, world, color) : nullptr;
+        for (unsigned j = lane; list && j < list[0]; j += 64) {
             auto &c = s.contacts[list[j + 1]];
             if constexpr (mode == Restitution)
                 restituteContact(s.bodies, c);

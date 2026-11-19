@@ -2,16 +2,24 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { type BatchRows, initialBroad, type StageStop } from "./batch";
 import { broadStride } from "./broadphase";
+import { cartpoleRows } from "./cartpole";
 import { CONTACT_FLOATS, SHAPE_FLOATS } from "./contacts";
 import { GO1_HOME, GO1_KP, go1Joints, go1Model, go1Rows } from "./go1";
-import { BODY_FLOATS, JOINT_FLOATS } from "./scene";
+import { BODY_FLOATS, JOINT_FLOATS, type SceneRows } from "./scene";
 
-export interface Go1DevicePointers {
+interface ResetDevicePointers {
     bodies: bigint;
     joints: bigint;
-    targets: bigint;
     resetMask: bigint;
     resetStates: bigint;
+}
+
+export interface Go1DevicePointers extends ResetDevicePointers {
+    targets: bigint;
+}
+
+export interface CartpoleDevicePointers extends ResetDevicePointers {
+    forces: bigint;
 }
 
 interface Addon {
@@ -29,8 +37,10 @@ interface Addon {
         colors: Uint32Array,
         order: Uint32Array,
         offsets: Uint32Array,
+        forceBody: number,
+        planarReset: Float32Array,
     ): object;
-    command(handle: object, op: 13): Go1DevicePointers;
+    command(handle: object, op: 13): Go1DevicePointers & CartpoleDevicePointers;
     command(
         handle: object,
         op: number,
@@ -38,13 +48,13 @@ interface Addon {
     ): number | undefined;
 }
 
-/** CUDA Go1 is supported on Linux x64 hosts with an NVIDIA device. */
+/** CUDA is supported on Linux x64 hosts with an NVIDIA device. */
 export function cudaAvailable(): boolean {
     return process.platform === "linux" && process.arch === "x64" && existsSync("/dev/nvidia0");
 }
 
 function loadCudaStep(): Addon {
-    if (!cudaAvailable()) throw new Error("CUDA Go1 requires Linux x64 and /dev/nvidia0");
+    if (!cudaAvailable()) throw new Error("CUDA requires Linux x64 and /dev/nvidia0");
     const filename = process.env.SHALLOT_CUDA_NOFMAD === "1" ? "step-nofmad.node" : "step.node";
     const path = new URL(`../build/${filename}`, import.meta.url);
     if (!existsSync(path)) throw new Error(`Missing build/${filename}; run bun run build`);
@@ -69,14 +79,134 @@ function replicate(row: Uint32Array, count: number, stride = 0, bodyCount = 0): 
     return out;
 }
 
-export class CudaGo1Batch {
-    readonly #addon: Addon;
-    readonly #handle: object;
+class CudaStep {
+    protected readonly addon: Addon;
+    protected readonly handle: object;
     readonly #sizes: number[];
 
-    constructor(readonly worldCount: number) {
-        if (!Number.isSafeInteger(worldCount) || worldCount < 1 || worldCount > 0xffff)
-            throw new Error("Invalid CUDA world count");
+    constructor(
+        readonly worldCount: number,
+        scene: SceneRows,
+        {
+            drive = new Float32Array(),
+            forceBody = 0xffffffff,
+            planarReset = new Float32Array(),
+        } = {},
+    ) {
+        if (!Number.isSafeInteger(worldCount) || worldCount < 1)
+            throw new Error("World count must be a positive safe integer");
+        if (worldCount > 0xffff) throw new Error("World count exceeds CUDA device limits");
+        const jointRows = words(scene.joints);
+        const broad = scene.dynamicContacts
+            ? initialBroad(
+                  scene,
+                  broadStride(
+                      scene.shapes.length / SHAPE_FLOATS,
+                      scene.contacts.length / CONTACT_FLOATS,
+                  ),
+              )
+            : new Uint32Array();
+        this.#sizes = [
+            scene.bodyCount * BODY_FLOATS,
+            jointRows.length,
+            scene.contacts.length,
+            broad.length,
+        ];
+        const order = new Uint32Array(scene.jointCount);
+        const offsets = new Uint32Array(24);
+        let count = 0;
+        for (let color = 0; color < 23; color++) {
+            offsets[color] = count;
+            for (let j = 0; j < scene.jointCount; j++)
+                if (jointRows[j * JOINT_FLOATS + 3] === color) order[count++] = j;
+        }
+        offsets[23] = count;
+        this.addon = loadCudaStep();
+        this.handle = this.addon.create(
+            worldCount,
+            scene.bodyCount,
+            scene.jointCount,
+            new Float32Array(scene.gravity),
+            replicate(words(scene.bodies), worldCount),
+            replicate(jointRows, worldCount, JOINT_FLOATS, scene.bodyCount),
+            replicate(scene.contacts, worldCount, CONTACT_FLOATS, scene.bodyCount),
+            replicate(broad, worldCount),
+            drive,
+            scene.shapes,
+            Uint32Array.from(scene.colors),
+            order,
+            offsets,
+            forceBody,
+            planarReset,
+        );
+    }
+    step(stop?: StageStop) {
+        if (!stop) this.addon.command(this.handle, 2);
+        else {
+            if (stop.color !== undefined)
+                throw new Error("CUDA stage stops do not support a color");
+            const stage = ["velocities", "warm", "solve", "positions", "relax"].indexOf(stop.stage);
+            if (
+                !Number.isInteger(stop.substep) ||
+                stop.substep < 0 ||
+                stop.substep > 3 ||
+                stage < 0
+            )
+                throw new Error("Invalid CUDA stage stop");
+            this.addon.command(this.handle, 2, stop.substep, stage);
+        }
+    }
+    capture() {
+        this.addon.command(this.handle, 3);
+    }
+    restore() {
+        this.addon.command(this.handle, 4);
+    }
+    rows(worlds = this.worldCount): BatchRows {
+        const [bodies, joints, contacts, broad] = this.#sizes.map((words, i) => {
+            const out = new Uint32Array(words * worlds);
+            this.addon.command(this.handle, 5, i, out);
+            return out;
+        });
+        return { bodies, joints, contacts, broad };
+    }
+    shared(step: number, stage: string): BatchRows {
+        const mask = this.addon.command(this.handle, 8);
+        if (mask)
+            throw new Error(
+                `step ${step} ${stage}: worlds differ in row mask 0x${mask.toString(16)}`,
+            );
+        return this.rows(1);
+    }
+    reset(mask: Uint32Array, states: Float32Array) {
+        this.addon.command(this.handle, 7, mask, states);
+    }
+    resetFromDevice() {
+        this.addon.command(this.handle, 14);
+    }
+    writeBodies(wordOffset: number, data: Float32Array) {
+        this.addon.command(this.handle, 12, wordOffset, data);
+    }
+    writeJoints(offset: number, data: Float32Array) {
+        this.addon.command(this.handle, 10, offset, data);
+    }
+    synchronize() {
+        this.addon.command(this.handle, 6);
+    }
+    validationError(): string | undefined {
+        try {
+            this.synchronize();
+        } catch (error) {
+            return error instanceof Error ? error.message : String(error);
+        }
+    }
+    dispose() {
+        this.addon.command(this.handle, 9);
+    }
+}
+
+export class CudaGo1Batch extends CudaStep {
+    constructor(worldCount: number) {
         const scene = go1Rows();
         const model = go1Model();
         const joints = go1Joints(model);
@@ -94,42 +224,7 @@ export class CudaGo1Batch {
                 ];
             }),
         );
-        const jointRows = words(scene.joints);
-        const broad = initialBroad(
-            scene,
-            broadStride(scene.shapes.length / SHAPE_FLOATS, scene.contacts.length / CONTACT_FLOATS),
-        );
-        this.#sizes = [
-            scene.bodyCount * BODY_FLOATS,
-            jointRows.length,
-            scene.contacts.length,
-            broad.length,
-        ];
-        const order = new Uint32Array(scene.jointCount);
-        const offsets = new Uint32Array(24);
-        let count = 0;
-        for (let color = 0; color < 23; color++) {
-            offsets[color] = count;
-            for (let j = 0; j < scene.jointCount; j++)
-                if (jointRows[j * JOINT_FLOATS + 3] === color) order[count++] = j;
-        }
-        offsets[23] = count;
-        this.#addon = loadCudaStep();
-        this.#handle = this.#addon.create(
-            worldCount,
-            scene.bodyCount,
-            scene.jointCount,
-            new Float32Array(scene.gravity),
-            replicate(words(scene.bodies), worldCount),
-            replicate(jointRows, worldCount, JOINT_FLOATS, scene.bodyCount),
-            replicate(scene.contacts, worldCount, CONTACT_FLOATS, scene.bodyCount),
-            replicate(broad, worldCount),
-            drive,
-            scene.shapes,
-            Uint32Array.from(scene.colors),
-            order,
-            offsets,
-        );
+        super(worldCount, scene, { drive });
         this.setTargets(
             Float32Array.from(
                 { length: worldCount * scene.jointCount },
@@ -138,79 +233,39 @@ export class CudaGo1Batch {
         );
     }
     setTargets(targets: Float32Array) {
-        this.#addon.command(this.#handle, 0, targets);
+        this.addon.command(this.handle, 0, targets);
     }
     applyTargets() {
-        this.#addon.command(this.#handle, 1);
+        this.addon.command(this.handle, 1);
     }
-    step(stop?: StageStop) {
-        if (!stop) this.#addon.command(this.#handle, 2);
-        else {
-            if (stop.color !== undefined)
-                throw new Error("CUDA stage stops do not support a color");
-            const stage = ["velocities", "warm", "solve", "positions", "relax"].indexOf(stop.stage);
-            if (
-                !Number.isInteger(stop.substep) ||
-                stop.substep < 0 ||
-                stop.substep > 3 ||
-                stage < 0
-            )
-                throw new Error("Invalid CUDA stage stop");
-            this.#addon.command(this.#handle, 2, stop.substep, stage);
-        }
-    }
-    capture() {
-        this.#addon.command(this.#handle, 3);
-    }
-    restore() {
-        this.#addon.command(this.#handle, 4);
-    }
-    rows(worlds = this.worldCount): BatchRows {
-        const [bodies, joints, contacts, broad] = this.#sizes.map((words, i) => {
-            const out = new Uint32Array(words * worlds);
-            this.#addon.command(this.#handle, 5, i, out);
-            return out;
-        });
-        return { bodies, joints, contacts, broad };
-    }
-    shared(step: number, stage: string): BatchRows {
-        const mask = this.#addon.command(this.#handle, 8);
-        if (mask)
-            throw new Error(
-                `step ${step} ${stage}: worlds differ in row mask 0x${mask.toString(16)}`,
-            );
-        return this.rows(1);
-    }
-    reset(mask: Uint32Array, states: Float32Array) {
-        this.#addon.command(this.#handle, 7, mask, states);
+    profileStep(microseconds: Float32Array) {
+        this.addon.command(this.handle, 11, microseconds);
     }
     /** Borrowed addresses in the current CUDA context, valid until dispose(). */
     devicePointers(): Go1DevicePointers {
-        return this.#addon.command(this.#handle, 13);
+        return this.addon.command(this.handle, 13);
     }
-    resetFromDevice() {
-        this.#addon.command(this.#handle, 14);
+}
+
+export class CudaCartpoleBatch extends CudaStep {
+    constructor(worldCount: number) {
+        const scene = cartpoleRows();
+        const ids = words(scene.joints);
+        const cart = ids[1],
+            pole = ids[JOINT_FLOATS + 1];
+        // Prismatic anchor A.y and revolute anchor B.y give the reset geometry.
+        const pivotHeight = scene.joints[5],
+            halfLength = -scene.joints[JOINT_FLOATS + 9];
+        super(worldCount, scene, {
+            forceBody: cart,
+            planarReset: Float32Array.of(cart, pole, pivotHeight, halfLength),
+        });
     }
-    writeBodies(wordOffset: number, data: Float32Array) {
-        this.#addon.command(this.#handle, 12, wordOffset, data);
+    setForces(forces: Float32Array) {
+        this.addon.command(this.handle, 15, forces);
     }
-    writeJoints(offset: number, data: Float32Array) {
-        this.#addon.command(this.#handle, 10, offset, data);
-    }
-    synchronize() {
-        this.#addon.command(this.#handle, 6);
-    }
-    profileStep(microseconds: Float32Array) {
-        this.#addon.command(this.#handle, 11, microseconds);
-    }
-    validationError(): string | undefined {
-        try {
-            this.synchronize();
-        } catch (error) {
-            return error instanceof Error ? error.message : String(error);
-        }
-    }
-    dispose() {
-        this.#addon.command(this.#handle, 9);
+    /** Borrowed addresses in the current CUDA context, valid until dispose(). */
+    devicePointers(): CartpoleDevicePointers {
+        return this.addon.command(this.handle, 13);
     }
 }

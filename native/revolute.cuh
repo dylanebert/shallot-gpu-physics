@@ -104,6 +104,21 @@ __device__ void warm(Body *bodies, const Joint &j) {
     auto &b = bodies[j.ids.y];
     const auto ia = inertia(a), ib = inertia(b);
     const auto ra = rotate(a.dq, xyz(j.ra)), rb = rotate(b.dq, xyz(j.rb));
+    if (j.ids.z == 0) {
+        const V d = xyz(b.dp) - xyz(a.dp) + xyz(j.dc) + (rb - ra);
+        const V px = rotate(a.dq, rotate(j.qa, {1, 0, 0}));
+        const V py = rotate(a.dq, rotate(j.qa, {0, 1, 0}));
+        const V pz = rotate(a.dq, rotate(j.qa, {0, 0, 1}));
+        const float axial = j.bounds.x - j.bounds.y;
+        const V p = axial * px + j.linear.x * py + j.linear.y * pz;
+        const V la = axial * cross(ra + d, px) + j.linear.x * cross(ra + d, py) +
+                     j.linear.y * cross(ra + d, pz) + xyz(j.angular);
+        const V lb = axial * cross(rb, px) + j.linear.x * cross(rb, py) +
+                     j.linear.y * cross(rb, pz) + xyz(j.angular);
+        saveVelocity(a, xyz(a.v) - a.mass.x * p, xyz(a.w) - ia * la);
+        saveVelocity(b, xyz(b.v) + b.mass.x * p, xyz(b.w) + ib * lb);
+        return;
+    }
     const V p = xyz(j.linear);
     const V angular = j.angular.x * xyz(j.axisX) + j.angular.y * xyz(j.axisY) +
                       (j.spring.x + j.motor.x + j.bounds.x - j.bounds.y) * xyz(j.axisZ);
@@ -118,6 +133,58 @@ __device__ void solve(Body *bodies, Joint &j, bool useBias) {
     const V ra = rotate(a.dq, xyz(j.ra)), rb = rotate(b.dq, xyz(j.rb));
     const Q qa = quat(a.dq, j.qa);
     Q qb = quat(b.dq, j.qb);
+    if (j.ids.z == 0) {
+        const V cs = useBias ? softness() : V{0, 1, 0};
+        const float mm = a.mass.x + b.mass.x;
+        const V d = xyz(b.dp) - xyz(a.dp) + xyz(j.dc) + (rb - ra);
+        if (j.options.w != 0) {
+            const V axis = rotate(a.dq, rotate(j.qa, {1, 0, 0}));
+            const V ax = cross(ra + d, axis), bx = cross(rb, axis);
+            const float mass = reciprocal(mm + dot(ax, ia * ax) + dot(bx, ib * bx));
+            const float translation = dot(d, axis);
+            const float speculative = 0.25f * (j.limits.y - j.limits.x);
+            for (unsigned side = 0; side < 2; ++side) {
+                float &bound = side ? j.bounds.y : j.bounds.x;
+                const float sign = side ? -1.0f : 1.0f;
+                const float c = side ? j.limits.y - translation : translation - j.limits.x;
+                if (c < speculative) {
+                    const float speed = sign * dot(vb + cross(wb, rb) - va - cross(wa, ra + d), axis);
+                    const float delta = limitImpulse(c, speed, mass, bound, useBias);
+                    bound += delta;
+                    const float impulse = sign * delta;
+                    va -= a.mass.x * impulse * axis;
+                    vb += b.mass.x * impulse * axis;
+                    wa -= impulse * (ia * ax);
+                    wb += impulse * (ib * bx);
+                } else {
+                    bound = 0;
+                }
+            }
+        }
+        const Q rel = quat(conjugate(qa), qb);
+        const V c = rotate(qa, (rel.w < 0 ? -2.0f : 2.0f) * xyz(rel));
+        const V angular = -cs.y * (inverse(isum) * (wb - wa + cs.x * c)) - cs.z * xyz(j.angular);
+        j.angular = pack(xyz(j.angular) + angular);
+        wa -= ia * angular;
+        wb += ib * angular;
+        const V py = rotate(a.dq, rotate(j.qa, {0, 1, 0}));
+        const V pz = rotate(a.dq, rotate(j.qa, {0, 0, 1}));
+        const V ay = cross(ra + d, py), az = cross(ra + d, pz);
+        const V by = cross(rb, py), bz = cross(rb, pz);
+        const V vr = vb + cross(wb, rb) - va - cross(wa, ra + d);
+        const P cdot = {dot(py, vr), dot(pz, vr)};
+        const P bias = cs.x * P{dot(py, d), dot(pz, d)};
+        const P sol = solve2(mm + dot(ay, ia * ay) + dot(by, ib * by),
+                             dot(ay, ia * az) + dot(by, ib * bz),
+                             mm + dot(az, ia * az) + dot(bz, ib * bz), cdot + bias);
+        const P impulse = -cs.y * sol - cs.z * xy(j.linear);
+        const P linear = xy(j.linear) + impulse;
+        j.linear = {linear.x, linear.y, 0, 0};
+        const V p = impulse.x * py + impulse.y * pz;
+        saveVelocity(a, va - a.mass.x * p, wa - ia * (impulse.x * ay + impulse.y * az));
+        saveVelocity(b, vb + b.mass.x * p, wb + ib * (impulse.x * by + impulse.y * bz));
+        return;
+    }
     if (dot(qa, qb) < 0)
         qb = -qb;
     const Q rel = quat(conjugate(qa), qb);
