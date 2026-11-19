@@ -14,9 +14,11 @@ import {
 import { ACTION_COUNT, type BatchRows, CartpoleBatch, HumanoidBatch, RagdollBatch } from "../src";
 import { PhysicsBatch } from "../src/batch";
 import { cartpoleRows } from "../src/cartpole";
+import { Go1Batch, go1Rows } from "../src/go1";
 import { humanoidRows } from "../src/humanoid";
 import { ragdollRows } from "../src/ragdoll";
-import { BODY_FLOATS, type SceneRows } from "../src/scene";
+import { BODY_FLOATS, JOINT_FLOATS, type SceneRows } from "../src/scene";
+import { GO1_STEPS, go1Target } from "./go1-schedule";
 import {
     HUMANOID_REACHED,
     HUMANOID_STEPS,
@@ -29,6 +31,7 @@ import {
     compareMass,
     type Errors,
     FLOOR,
+    go1Scene,
     humanoidScene,
     openStepOracle,
     portResult,
@@ -170,6 +173,7 @@ async function hold(
     localized = false,
     /** The judge: the process's shared one by default (step-oracle-judging.ts). */
     judge: Judge = sharedJudge(),
+    observe?: (step: number, world: number, score: WorldStepScore["scored"][number]) => void,
 ): Promise<Held> {
     const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
     const nativeStep = nativeSteps.wrap(oracle, scene);
@@ -337,6 +341,7 @@ async function hold(
             }
         });
         const scored = judged.scored[where[n].port];
+        observe?.(step, w, scored);
         if (typeof scored === "string") {
             held.discrete++;
             if (held.at.length < 20) held.at.push(`step ${step}, world ${w}: ${scored}`);
@@ -591,6 +596,87 @@ async function holdHumanoid(steps: number) {
 stochastic(
     `humanoid: every world at every step of ${schedule(24, HUMANOID_STEPS)} torque-driven steps equals upstream's step from the port's state`,
     () => holdHumanoid(schedule(24, HUMANOID_STEPS)),
+);
+
+// The solver-stage API returns snapshots, but the pinned oracle's spread only
+// scores whole-step quantities. Report the whole steps containing crossings.
+const go1CrossingFrames = new Set([51, 222, 291]);
+async function holdGo1(steps: number, perturbSpring = false) {
+    const { app, device: gpu } = await device();
+    const batch = new Go1Batch(gpu, WORLDS);
+    const rows = go1Rows();
+    const crossings: { frame: number; count?: number; ratio?: number; discrete?: string }[] = [];
+    try {
+        if (perturbSpring) {
+            const dampingLane = 2 * JOINT_FLOATS + 57;
+            for (let w = 0; w < WORLDS; w++)
+                gpu.queue.writeBuffer(
+                    batch.joints,
+                    4 * (w * rows.joints.length + dampingLane),
+                    Float32Array.of(0.02 * rows.joints[dampingLane]),
+                );
+        }
+        const held = await hold(
+            rows,
+            go1Scene(),
+            batch,
+            steps,
+            () => 0,
+            undefined,
+            (step) => {
+                gpu.queue.writeBuffer(
+                    batch.targets,
+                    0,
+                    Float32Array.from({ length: WORLDS * rows.jointCount }, (_, i) =>
+                        go1Target(step - 1, i % rows.jointCount),
+                    ),
+                );
+                const encoder = gpu.createCommandEncoder();
+                batch.encodeTargets(encoder);
+                gpu.queue.submit([encoder.finish()]);
+            },
+            undefined,
+            LOCALIZED && !perturbSpring,
+            undefined,
+            (step, world, score) => {
+                const frame = step - 1;
+                if (world !== 0 || !go1CrossingFrames.has(frame)) return;
+                crossings.push(
+                    typeof score === "string"
+                        ? { frame, discrete: score }
+                        : { frame, count: score.exceed, ratio: largest(score.errors) },
+                );
+            },
+        );
+        console.log(
+            JSON.stringify(
+                perturbSpring
+                    ? {
+                          perturbation: "Go1 FR knee spring damping scaled by 0.02",
+                          ...probeSummary(held),
+                      }
+                    : {
+                          scene: "go1",
+                          steps,
+                          worlds: WORLDS,
+                          ...summary(held),
+                          crossings,
+                          adapter: app.world.gpu.adapter,
+                      },
+            ),
+        );
+        expect(held.consistent).toBe(!perturbSpring);
+    } finally {
+        batch.dispose();
+        app.dispose();
+    }
+}
+
+stochastic("Go1: whole steps of the shared-input stage schedule match upstream", () =>
+    holdGo1(schedule(24, GO1_STEPS)),
+);
+stochastic("Go1: reducing FR knee spring damping fails the consistency test", () =>
+    holdGo1(24, true),
 );
 
 // The expected-error test: each perturbed port stage, and a gross readback error where a world may be

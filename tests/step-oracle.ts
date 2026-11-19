@@ -18,6 +18,7 @@ import type { BatchRows } from "../src";
 import { BROAD_HEADER } from "../src/broadphase";
 import { cartpole } from "../src/cartpole";
 import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "../src/contacts";
+import { GO1_FOOT, GO1_GROUND_HALF_EXTENT, go1Joints, go1Model } from "../src/go1";
 import { humanoidModel, parts } from "../src/humanoid";
 import { bones, normalized, radians } from "../src/ragdoll";
 import { BODY_FLOATS, JOINT_FLOATS, type SceneRows } from "../src/scene";
@@ -138,6 +139,73 @@ export function ragdollScene(): StepScene {
 }
 
 /** spawnHumanoid as Box3D definitions: ground, then each part's geoms and hinge groups. */
+export function go1Scene(): StepScene {
+    const model = go1Model();
+    return {
+        world: { gravity: [0, -9.81, 0], timeStep: 1 / 60, subStepCount: 4 },
+        bodies: [
+            { type: "static", position: [0, -1, 0], rotation: [0, 0, 0, 1] },
+            ...model.map((b) => ({
+                type: "dynamic" as const,
+                position: b.position,
+                rotation: b.rotation,
+                massData: {
+                    mass: b.mass,
+                    center: b.center,
+                    inertia: [
+                        b.inertia[0][0],
+                        b.inertia[0][1],
+                        b.inertia[0][2],
+                        b.inertia[1][1],
+                        b.inertia[1][2],
+                        b.inertia[2][2],
+                    ] as [number, number, number, number, number, number],
+                },
+            })),
+        ],
+        shapes: [
+            {
+                body: 0,
+                kind: "box",
+                halfExtents: [GO1_GROUND_HALF_EXTENT, 1, GO1_GROUND_HALF_EXTENT],
+                friction: GO1_FOOT.friction,
+                categoryBits: 1n,
+                maskBits: 2n,
+            },
+            ...model.flatMap((b, i) =>
+                b.foot
+                    ? [
+                          {
+                              body: i + 1,
+                              kind: "sphere" as const,
+                              center: [...GO1_FOOT.center] as [number, number, number],
+                              radius: GO1_FOOT.radius,
+                              friction: GO1_FOOT.friction,
+                              categoryBits: 2n,
+                              maskBits: 1n,
+                          },
+                      ]
+                    : [],
+            ),
+        ],
+        joints: go1Joints(model).map((j) => ({
+            kind: "revolute",
+            bodyA: j.a,
+            bodyB: j.b,
+            localFrameA: { p: j.anchorA, q: j.frameA },
+            localFrameB: { p: j.anchorB, q: j.frameB },
+            enableLimit: true,
+            lowerAngle: j.lower,
+            upperAngle: j.upper,
+            enableSpring: true,
+            hertz: j.hertz,
+            dampingRatio: j.dampingRatio,
+            enableMotor: true,
+            maxMotorTorque: j.maxMotorTorque,
+        })),
+    };
+}
+
 export function humanoidScene(): StepScene {
     const model = humanoidModel();
     const floor = 1n;

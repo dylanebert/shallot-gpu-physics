@@ -13,7 +13,6 @@ import {
     type World,
 } from "@dylanebert/shallot";
 import {
-    getAngularVelocity,
     PhysicsWorldDefinition,
     StandardPhysicsPlugin,
     SyncPhysicsConstraintsSystem,
@@ -324,6 +323,12 @@ export function spawnGo1(world: World, groundHalfExtent = GO1_GROUND_HALF_EXTENT
             enableLimit: 1,
             lowerAngle: joint.lower,
             upperAngle: joint.upper,
+            enableSpring: 1,
+            hertz: joint.hertz,
+            dampingRatio: joint.dampingRatio,
+            enableMotor: 1,
+            maxMotorTorque: joint.maxMotorTorque,
+            motorSpeed: 0,
         });
     }
     return entities;
@@ -333,31 +338,8 @@ export const GO1_GROUND_HALF_EXTENT = 50;
 const dot = (a: readonly number[], b: readonly number[]) => a.reduce((s, x, i) => s + x * b[i], 0);
 const clamp = (x: number, limit: number) => Math.min(limit, Math.max(-limit, x));
 
-/** Axial mobility for the child and parent, ignoring other constraints. */
-function axialMobility(body: ReturnType<typeof go1Model>[number], rotation: Q4, axis: V3) {
-    const localAxis = rotate(conjugate(rotation), axis);
-    return dot(
-        localAxis,
-        invert(body.inertia).map((row) => dot(row, localAxis)),
-    );
-}
-
-function appliedTorque(drive: number, speed: number, mobility: number, loss: number) {
-    // Integrate the isolated axis with constant drive and passive coefficients.
-    // Friction chooses the bounded force that brings this estimate closest to rest.
-    const k = mobility / 60;
-    const decay = Math.exp(-GO1_KD * k);
-    const response = (1 - decay) / GO1_KD;
-    const friction = clamp(drive + (decay * speed) / response, loss);
-    return (response * (drive - friction) + (decay - 1) * speed) / k;
-}
-
-/** Frame-sampled drive with an isolated-axis estimate for damping and friction loss. */
-export function go1Torques(
-    rotations: readonly Q4[],
-    angularVelocities: readonly V3[],
-    targets: ArrayLike<number>,
-): V3[] {
+/** Frame-sampled position drive, held across all four substeps. The joints solve damping and friction loss. */
+export function go1Torques(rotations: readonly Q4[], targets: ArrayLike<number>): V3[] {
     const model = go1Model();
     const torques = model.map(() => [0, 0, 0] as V3);
     for (const [i, joint] of go1Joints(model).entries()) {
@@ -368,16 +350,8 @@ export function go1Torques(
         const qb = qmul(rotations[b], joint.frameB);
         const axis = rotate(qa, [0, 0, 1]);
         const angle = twistAngle(qmul(conjugate(qa), qb)) + model[b].midpoint;
-        const speed = dot(
-            axis,
-            angularVelocities[b].map((v, k) => v - angularVelocities[a][k]),
-        );
         const target = Math.min(hinge.range[1], Math.max(hinge.range[0], targets[i]));
-        const drive = clamp(GO1_KP * (target - angle), hinge.maxForce);
-        const mobility =
-            axialMobility(model[a], rotations[a], axis) +
-            axialMobility(model[b], rotations[b], axis);
-        const torque = appliedTorque(drive, speed, mobility, hinge.frictionLoss);
+        const torque = clamp(GO1_KP * (target - angle), hinge.maxForce);
         for (let k = 0; k < 3; k++) {
             torques[a][k] -= torque * axis[k];
             torques[b][k] += torque * axis[k];
@@ -402,11 +376,7 @@ export function applyGo1Targets(
             t.rotation.w.get(e),
         ],
     );
-    const velocities = dynamic.map((e): V3 => {
-        const v = getAngularVelocity(world, e);
-        return v ? [v.x, v.y, v.z] : [0, 0, 0];
-    });
-    go1Torques(rotations, velocities, targets).forEach(([x, y, z], i) => {
+    go1Torques(rotations, targets).forEach(([x, y, z], i) => {
         applyTorque(world, entities[i + 1], { x, y, z });
     });
 }
@@ -424,11 +394,6 @@ fn quat(a: vec4f,b: vec4f) -> vec4f {
     return vec4f(a.w*b.xyz+b.w*a.xyz+cross(a.xyz,b.xyz),a.w*b.w-dot(a.xyz,b.xyz));
 }
 fn rotate(q: vec4f, v: vec3f) -> vec3f { return v+2.0*cross(q.xyz,cross(q.xyz,v)+q.w*v); }
-fn mobility(o: u32, axis: vec3f) -> f32 {
-    let q = bodies[o+1u];
-    let u = rotate(vec4f(-q.xyz,q.w),axis);
-    return dot(u,mat3x3f(bodies[o+10u].xyz,bodies[o+11u].xyz,bodies[o+12u].xyz)*u);
-}
 @compute @workgroup_size(64) fn applyTargets(@builtin(global_invocation_id) id: vec3u) {
     let world = id.x;
     if world >= arrayLength(&targets)/12u { return; }
@@ -448,14 +413,9 @@ ${joints
         let sign = select(-1.0,1.0,rel.w>=0.0);
         let angle = 2.0*atan2(sign*rel.z,abs(rel.w))+${fl(body.midpoint)};
         let axis = rotate(qa,vec3f(0,0,1));
-        let speed = dot(axis,bodies[b+3u].xyz-bodies[a+3u].xyz);
         let goal = clamp(targets[world*12u+${i}u],${fl(hinge.range[0])},${fl(hinge.range[1])});
         let drive = clamp(${fl(GO1_KP)}*(goal-angle),-${fl(hinge.maxForce)},${fl(hinge.maxForce)});
-        let k = (mobility(a,axis)+mobility(b,axis))/60.0;
-        let decay = exp(-${fl(GO1_KD)}*k);
-        let response = (1.0-decay)/${fl(GO1_KD)};
-        let loss = clamp(drive+decay*speed/response,-${fl(hinge.frictionLoss)},${fl(hinge.frictionLoss)});
-        let t = axis*(response*(drive-loss)+(decay-1.0)*speed)/k;
+        let t = axis*drive;
         torque[${joint.a}] -= t;
         torque[${joint.b}] += t;
     }`;
@@ -471,7 +431,21 @@ export function go1Joints(model = go1Model()) {
         const hinge = body.hinge!;
         // Revolute frames use local +Z as the hinge axis.
         const frameB = hinge.axis[0] ? axisAngle([0, 1, 0], Math.PI / 2) : UP;
+        // Calibrate 0.5 N m s of damping for an aligned hinge. With swing error,
+        // Box3D projects both world inverse inertias onto frame A's world axis,
+        // so the effective coefficient can differ. The soft spring's stiffness
+        // m omega^2 (~1e-5 N m/rad toward the interval midpoint) is negligible.
+        const mobility = (inertia: typeof body.inertia) =>
+            dot(
+                hinge.axis,
+                invert(inertia).map((row) => dot(row, hinge.axis)),
+            );
+        const mass = 1 / (mobility(model[body.parent].inertia) + mobility(body.inertia));
+        const hertz = 0.01;
         return {
+            hertz,
+            dampingRatio: GO1_KD / (2 * mass * (2 * Math.PI * hertz)),
+            maxMotorTorque: hinge.frictionLoss,
             a: body.parent + 1,
             b: i + 2,
             anchorA: body.offset,
@@ -663,8 +637,7 @@ export function go1Rows(groundHalfExtent = GO1_GROUND_HALF_EXTENT): SceneRows {
         joints.set(joint.anchorB, o + 8);
         joints.set(joint.frameA, o + 12);
         joints.set(joint.frameB, o + 16);
-        // Zero hertz disables the spring; a nonzero damping ratio keeps soft() finite.
-        joints.set([0, 1, 0, 1], o + 56);
+        joints.set([joint.hertz, joint.dampingRatio, joint.maxMotorTorque, 1], o + 56);
         joints.set([joint.lower, joint.upper, 0, 0], o + 60);
     });
     const feet = model.flatMap((body, i) => (body.foot ? [i + 1] : []));
