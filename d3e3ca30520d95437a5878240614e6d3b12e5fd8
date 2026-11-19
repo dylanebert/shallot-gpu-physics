@@ -1,0 +1,2 @@
+stage: 4
+finding: tests/cartpole-backend.ts:25 and src/cuda.ts:52-53: the common registry silently skips all CUDA cartpole cases when /dev/nvidia0 is absent, even on a CUDA-capable Linux x64 host or device-filtered container exposing only /dev/nvidia1. The unfiltered suite can then pass on WebGPU alone; the recorded missing-addon negative test covers only hosts where /dev/nvidia0 already exists.
