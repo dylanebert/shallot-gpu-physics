@@ -22,7 +22,8 @@
         "bun": ">=1.4.3"
     },
     "exports": {
-        ".": "./src/index.ts"
+        ".": "./src/index.ts",
+        "./cuda": "./src/cuda.ts"
     },
     "files": [
         "LICENSE-BOX3D",
@@ -30,6 +31,7 @@
         "!src/**/*.test.ts"
     ],
     "scripts": {
+        "build": "bun scripts/build.ts",
         "lint": "biome check",
         "test": "bun test",
         "qualify-oracle": "bun tests/qualify.ts",
@@ -43,6 +45,7 @@
         "@dylanebert/shallot": "0.10.3",
         "@types/bun": "^1.4.3",
         "box3d-oracle": "github:dylanebert/box3d-oracle#90ebe1ebdaa48a52bf28f66373acc5bf49782e8f",
+        "node-api-headers": "1.9.0",
         "webgpu": "^0.6.2"
     }
 }
