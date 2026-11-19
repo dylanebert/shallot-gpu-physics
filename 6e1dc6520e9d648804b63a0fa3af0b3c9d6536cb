@@ -1,2 +1,2 @@
 stage: 2
-finding: Go1's native test no longer enforces a finite bound on continuous stage parity; the stochastic whole-step hold cannot replace it. Keep 1e-3 for deltas and a hard cross-host ceiling for scaled velocities and joint impulses (5e-3 fits recorded clean traces; validate with a transient stage probe). The spring's 0.5 coefficient is nominal for aligned frames, not exact for Box3D's prepared axial mass off the hinge manifold; qualify that approximation. Make the stand's knee measurement independent of the production joint frames and independently check target and force saturation.
+clean
