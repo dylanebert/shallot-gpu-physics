@@ -14,6 +14,12 @@ bun run test
 - Box3D-derived code retains its attribution and `LICENSE-BOX3D`.
 - `bun run bench` measures throughput; it is not a test. A measurement's method and result belong in the commit that records it.
 
+## The CUDA step
+
+- `native/` holds only per-world, per-step compute: the soft-step stages, Go1's drive and subset reset, and the device snapshot and world comparison the tests use. Scenes, models, parameters, row layouts and everything that reads results stay in TypeScript. Plain data crosses: typed-array rows in the WGSL port's layouts going in, device buffers between kernels, rows coming out. No scene literal lives in `native/`, and no CUDA source is generated from TypeScript.
+- `bun run build` compiles `native/` against the CUDA redistributables pinned in `cuda.json` into `build/step.node` (`-fmad=true`) and `build/step-nofmad.node`, which `SHALLOT_CUDA_NOFMAD=1` selects. The build and the CUDA tests need linux-x86_64 and an NVIDIA device; without one the CUDA backend's tests skip by name, and on a host with one a missing build fails them.
+- Go1's device tests run on every backend in `tests/go1-backend.ts`. Add a backend there, not in a test, so the same assertions hold each one.
+
 ## The step oracle
 
 - Three tiers. `bun run test` draws no randomly rounded runs (native chains, stage checks, sentinels, smoke) and runs on any host within 2 minutes. `bun run qualify-oracle --short`, the loop's check, holds cartpole, ragdoll, humanoid and Go1 over short schedules with every probe within 2 minutes. `bun run qualify-oracle` holds their full schedules within 55 minutes, once per candidate that changes the port, the oracle or the statistics. Record its printed JSON in that commit. Go1's native stage test reports velocity and joint impulse errors above the 1e-3 scaled bound and fails above 1e-2 as a gross-error guard, not a spread claim. Delta errors keep their hard 1e-3 bound. Box3D's velocity integration amplified input float spread about 29× at the calf's 430 rad/s long-axis spin. The Go1 `qualify-oracle` hold judges continuous quantities over whole steps under the box3d-oracle README's contract; it does not score intermediate stage snapshots. The native test still requires exact discrete and shared-row agreement, schedule reach, and the final pose bounds.
