@@ -5,7 +5,8 @@ import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
 import { applyGo1Targets, GO1_HOME, Go1Batch, Go1Plugin, go1Model, spawnGo1 } from "../src";
 import { go1Rows, go1Torques } from "../src/go1";
 import { conjugate, qmul, rotate } from "../src/humanoid";
-import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
+import { BODY_FLOATS, JOINT_FLOATS, readPose } from "../src/scene";
+import { GO1_BACKENDS } from "./go1-backend";
 
 async function checkPositionDrive(device: GPUDevice, batch: Go1Batch) {
     // Playground d59156e0: go1/joystick.py default_config sets Kp=35 and Kd=.5;
@@ -144,29 +145,29 @@ test("one spawned Go1 installs MJCF mass and armature and agrees with the port",
     }
 }, 60_000);
 
-test("Go1 stands for 60 frames at the home targets", async () => {
-    const app = await openGpuApp({
-        defaults: false,
-        plugins: [{ name: "Go1 stand test", gpu: {} }],
-    });
-    const batch = new Go1Batch(app.world.gpu.device, 1);
-    try {
-        for (let step = 0; step < 60; step++) {
-            batch.step();
-            const poses = await batch.poses();
-            expect(poses[1].position[1]).toBeGreaterThan(0.24);
-            for (const i of [4, 7, 10, 13]) {
-                // MJCF thigh-to-calf rotation about local +Y, with no rest-frame offset.
-                // Playground d59156e0 at sim_dt=1/240 settles near -1.93/-2.00 rad.
-                const relative = qmul(conjugate(poses[i - 1].rotation), poses[i].rotation);
-                const sign = relative[3] < 0 ? -1 : 1;
-                const angle = 2 * Math.atan2(sign * relative[1], Math.abs(relative[3]));
-                expect(angle).toBeGreaterThanOrEqual(-2.15);
-                expect(angle).toBeLessThanOrEqual(-1.75);
+for (const backend of GO1_BACKENDS) {
+    test(`${backend.name}: Go1 stands for 60 frames at the home targets`, async () => {
+        const batch = await backend.open(1);
+        try {
+            for (let step = 0; step < 60; step++) {
+                batch.step();
+                const bodies = new Float32Array((await batch.rows()).bodies.buffer);
+                const poses = Array.from({ length: bodies.length / BODY_FLOATS }, (_, i) =>
+                    readPose(bodies, i * BODY_FLOATS),
+                );
+                expect(poses[1].position[1]).toBeGreaterThan(0.24);
+                for (const i of [4, 7, 10, 13]) {
+                    // MJCF thigh-to-calf rotation about local +Y, with no rest-frame offset.
+                    // Playground d59156e0 at sim_dt=1/240 settles near -1.93/-2.00 rad.
+                    const relative = qmul(conjugate(poses[i - 1].rotation), poses[i].rotation);
+                    const sign = relative[3] < 0 ? -1 : 1;
+                    const angle = 2 * Math.atan2(sign * relative[1], Math.abs(relative[3]));
+                    expect(angle).toBeGreaterThanOrEqual(-2.15);
+                    expect(angle).toBeLessThanOrEqual(-1.75);
+                }
             }
+        } finally {
+            batch.dispose();
         }
-    } finally {
-        batch.dispose();
-        app.dispose();
-    }
-}, 3000);
+    }, 3000);
+}

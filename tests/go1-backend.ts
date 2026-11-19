@@ -1,8 +1,115 @@
-import { type BatchRows, Go1Batch } from "../src";
+import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
+import { type BatchRows, Go1Batch, type StageStop } from "../src";
 import { CONTACT_FLOATS } from "../src/contacts";
 import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
 
-export class StageGo1Batch extends Go1Batch {
+export interface Go1Backend {
+    readonly name: string;
+    readonly worldCount: number;
+    /** Adapter metadata for the oracle log. */
+    readonly adapter: unknown;
+    /** Twelve target angles in radians per world, in world order. */
+    setTargets(targets: Float32Array): void;
+    applyTargets(): void;
+    /** Apply targets, then advance the solver. */
+    step(stop?: StageStop): void;
+    rows(): Promise<BatchRows>;
+    writeJoints(wordOffset: number, data: Float32Array): void;
+    /** Snapshot bodies, joints, contacts and broad-phase rows on device. */
+    capture(): void;
+    restore(): void;
+    /** Return world zero's rows after checking all worlds match with normalized body IDs. */
+    shared(step: number, stage: string): Promise<BatchRows>;
+    reset(mask: Uint32Array, states: Float32Array): void;
+    validationError(): Promise<string | undefined>;
+    dispose(): void;
+}
+
+export const GO1_BACKENDS: { name: string; open(worlds: number): Promise<Go1Backend> }[] = [
+    { name: "webgpu", open: openWebGpu },
+];
+
+async function openWebGpu(worldCount: number): Promise<Go1Backend> {
+    const app = await openGpuApp({ defaults: false, plugins: [{ name: "Go1 backend", gpu: {} }] });
+    const { device, adapter } = app.world.gpu;
+    device.pushErrorScope("validation");
+    let scopeOpen = true;
+    try {
+        const batch = new StageGo1Batch(device, worldCount);
+        let shared: ReturnType<typeof sharedRows> | undefined;
+        const snapshots = () => (shared ??= sharedRows(device, batch));
+        let pending: GPUCommandEncoder | undefined;
+        const encode = () => (pending ??= device.createCommandEncoder());
+        const takeEncoder = () => {
+            const encoder = encode();
+            pending = undefined;
+            return encoder;
+        };
+        const flush = () => {
+            if (pending) device.queue.submit([takeEncoder().finish()]);
+        };
+        async function validationError() {
+            if (!scopeOpen) return;
+            scopeOpen = false;
+            return (await device.popErrorScope())?.message;
+        }
+        return {
+            name: "webgpu",
+            worldCount,
+            adapter,
+            setTargets(targets) {
+                flush();
+                device.queue.writeBuffer(batch.targets, 0, targets);
+            },
+            applyTargets() {
+                batch.encodeTargets(encode());
+            },
+            step(stop) {
+                // A stage read submits restore, step and comparison together.
+                const restoring = pending !== undefined;
+                batch.encode(encode(), undefined, stop);
+                if (!restoring) flush();
+            },
+            rows() {
+                flush();
+                return batch.rows();
+            },
+            writeJoints(wordOffset, data) {
+                flush();
+                device.queue.writeBuffer(batch.joints, wordOffset * 4, data);
+            },
+            capture() {
+                snapshots().capture(encode());
+            },
+            restore() {
+                snapshots().restore(encode());
+            },
+            shared(step, stage) {
+                return snapshots().read(takeEncoder(), step, stage);
+            },
+            reset(mask, states) {
+                flush();
+                device.queue.writeBuffer(batch.resetMask, 0, mask);
+                device.queue.writeBuffer(batch.resetStates, 0, states);
+                batch.encodeReset(encode());
+                flush();
+            },
+            validationError,
+            dispose() {
+                void validationError();
+                shared?.dispose();
+                batch.dispose();
+                app.dispose();
+            },
+        };
+    } catch (error) {
+        void device.popErrorScope();
+        app.dispose();
+        throw error;
+    }
+}
+
+class StageGo1Batch extends Go1Batch {
     get stateBuffers() {
         return [this.bodies, this.joints, this.contacts, this.broad];
     }
@@ -10,7 +117,7 @@ export class StageGo1Batch extends Go1Batch {
 
 /** Snapshot on device and check every word against world zero, normalizing global
  * body IDs. Only the first world and the mismatch mask need readback. */
-export function sharedRows(device: GPUDevice, batch: StageGo1Batch) {
+function sharedRows(device: GPUDevice, batch: StageGo1Batch) {
     const rows = batch.stateBuffers;
     const snapshots = rows.map(({ size }) =>
         device.createBuffer({ size, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST }),

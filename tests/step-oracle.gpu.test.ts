@@ -14,10 +14,11 @@ import {
 import { ACTION_COUNT, type BatchRows, CartpoleBatch, HumanoidBatch, RagdollBatch } from "../src";
 import { PhysicsBatch } from "../src/batch";
 import { cartpoleRows } from "../src/cartpole";
-import { Go1Batch, go1Rows } from "../src/go1";
+import { go1Rows } from "../src/go1";
 import { humanoidRows } from "../src/humanoid";
 import { ragdollRows } from "../src/ragdoll";
 import { BODY_FLOATS, JOINT_FLOATS, type SceneRows } from "../src/scene";
+import { GO1_BACKENDS, type Go1Backend } from "./go1-backend";
 import { GO1_STEPS, go1Target } from "./go1-schedule";
 import {
     HUMANOID_REACHED,
@@ -159,7 +160,7 @@ const nativeSteps = new NativeReuse();
 async function hold(
     rows: SceneRows,
     scene: StepScene,
-    batch: PhysicsBatch,
+    batch: Pick<PhysicsBatch, "rows" | "step">,
     steps: number,
     force: (step: number, world: number) => number,
     /** For tests that perturb the port's rows after a step, before they are held. */
@@ -601,18 +602,15 @@ stochastic(
 // The solver-stage API returns snapshots, but the pinned oracle's spread only
 // scores whole-step quantities. Report the whole steps containing crossings.
 const go1CrossingFrames = new Set([51, 222, 291]);
-async function holdGo1(steps: number, perturbSpring = false) {
-    const { app, device: gpu } = await device();
-    const batch = new Go1Batch(gpu, WORLDS);
+async function holdGo1(batch: Go1Backend, steps: number, perturbSpring = false) {
     const rows = go1Rows();
     const crossings: { frame: number; count?: number; ratio?: number; discrete?: string }[] = [];
     try {
         if (perturbSpring) {
             const dampingLane = 2 * JOINT_FLOATS + 57;
             for (let w = 0; w < WORLDS; w++)
-                gpu.queue.writeBuffer(
-                    batch.joints,
-                    4 * (w * rows.joints.length + dampingLane),
+                batch.writeJoints(
+                    w * rows.joints.length + dampingLane,
                     Float32Array.of(0.02 * rows.joints[dampingLane]),
                 );
         }
@@ -624,16 +622,12 @@ async function holdGo1(steps: number, perturbSpring = false) {
             () => 0,
             undefined,
             (step) => {
-                gpu.queue.writeBuffer(
-                    batch.targets,
-                    0,
+                batch.setTargets(
                     Float32Array.from({ length: WORLDS * rows.jointCount }, (_, i) =>
                         go1Target(step - 1, i % rows.jointCount),
                     ),
                 );
-                const encoder = gpu.createCommandEncoder();
-                batch.encodeTargets(encoder);
-                gpu.queue.submit([encoder.finish()]);
+                batch.applyTargets();
             },
             undefined,
             LOCALIZED && !perturbSpring,
@@ -661,23 +655,26 @@ async function holdGo1(steps: number, perturbSpring = false) {
                           worlds: WORLDS,
                           ...summary(held),
                           crossings,
-                          adapter: app.world.gpu.adapter,
+                          adapter: batch.adapter,
                       },
             ),
         );
         expect(held.consistent).toBe(!perturbSpring);
     } finally {
         batch.dispose();
-        app.dispose();
     }
 }
 
-stochastic("Go1: whole steps of the shared-input stage schedule match upstream", () =>
-    holdGo1(schedule(24, GO1_STEPS)),
-);
-stochastic("Go1: reducing FR knee spring damping fails the consistency test", () =>
-    holdGo1(24, true),
-);
+for (const backend of GO1_BACKENDS) {
+    stochastic(
+        `${backend.name}: Go1: whole steps of the shared-input stage schedule match upstream`,
+        async () => holdGo1(await backend.open(WORLDS), schedule(24, GO1_STEPS)),
+    );
+    stochastic(
+        `${backend.name}: Go1: reducing FR knee spring damping fails the consistency test`,
+        async () => holdGo1(await backend.open(WORLDS), 24, true),
+    );
+}
 
 // The expected-error test: each perturbed port stage, and a gross readback error where a world may be
 // excluded, must fail the scene's consistency test over its schedule, its count above the threshold
