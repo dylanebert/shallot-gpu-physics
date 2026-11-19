@@ -146,28 +146,32 @@ test("one spawned Go1 installs MJCF mass and armature and agrees with the port",
 }, 60_000);
 
 for (const backend of GO1_BACKENDS) {
-    test(`${backend.name}: Go1 stands for 60 frames at the home targets`, async () => {
-        const batch = await backend.open(1);
-        try {
-            for (let step = 0; step < 60; step++) {
-                batch.step();
-                const bodies = new Float32Array((await batch.rows()).bodies.buffer);
-                const poses = Array.from({ length: bodies.length / BODY_FLOATS }, (_, i) =>
-                    readPose(bodies, i * BODY_FLOATS),
-                );
-                expect(poses[1].position[1]).toBeGreaterThan(0.24);
-                for (const i of [4, 7, 10, 13]) {
-                    // MJCF thigh-to-calf rotation about local +Y, with no rest-frame offset.
-                    // Playground d59156e0 at sim_dt=1/240 settles near -1.93/-2.00 rad.
-                    const relative = qmul(conjugate(poses[i - 1].rotation), poses[i].rotation);
-                    const sign = relative[3] < 0 ? -1 : 1;
-                    const angle = 2 * Math.atan2(sign * relative[1], Math.abs(relative[3]));
-                    expect(angle).toBeGreaterThanOrEqual(-2.15);
-                    expect(angle).toBeLessThanOrEqual(-1.75);
+    test.skipIf(backend.skip ?? false)(
+        `${backend.name}: Go1 stands for 60 frames at the home targets`,
+        async () => {
+            const batch = await backend.open(1);
+            try {
+                for (let step = 0; step < 60; step++) {
+                    batch.step();
+                    const bodies = new Float32Array((await batch.rows()).bodies.buffer);
+                    const poses = Array.from({ length: bodies.length / BODY_FLOATS }, (_, i) =>
+                        readPose(bodies, i * BODY_FLOATS),
+                    );
+                    expect(poses[1].position[1]).toBeGreaterThan(0.24);
+                    for (const i of [4, 7, 10, 13]) {
+                        // MJCF thigh-to-calf rotation about local +Y, with no rest-frame offset.
+                        // Playground d59156e0 at sim_dt=1/240 settles near -1.93/-2.00 rad.
+                        const relative = qmul(conjugate(poses[i - 1].rotation), poses[i].rotation);
+                        const sign = relative[3] < 0 ? -1 : 1;
+                        const angle = 2 * Math.atan2(sign * relative[1], Math.abs(relative[3]));
+                        expect(angle).toBeGreaterThanOrEqual(-2.15);
+                        expect(angle).toBeLessThanOrEqual(-1.75);
+                    }
                 }
+            } finally {
+                batch.dispose();
             }
-        } finally {
-            batch.dispose();
-        }
-    }, 3000);
+        },
+        3000,
+    );
 }

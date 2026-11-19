@@ -666,11 +666,12 @@ async function holdGo1(batch: Go1Backend, steps: number, perturbSpring = false) 
 }
 
 for (const backend of GO1_BACKENDS) {
-    stochastic(
+    const hold = backend.skip ? test.concurrent.skip : stochastic;
+    hold(
         `${backend.name}: Go1: whole steps of the shared-input stage schedule match upstream`,
         async () => holdGo1(await backend.open(WORLDS), schedule(24, GO1_STEPS)),
     );
-    stochastic(
+    hold(
         `${backend.name}: Go1: reducing FR knee spring damping fails the consistency test`,
         async () => holdGo1(await backend.open(WORLDS), 24, true),
     );

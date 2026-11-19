@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { test as bunTest, expect } from "bun:test";
 import { GO1_HOME, go1Model } from "../src";
 import { BODY_FLOATS } from "../src/scene";
 import { GO1_BACKENDS } from "./go1-backend";
@@ -6,6 +6,7 @@ import { GO1_BACKENDS } from "./go1-backend";
 const count = 8192;
 
 for (const backend of GO1_BACKENDS) {
+    const test = bunTest.skipIf(backend.skip ?? false);
     test(`${backend.name}: Go1 reset: 4096 worlds take per-world state; 4096 remain bit-equal to an unreset run`, async () => {
         const batch = await backend.open(count);
         const unreset = await backend.open(count);

@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { type BatchRows, initialBroad, type StageStop } from "./batch";
 import { broadStride } from "./broadphase";
-import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "./contacts";
+import { CONTACT_FLOATS, SHAPE_FLOATS } from "./contacts";
 import { GO1_HOME, GO1_KP, go1Joints, go1Model, go1Rows } from "./go1";
 import { BODY_FLOATS, JOINT_FLOATS } from "./scene";
 
@@ -17,8 +17,16 @@ interface Addon {
         contactRows: Uint32Array,
         broadRows: Uint32Array,
         drive: Float32Array,
+        shapes: Float32Array,
+        colors: Uint32Array,
+        order: Uint32Array,
+        offsets: Uint32Array,
     ): object;
-    command(handle: object, op: number, data?: number | Float32Array, out?: Uint32Array): void;
+    command(
+        handle: object,
+        op: number,
+        ...args: (number | Float32Array | Uint32Array)[]
+    ): number | undefined;
 }
 
 /** CUDA Go1 is supported on Linux x64 hosts with an NVIDIA device. */
@@ -58,6 +66,8 @@ export class CudaGo1Batch {
     readonly #sizes: number[];
 
     constructor(readonly worldCount: number) {
+        if (!Number.isSafeInteger(worldCount) || worldCount < 1 || worldCount > 0xffff)
+            throw new Error("Invalid CUDA world count");
         const scene = go1Rows();
         const model = go1Model();
         const joints = go1Joints(model);
@@ -76,15 +86,9 @@ export class CudaGo1Batch {
             }),
         );
         const jointRows = words(scene.joints);
-        for (let i = 0; i < jointRows.length; i += JOINT_FLOATS)
-            if (jointRows[i + 2] !== 1) throw new Error("CUDA Go1 only supports revolute joints");
-        const shapes = words(scene.shapes);
-        for (let i = 0; i < shapes.length; i += SHAPE_FLOATS)
-            if (shapes[i + 1] !== SHAPE_KIND.box && shapes[i + 1] !== SHAPE_KIND.sphere)
-                throw new Error("CUDA Go1 only supports box and sphere shapes");
         const broad = initialBroad(
             scene,
-            broadStride(shapes.length / SHAPE_FLOATS, scene.contacts.length / CONTACT_FLOATS),
+            broadStride(scene.shapes.length / SHAPE_FLOATS, scene.contacts.length / CONTACT_FLOATS),
         );
         this.#sizes = [
             scene.bodyCount * BODY_FLOATS,
@@ -92,6 +96,15 @@ export class CudaGo1Batch {
             scene.contacts.length,
             broad.length,
         ];
+        const order = new Uint32Array(scene.jointCount);
+        const offsets = new Uint32Array(24);
+        let count = 0;
+        for (let color = 0; color < 23; color++) {
+            offsets[color] = count;
+            for (let j = 0; j < scene.jointCount; j++)
+                if (jointRows[j * JOINT_FLOATS + 3] === color) order[count++] = j;
+        }
+        offsets[23] = count;
         this.#addon = loadCudaStep();
         this.#handle = this.#addon.create(
             worldCount,
@@ -103,6 +116,10 @@ export class CudaGo1Batch {
             replicate(scene.contacts, worldCount, CONTACT_FLOATS, scene.bodyCount),
             replicate(broad, worldCount),
             drive,
+            scene.shapes,
+            Uint32Array.from(scene.colors),
+            order,
+            offsets,
         );
         this.setTargets(
             Float32Array.from(
@@ -117,10 +134,21 @@ export class CudaGo1Batch {
     applyTargets() {
         this.#addon.command(this.#handle, 1);
     }
-    step(stop: StageStop) {
-        if (stop.substep !== 0 || stop.stage !== "velocities" || stop.color !== undefined)
-            throw new Error("Only the 0/velocities stop is implemented");
-        this.#addon.command(this.#handle, 2);
+    step(stop?: StageStop) {
+        if (!stop) this.#addon.command(this.#handle, 2);
+        else {
+            if (stop.color !== undefined)
+                throw new Error("CUDA stage stops do not support a color");
+            const stage = ["velocities", "warm", "solve", "positions", "relax"].indexOf(stop.stage);
+            if (
+                !Number.isInteger(stop.substep) ||
+                stop.substep < 0 ||
+                stop.substep > 3 ||
+                stage < 0
+            )
+                throw new Error("Invalid CUDA stage stop");
+            this.#addon.command(this.#handle, 2, stop.substep, stage);
+        }
     }
     capture() {
         this.#addon.command(this.#handle, 3);
@@ -135,5 +163,29 @@ export class CudaGo1Batch {
             return out;
         });
         return { bodies, joints, contacts, broad };
+    }
+    shared(step: number, stage: string): BatchRows {
+        const mask = this.#addon.command(this.#handle, 8);
+        if (mask)
+            throw new Error(
+                `step ${step} ${stage}: worlds differ in row mask 0x${mask.toString(16)}`,
+            );
+        return this.rows(1);
+    }
+    reset(mask: Uint32Array, states: Float32Array) {
+        this.#addon.command(this.#handle, 7, mask, states);
+    }
+    writeJoints(offset: number, data: Float32Array) {
+        this.#addon.command(this.#handle, 10, offset, data);
+    }
+    validationError(): string | undefined {
+        try {
+            this.#addon.command(this.#handle, 6);
+        } catch (error) {
+            return error instanceof Error ? error.message : String(error);
+        }
+    }
+    dispose() {
+        this.#addon.command(this.#handle, 9);
     }
 }

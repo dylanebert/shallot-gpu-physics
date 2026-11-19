@@ -1,6 +1,7 @@
 import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
 import { type BatchRows, Go1Batch, type StageStop } from "../src";
 import { CONTACT_FLOATS } from "../src/contacts";
+import { CudaGo1Batch, cudaAvailable } from "../src/cuda";
 import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
 
 export interface Go1Backend {
@@ -25,9 +26,36 @@ export interface Go1Backend {
     dispose(): void;
 }
 
-export const GO1_BACKENDS: { name: string; open(worlds: number): Promise<Go1Backend> }[] = [
+export const GO1_BACKENDS: {
+    name: string;
+    skip?: boolean;
+    open(worlds: number): Promise<Go1Backend>;
+}[] = [
     { name: "webgpu", open: openWebGpu },
+    // Keep CUDA skips visible by name only on hosts without Linux x64 and /dev/nvidia0.
+    // A missing addon on a supported host is a test failure, not a skip.
+    { name: "cuda", skip: !cudaAvailable(), open: openCuda },
 ];
+
+async function openCuda(worldCount: number): Promise<Go1Backend> {
+    const batch = new CudaGo1Batch(worldCount);
+    return {
+        name: "cuda",
+        worldCount,
+        adapter: { backend: "cuda", fmad: process.env.SHALLOT_CUDA_NOFMAD !== "1" },
+        setTargets: batch.setTargets.bind(batch),
+        applyTargets: batch.applyTargets.bind(batch),
+        step: batch.step.bind(batch),
+        rows: async () => batch.rows(),
+        writeJoints: batch.writeJoints.bind(batch),
+        capture: batch.capture.bind(batch),
+        restore: batch.restore.bind(batch),
+        shared: async (step, stage) => batch.shared(step, stage),
+        reset: batch.reset.bind(batch),
+        validationError: async () => batch.validationError(),
+        dispose: batch.dispose.bind(batch),
+    };
+}
 
 async function openWebGpu(worldCount: number): Promise<Go1Backend> {
     const app = await openGpuApp({ defaults: false, plugins: [{ name: "Go1 backend", gpu: {} }] });

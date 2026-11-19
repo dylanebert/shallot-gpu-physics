@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { test as bunTest, expect } from "bun:test";
 import { SOLVER_STAGES, type SolverStage } from "box3d-oracle/bin/step.ts";
 import { go1Joints, go1Model, go1Rows, go1Torques } from "../src/go1";
 import { conjugate, qmul, rotate, twistAngle } from "../src/humanoid";
@@ -25,6 +25,7 @@ const stops = Array.from({ length: 4 }, (_, substep) =>
 // qualify-oracle hold judges whole steps, not snapshots. At the calf's ~430 rad/s
 // long-axis spin, Box3D velocity integration amplified input spread ~29x.
 for (const backend of GO1_BACKENDS) {
+    const test = bunTest.skipIf(backend.skip ?? false);
     for (const count of [1, 8192]) {
         test(`${backend.name}: ${count} Go1: Box3D stages from the same rows`, async () => {
             const batch = await backend.open(count);

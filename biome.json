@@ -5,6 +5,7 @@
             "src/**/*.ts",
             "tests/**/*.ts",
             "bench/**/*.ts",
+            "scripts/**/*.ts",
             "examples/**/*.ts",
             "!tests/fixtures",
             "!examples/**/dist"

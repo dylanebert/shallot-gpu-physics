@@ -1,9 +1,10 @@
-import { expect, test } from "bun:test";
+import { test as bunTest, expect } from "bun:test";
 import { GO1_HOME } from "../src";
 import { BODY_FLOATS } from "../src/scene";
 import { GO1_BACKENDS } from "./go1-backend";
 
 for (const backend of GO1_BACKENDS) {
+    const test = bunTest.skipIf(backend.skip ?? false);
     test(`${backend.name}: Go1 bounds body angular speed under batched sinusoidal targets`, async () => {
         const worlds = 8192;
         const batch = await backend.open(worlds);
