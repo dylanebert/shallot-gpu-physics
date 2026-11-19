@@ -33,7 +33,7 @@ export const GO1_BACKENDS: {
     open(worlds: number): Promise<Go1Backend>;
 }[] = [
     { name: "webgpu", open: openWebGpu },
-    // Keep CUDA skips visible by name only on hosts without Linux x64 and /dev/nvidia0.
+    // Skip CUDA by name only outside Linux x64 or without NVIDIA device nodes.
     // A missing addon on a supported host is a test failure, not a skip.
     { name: "cuda", skip: !cudaAvailable(), open: openCuda },
 ];

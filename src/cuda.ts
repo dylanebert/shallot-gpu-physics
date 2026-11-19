@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { type BatchRows, initialBroad, type StageStop } from "./batch";
 import { broadStride } from "./broadphase";
@@ -50,11 +50,15 @@ interface Addon {
 
 /** CUDA is supported on Linux x64 hosts with an NVIDIA device. */
 export function cudaAvailable(): boolean {
-    return process.platform === "linux" && process.arch === "x64" && existsSync("/dev/nvidia0");
+    return (
+        process.platform === "linux" &&
+        process.arch === "x64" &&
+        readdirSync("/dev").some((name) => /^nvidia(?:ctl|[0-9]+)$/.test(name))
+    );
 }
 
 function loadCudaStep(): Addon {
-    if (!cudaAvailable()) throw new Error("CUDA requires Linux x64 and /dev/nvidia0");
+    if (!cudaAvailable()) throw new Error("CUDA requires Linux x64 and an NVIDIA device node");
     const filename = process.env.SHALLOT_CUDA_NOFMAD === "1" ? "step-nofmad.node" : "step.node";
     const path = new URL(`../build/${filename}`, import.meta.url);
     if (!existsSync(path)) throw new Error(`Missing build/${filename}; run bun run build`);
