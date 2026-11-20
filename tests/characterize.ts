@@ -4,9 +4,9 @@
 // their thresholds, and (c) the port and upstream compared after every stage of the step, body 12's
 // angular velocity and every body's, and, at the first stage they part, upstream's stage fed the
 // port's bodies before it. Needs the GPU, the native lane and a Verificarlo build (VERIFICARLO_PREFIX).
-import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
 import { familyQuantile, type StageBody, type StepState } from "box3d-oracle/bin/step.ts";
-import { ACTION_COUNT, HumanoidBatch } from "../src";
+import { ACTION_COUNT } from "../src";
+import { CudaHumanoidBatch } from "../src/cuda";
 import { humanoidRows } from "../src/humanoid";
 import { BODY_FLOATS } from "../src/scene";
 import {
@@ -30,27 +30,21 @@ const actions = (step: number, world: number) =>
     Float32Array.from({ length: ACTION_COUNT }, (_, m) =>
         (Math.floor((step - 1) / 20) + (world % 2 === 0 ? 0 : 3 + m)) % 2 === 0 ? 1 : -1,
     );
-const app = await openGpuApp({ defaults: false, plugins: [{ name: "characterize", gpu: {} }] });
-const gpu = app.world.gpu.device;
 const oracle = await openStepOracle(BOX3D_SHA, scene);
 
 /** A fresh batch stepped up to `last`, the native lane carrying world 0's next state's caches; the
  * rows and states before step `last`, which is not yet stepped. */
 async function runTo(last: number) {
-    const batch = new HumanoidBatch(gpu, WORLDS);
+    const batch = new CudaHumanoidBatch(WORLDS);
     let previous = Array.from({ length: WORLDS }, () => oracle.initial);
     for (let step = 1; ; step++) {
-        gpu.queue.writeBuffer(
-            batch.actions,
-            0,
+        batch.setActions(
             Float32Array.from(
                 { length: WORLDS * ACTION_COUNT },
                 (_, i) => actions(step, Math.floor(i / ACTION_COUNT))[i % ACTION_COUNT],
             ),
         );
-        const encoder = gpu.createCommandEncoder();
-        batch.encodeActions(encoder);
-        gpu.queue.submit([encoder.finish()]);
+        batch.applyActions();
         const before = await batch.rows();
         const states = Array.from({ length: WORLDS }, (_, w) =>
             portState(rows, before, w, 0, previous[w]),
@@ -109,9 +103,7 @@ for (const step of targets) {
     for (let substep = 0; substep < 4; substep++)
         for (const stage of STAGES) {
             const replay = await runTo(step);
-            const encoder = gpu.createCommandEncoder();
-            replay.batch.encode(encoder, undefined, { substep, stage });
-            gpu.queue.submit([encoder.finish()]);
+            replay.batch.step({ substep, stage });
             const bodies = new Float32Array((await replay.batch.rows()).bodies.buffer);
             const upper = (await oracle.step({ ...state, stop: { substep, stage } })).stage!;
             const at = (i: number) => bodies.subarray(i * BODY_FLOATS, (i + 1) * BODY_FLOATS);
@@ -211,5 +203,4 @@ for (const step of targets) {
     batch.dispose();
 }
 oracle.close();
-app.dispose();
 process.exit(0);

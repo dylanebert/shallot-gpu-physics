@@ -1,6 +1,6 @@
 // Specialized from Box3D distance.c and convex_manifold.c at 3362633.
 // Copyright (c) 2026 Erin Catto. MIT: ../LICENSE-BOX3D.
-// Separate rounded operations preserve the WGSL fences in both fmad variants.
+// Round operations separately so contraction cannot change simplex decisions.
 __device__ V roundedAdd(V a, V b) {
     return {__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z)};
 }

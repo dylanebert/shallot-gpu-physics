@@ -249,7 +249,6 @@ const LOCK_SLACK = 1;
 const GROUND_HALF_EXTENT = 100;
 
 const deg = Math.PI / 180;
-const f = Math.fround;
 const add = (a: readonly number[], b: readonly number[]): V3 => [
     a[0] + b[0],
     a[1] + b[1],
@@ -941,63 +940,6 @@ export function motorGroups(): number[][] {
     );
 }
 
-/** WGSL that writes each world's motor torques into its body rows from its actions. */
-export function humanoidActionShader(): string {
-    const model = humanoidModel();
-    const bodyCount = model.bodies.length;
-    const v = (a: readonly number[]) => `vec3f(${a.map((x) => f(x).toPrecision(9)).join(",")})`;
-    // Fixed axes first; an axis between two hinges is normal to both.
-    const lines = model.motors
-        .map((m, k) => [m, k] as const)
-        .sort(([a], [b]) => Number(a.frame === "between") - Number(b.frame === "between"))
-        .map(([m, k]) => {
-            const axis =
-                m.frame === "between"
-                    ? `${m.sign.toFixed(1)}*normalize(cross(axis${m.first},axis${m.last}))`
-                    : `rotate(q${m.frame === "a" ? m.a : m.b},${v(m.axis)})`;
-            return `    let axis${k} = ${axis};`;
-        });
-    // Per hinge group in part order, as humanoidTorques sums them: Σ τ_k d_k over the dual basis.
-    const tau = (m: number) =>
-        `${f(model.motors[m].gear).toFixed(1)}*clamp(actions[w*${ACTION_COUNT}u+${m}u],-1.0,1.0)`;
-    const sums = motorGroups().map((group, g) => {
-        const { a, b } = model.motors[group[0]];
-        const lines =
-            group.length === 1
-                ? [`    let t${g} = ${tau(group[0])}*axis${group[0]};`]
-                : [
-                      `    let c${g} = array<vec3f,3>(axis${group[0]},axis${group[1]},${group.length === 3 ? `axis${group[2]}` : `normalize(cross(axis${group[0]},axis${group[1]}))`});`,
-                      `    let d${g} = dot(c${g}[0],cross(c${g}[1],c${g}[2]));`,
-                      `    let t${g} = (${group
-                          .map(
-                              (m, k) =>
-                                  `${tau(m)}*cross(c${g}[${(k + 1) % 3}],c${g}[${(k + 2) % 3}])`,
-                          )
-                          .join("+")})/d${g};`,
-                  ];
-        return [...lines, `    t[${b}] += t${g}; t[${a}] -= t${g};`].join("\n");
-    });
-    const stride = BODY_FLOATS / 4;
-    return /* wgsl */ `
-@group(0) @binding(0) var<storage, read_write> bodies: array<vec4f>;
-@group(0) @binding(1) var<storage, read> actions: array<f32>;
-fn quat(a: vec4f, b: vec4f) -> vec4f {
-    return vec4f(a.w*b.xyz + b.w*a.xyz + cross(a.xyz,b.xyz), a.w*b.w-dot(a.xyz,b.xyz));
-}
-fn rotate(q: vec4f, v: vec3f) -> vec3f { return v + 2.0*cross(q.xyz,cross(q.xyz,v)+q.w*v); }
-@compute @workgroup_size(64) fn applyActions(@builtin(global_invocation_id) id: vec3u) {
-    let w = id.x; if w >= arrayLength(&actions) / ${ACTION_COUNT}u { return; }
-    let base = w*${bodyCount}u;
-${Array.from({ length: bodyCount }, (_, b) => `    let q${b} = bodies[(base+${b}u)*${stride}u+1u];`).join("\n")}
-    var t: array<vec3f, ${bodyCount}>;
-${lines.join("\n")}
-${sums.join("\n")}
-    for (var b = 1u; b < ${bodyCount}u; b++) { bodies[(base+b)*${stride}u+14u] = vec4f(t[b], 0); }
-}`;
-}
-
-/** Fixed rows for the port. Contacts are one row per candidate shape pair, in the kernel's
- * pair-key order, and enter Box3D's constraint graph as they begin touching. */
 export function humanoidRows(): SceneRows {
     const model = humanoidModel();
     const bodyCount = model.bodies.length,

@@ -2,7 +2,6 @@ import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
 import { oracleCacheDirectory } from "box3d-oracle/bin/oracle.ts";
 import {
     encodeState,
@@ -11,9 +10,10 @@ import {
     type StepScene,
     type StepState,
 } from "box3d-oracle/bin/step.ts";
-import { ACTION_COUNT, type BatchRows, CartpoleBatch, RagdollBatch } from "../src";
-import { PhysicsBatch } from "../src/batch";
+import { ACTION_COUNT, type BatchRows } from "../src";
 import { cartpoleRows } from "../src/cartpole";
+import { CONTACT_FLOATS } from "../src/contacts";
+import { CudaCartpoleBatch, CudaRagdollBatch, cudaAvailable } from "../src/cuda";
 import { go1Rows } from "../src/go1";
 import { humanoidRows } from "../src/humanoid";
 import { ragdollRows } from "../src/ragdoll";
@@ -71,6 +71,7 @@ const QUALIFY = TIER === "full";
  * concurrently, so every hold's and probe's world-steps are judged on the process's one judge at once
  * (step-oracle-judging.ts). */
 const stochastic = test.concurrent.skipIf(TIER !== "short" && TIER !== "full");
+const ragdollTest = cudaAvailable() ? stochastic : test.concurrent.skip;
 /** qualify-oracle's scene holds also measure localized sensitivity (step-oracle-world.ts). */
 const LOCALIZED = QUALIFY || process.env.STEP_ORACLE_LOCALIZED === "1";
 const schedule = (short: number, full: number) => (QUALIFY ? full : short);
@@ -162,7 +163,9 @@ const nativeSteps = new NativeReuse();
 async function hold(
     rows: SceneRows,
     scene: StepScene,
-    batch: Pick<PhysicsBatch, "rows" | "step"> & { setForces?(forces: Float32Array): void },
+    batch: { rows(): BatchRows | Promise<BatchRows>; step(): void } & {
+        setForces?(forces: Float32Array): void;
+    },
     steps: number,
     force: (step: number, world: number) => number,
     /** For tests that perturb the port's rows after a step, before they are held. */
@@ -177,6 +180,8 @@ async function hold(
     /** The judge: the process's shared one by default (step-oracle-judging.ts). */
     judge: Judge = sharedJudge(),
     observe?: (step: number, world: number, score: WorldStepScore["scored"][number]) => void,
+    /** Perturb device rows after the oracle's input has been captured. */
+    beforeStep?: (before: BatchRows) => void,
 ): Promise<Held> {
     const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
     const nativeStep = nativeSteps.wrap(oracle, scene);
@@ -248,6 +253,7 @@ async function hold(
                 held.quantities = quantitiesPerStep(rows, before) * steps * WORLDS;
                 held.k = familyQuantile(held.quantities);
             }
+            beforeStep?.(before);
             batch.step();
             lap("port");
             const after = await batch.rows();
@@ -470,14 +476,6 @@ const summary = (held: Held) => {
     };
 };
 
-async function device() {
-    const app = await openGpuApp({
-        defaults: false,
-        plugins: [{ name: "step oracle test", gpu: {} }],
-    });
-    return { app, device: app.world.gpu.device };
-}
-
 for (const backend of CARTPOLE_BACKENDS) {
     const run = backend.skip ? test.concurrent.skip : stochastic;
     run(
@@ -513,11 +511,10 @@ for (const backend of CARTPOLE_BACKENDS) {
     );
 }
 
-stochastic(
+ragdollTest(
     "ragdoll: every world at every step of the fall equals upstream's step from the port's state",
     async () => {
-        const { app, device: gpu } = await device();
-        const batch = new RagdollBatch(gpu, WORLDS);
+        const batch = new CudaRagdollBatch(WORLDS);
         try {
             const held = await hold(
                 ragdollRows(),
@@ -536,13 +533,12 @@ stochastic(
                     steps: schedule(24, 180),
                     worlds: WORLDS,
                     ...summary(held),
-                    adapter: app.world.gpu.adapter,
+                    adapter: { backend: "cuda" },
                 }),
             );
             expect(held.consistent).toBe(true);
         } finally {
             batch.dispose();
-            app.dispose();
         }
     },
 );
@@ -675,57 +671,52 @@ for (const backend of GO1_BACKENDS) {
     );
 }
 
-// The expected-error test: each perturbed port stage, and a gross readback error where a world may be
-// excluded, must fail the scene's consistency test over its schedule, its count above the threshold
-// its own null runs set, not only exceed one quantity.
-// Each probe's short schedule runs a few steps past its first world-step out of bound under full
-// schedules: step 1 for the warm start, 40 for the friction cap, 45 for the ground's.
-const perturbations: [string, string, string, string, number][] = [
-    [
-        "joint warm start's linear impulse scaled by 0.99",
-        "solver",
-        "        p = j.linear.xyz;",
-        "        p = 0.99*j.linear.xyz;",
-        4,
-    ],
-    [
-        "contact friction cap scaled by 0.99",
-        "contacts",
-        "let cap=friction*total;",
-        "let cap=0.99*friction*total;",
-        41,
-    ],
-    [
-        "ground contacts' friction cap scaled by 0.99",
-        "contacts",
-        "let cap=friction*total;",
-        "let cap=select(1.0,0.99,a.mass.x==0.0)*friction*total;",
-        46,
-    ],
-];
-for (const [name, , from, to, short] of perturbations) {
-    stochastic(`ragdoll: ${name} fails the consistency test`, async () => {
-        const { app, device: gpu } = await device();
-        const batch = new PhysicsBatch(gpu, WORLDS, ragdollRows(), {
-            shader: (code) => {
-                if (code.split(from).length !== 2)
-                    throw new Error(`perturbation site is not unique: ${from}`);
-                return code.replace(from, to);
-            },
-        });
+// Each perturbation, including a gross readback error where a world may be excluded,
+// must fail the scene's consistency test over its schedule. The short schedules are
+// unchanged from the shader probes.
+const perturbations = [
+    ["joint warm start's linear impulse scaled by 0.99", "joint", 4],
+    ["contact friction cap scaled by 0.99", "contact", 41],
+    ["ground contacts' friction cap scaled by 0.99", "ground", 46],
+] as const;
+for (const [name, kind, short] of perturbations) {
+    ragdollTest(`ragdoll: ${name} fails the consistency test`, async () => {
+        const rows = ragdollRows();
+        const port = ragdollRows();
+        if (kind !== "joint") {
+            const materials = new Float32Array(port.contacts.buffer);
+            for (let i = 0; i < port.contacts.length; i += CONTACT_FLOATS)
+                if (kind === "contact" || port.contacts[i] === 0) materials[i + 8] *= 0.99;
+        }
+        const batch = new CudaRagdollBatch(WORLDS, port);
         try {
             const held = await hold(
-                ragdollRows(),
+                rows,
                 ragdollScene(),
                 batch,
                 schedule(short, 180),
                 () => 0,
+                undefined,
+                undefined,
+                undefined,
+                false,
+                undefined,
+                undefined,
+                kind === "joint"
+                    ? (before) => {
+                          const joints = new Float32Array(before.joints.buffer);
+                          for (let i = 0; i < joints.length; i += JOINT_FLOATS) {
+                              const linear = joints.slice(i + 40, i + 43);
+                              for (let k = 0; k < linear.length; k++) linear[k] *= 0.99;
+                              batch.writeJoints(i + 40, linear);
+                          }
+                      }
+                    : undefined,
             );
             console.log(JSON.stringify({ perturbation: name, ...probeSummary(held) }));
             expect(held.consistent).toBe(false);
         } finally {
             batch.dispose();
-            app.dispose();
         }
     });
 }
@@ -734,11 +725,10 @@ for (const [name, , from, to, short] of perturbations) {
 // failing world reaches the exclusion path, which must not forgive a gross error either. (Under the
 // perturbed-input spread this probe sat at step 157, where rolling was; under the 299-run spread no
 // rolling decision is taken the other way within 160 steps.)
-stochastic(
+ragdollTest(
     "ragdoll: 100 m/s on body 10 at step 5, where a world may be excluded, fails the consistency test through the exclusion",
     async () => {
-        const { app, device: gpu } = await device();
-        const batch = new RagdollBatch(gpu, WORLDS);
+        const batch = new CudaRagdollBatch(WORLDS);
         const rows = ragdollRows();
         try {
             const held = await hold(
@@ -761,16 +751,14 @@ stochastic(
             expect(held.at.some((at) => at.startsWith("step 5,") && /exclu/.test(at))).toBe(true);
         } finally {
             batch.dispose();
-            app.dispose();
         }
     },
 );
 
-stochastic("cold, warm and partly warm result caches give bit-equal holds", async () => {
+ragdollTest("cold, warm and partly warm result caches give bit-equal holds", async () => {
     // The cache directories are this host's, so the judge is too, whatever STEP_ORACLE_JUDGE names.
     const holdWith = async (cache: string | undefined) => {
-        const { app, device: gpu } = await device();
-        const batch = new RagdollBatch(gpu, WORLDS);
+        const batch = new CudaRagdollBatch(WORLDS);
         try {
             const held = await hold(
                 ragdollRows(),
@@ -790,7 +778,6 @@ stochastic("cold, warm and partly warm result caches give bit-equal holds", asyn
             return verdict;
         } finally {
             batch.dispose();
-            app.dispose();
         }
     };
     const cold = mkdtempSync(join(tmpdir(), "step-oracle-results-"));
@@ -815,9 +802,8 @@ stochastic("cold, warm and partly warm result caches give bit-equal holds", asyn
     }
 });
 
-stochastic("localized injections have a below-threshold negative control", async () => {
-    const { app, device: gpu } = await device();
-    const batch = new RagdollBatch(gpu, WORLDS);
+ragdollTest("localized injections have a below-threshold negative control", async () => {
+    const batch = new CudaRagdollBatch(WORLDS);
     try {
         const held = await hold(
             ragdollRows(),
@@ -839,14 +825,12 @@ stochastic("localized injections have a below-threshold negative control", async
         }
     } finally {
         batch.dispose();
-        app.dispose();
     }
 });
 
-stochastic("the shared parallel judge and a serial one judge a hold bit-equal", async () => {
+ragdollTest("the shared parallel judge and a serial one judge a hold bit-equal", async () => {
     const holdWith = async (judge: Judge) => {
-        const { app, device: gpu } = await device();
-        const batch = new RagdollBatch(gpu, WORLDS);
+        const batch = new CudaRagdollBatch(WORLDS);
         try {
             const held = await hold(
                 ragdollRows(),
@@ -865,7 +849,6 @@ stochastic("the shared parallel judge and a serial one judge a hold bit-equal", 
             return verdict;
         } finally {
             batch.dispose();
-            app.dispose();
         }
     };
     const serial = serialJudge();
@@ -879,20 +862,17 @@ stochastic("the shared parallel judge and a serial one judge a hold bit-equal", 
     }
 });
 
-test("a stage stop holds the port to upstream within a step", async () => {
-    const { app, device: gpu } = await device();
-    const batch = new CartpoleBatch(gpu, 1);
+test.skipIf(!cudaAvailable())("a stage stop holds the port to upstream within a step", async () => {
+    const batch = new CudaCartpoleBatch(1);
     const oracle = await openStepOracle(BOX3D_SHA, cartpoleScene());
     try {
-        gpu.queue.writeBuffer(batch.forces, 0, Float32Array.from([10]));
+        batch.setForces(Float32Array.from([10]));
+        batch.capture();
         const before = await batch.rows();
         const state = portState(cartpoleRows(), before, 0, 10, oracle.initial);
         for (const stage of ["velocities", "warm", "solve", "positions", "relax"] as const) {
-            gpu.queue.writeBuffer(batch.bodies, 0, before.bodies);
-            gpu.queue.writeBuffer(batch.joints, 0, before.joints);
-            const encoder = gpu.createCommandEncoder();
-            batch.encode(encoder, undefined, { substep: 1, stage });
-            gpu.queue.submit([encoder.finish()]);
+            batch.restore();
+            batch.step({ substep: 1, stage });
             const rows = new Float32Array((await batch.rows()).bodies.buffer);
             const upstream = (await oracle.step({ ...state, stop: { substep: 1, stage } })).stage!;
             upstream.bodies.forEach((b, i) => {
@@ -913,6 +893,5 @@ test("a stage stop holds the port to upstream within a step", async () => {
     } finally {
         oracle.close();
         batch.dispose();
-        app.dispose();
     }
 });

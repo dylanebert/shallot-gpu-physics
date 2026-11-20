@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
-import { RevoluteJoint, Transform } from "@dylanebert/shallot";
+import { createApp, RevoluteJoint, Transform } from "@dylanebert/shallot";
 import { getMassData } from "@dylanebert/shallot/standard/physics";
-import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
 import { applyGo1Targets, GO1_HOME, Go1Plugin, go1Model, spawnGo1 } from "../src";
 import { go1Rows, go1Torques } from "../src/go1";
 import { conjugate, qmul, rotate } from "../src/humanoid";
@@ -74,15 +73,13 @@ for (const backend of GO1_BACKENDS) {
         `${backend.name}: one spawned Go1 installs MJCF mass and armature and agrees with the port`,
         async () => {
             let entities: number[] = [];
-            const app = await openGpuApp({
+            const app = await createApp({
                 defaults: false,
-                plugins: [Go1Plugin, { name: "Go1 test", gpu: {} }],
+                plugins: [Go1Plugin],
                 setup(world) {
                     entities = spawnGo1(world);
                 },
             });
-            const device = app.world.gpu.device;
-            device.pushErrorScope("validation");
             let batch: Go1Backend | undefined;
             try {
                 batch = await backend.open(1);
@@ -122,8 +119,6 @@ for (const backend of GO1_BACKENDS) {
                 }
                 const batchValidation = await batch.validationError();
                 if (batchValidation) throw new Error(batchValidation);
-                const validation = await device.popErrorScope();
-                if (validation) throw new Error(validation.message);
                 const { joints } = go1Rows();
                 const storage = app.world.storage(RevoluteJoint);
                 const seen = new Set<number>();

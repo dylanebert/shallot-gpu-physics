@@ -1,12 +1,12 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
 import {
     applyForceToCenter,
+    createApp,
     StandardPhysicsPlugin,
     StepPhysicsSystem,
     Transform,
 } from "@dylanebert/shallot";
 import { TIMEOUT } from "@dylanebert/shallot/testing";
-import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
 import { type Pose, spawnCartpole } from "../src";
 import { CARTPOLE_BACKENDS } from "./cartpole-backend";
 
@@ -27,31 +27,21 @@ for (const backend of CARTPOLE_BACKENDS)
             `${backend.name}: ${count} cartpoles: every body in every world agrees with standard physics for all 600 forced steps through both limits`,
             async () => {
                 let entities: number[] = [];
-                const app = await openGpuApp({
+                const app = await createApp({
                     defaults: false,
-                    plugins: [StandardPhysicsPlugin, { name: "GPU cartpole test", gpu: {} }],
+                    plugins: [StandardPhysicsPlugin],
                     setup(world) {
                         entities = spawnCartpole(world);
                     },
                 });
-                const device = app.world.gpu.device;
-                const errors: string[] = [];
-                const onError = (event: GPUUncapturedErrorEvent) =>
-                    errors.push(event.error.message);
-                device.addEventListener("uncapturederror", onError);
-                device.pushErrorScope("validation");
-                const batch = await backend.open(count, app.world.gpu);
+                const batch = await backend.open(count);
                 let maxPosition = 0;
                 let maxRotation = 0;
                 try {
-                    const constructionError = await device.popErrorScope();
-                    if (constructionError) throw new Error(constructionError.message);
-                    device.pushErrorScope("validation");
                     const initial = await batch.poses();
-                    const gpu = app.world.gpu;
-                    await expect(backend.open(0, gpu)).rejects.toThrow("positive safe integer");
-                    await expect(backend.open(0.5, gpu)).rejects.toThrow("positive safe integer");
-                    await expect(backend.open(Number.MAX_SAFE_INTEGER, gpu)).rejects.toThrow(
+                    await expect(backend.open(0)).rejects.toThrow("positive safe integer");
+                    await expect(backend.open(0.5)).rejects.toThrow("positive safe integer");
+                    await expect(backend.open(Number.MAX_SAFE_INTEGER)).rejects.toThrow(
                         "device limits",
                     );
                     let firstStep: Pose[] = [];
@@ -143,9 +133,6 @@ for (const backend of CARTPOLE_BACKENDS)
                     );
                     batch.step();
                     expect(await batch.poses()).toEqual(firstStep);
-                    const validationError = await device.popErrorScope();
-                    if (validationError) throw new Error(validationError.message);
-                    expect(errors).toEqual([]);
                     expect(await batch.validationError()).toBeUndefined();
                     console.log(
                         JSON.stringify({
@@ -161,7 +148,6 @@ for (const backend of CARTPOLE_BACKENDS)
                     );
                 } finally {
                     batch.dispose();
-                    device.removeEventListener("uncapturederror", onError);
                     app.dispose();
                 }
             },

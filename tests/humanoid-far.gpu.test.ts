@@ -11,9 +11,7 @@ const OFFSET = 64;
 const STEPS = 60;
 
 // A contact's anchor B is its anchor A shifted by the bodies' origins and centers, which Box3D takes
-// as the origins' exact difference first. WGSL lets a driver reassociate the sum, and the A10G's put an
-// ulp of the coordinate into anchor B (5e-7 at 8 m in the humanoid's full hold); the port's origin,
-// derived where Box3D reads its stored one, can round to a neighbouring coordinate. Between two bodies
+// as the origins' exact difference first. Between two bodies
 // far from the origin, the shift, port against upstream's step from the port's state, keeps the
 // precision of its own magnitude.
 for (const backend of HUMANOID_BACKENDS) {
@@ -35,7 +33,7 @@ for (const backend of HUMANOID_BACKENDS) {
                     : { ...b, position: [b.position[0] + OFFSET, b.position[1], b.position[2]] },
             );
             const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
-            const batch = await backend.open(1, undefined, rows);
+            const batch = await backend.open(1, rows);
             let previous = oracle.initial;
             let worst = 0,
                 points = 0;

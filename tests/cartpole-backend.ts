@@ -1,5 +1,4 @@
-import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
-import { type BatchRows, CartpoleBatch, type Pose } from "../src";
+import type { BatchRows, Pose } from "../src";
 import { CudaCartpoleBatch, cudaAvailable } from "../src/cuda";
 import { BODY_FLOATS, readPose } from "../src/scene";
 
@@ -19,18 +18,15 @@ interface CartpoleBackend {
 export const CARTPOLE_BACKENDS: {
     name: string;
     skip?: boolean;
-    open(worlds: number, gpu?: { device: GPUDevice; adapter: unknown }): Promise<CartpoleBackend>;
-}[] = [
-    { name: "webgpu", open: openWebGpu },
-    { name: "cuda", skip: !cudaAvailable(), open: openCuda },
-];
+    open(worlds: number): Promise<CartpoleBackend>;
+}[] = [{ name: "cuda", skip: !cudaAvailable(), open: openCuda }];
 
 async function openCuda(worlds: number): Promise<CartpoleBackend> {
     const batch = new CudaCartpoleBatch(worlds);
     batch.capture();
     const values = async () => new Float32Array(batch.rows().bodies.buffer);
     return {
-        adapter: { backend: "cuda", fmad: process.env.SHALLOT_CUDA_NOFMAD !== "1" },
+        adapter: { backend: "cuda" },
         setForces: batch.setForces.bind(batch),
         step: () => batch.step(),
         rows: async () => batch.rows(),
@@ -49,41 +45,4 @@ async function openCuda(worlds: number): Promise<CartpoleBackend> {
         validationError: async () => batch.validationError(),
         dispose: batch.dispose.bind(batch),
     };
-}
-
-async function openWebGpu(
-    worlds: number,
-    gpu?: { device: GPUDevice; adapter: unknown },
-): Promise<CartpoleBackend> {
-    const app = gpu
-        ? undefined
-        : await openGpuApp({ defaults: false, plugins: [{ name: "Cartpole backend", gpu: {} }] });
-    const { device, adapter } = gpu ?? app!.world.gpu;
-    try {
-        const batch = new CartpoleBatch(device, worlds);
-        return {
-            adapter,
-            setForces: (forces) => device.queue.writeBuffer(batch.forces, 0, forces),
-            step: () => batch.step(),
-            rows: () => batch.rows(),
-            values: () => batch.values(),
-            poses: () => batch.poses(),
-            reset: () => batch.reset(),
-            resetSubset(mask, states) {
-                device.queue.writeBuffer(batch.resetStates, 0, states);
-                device.queue.writeBuffer(batch.resetMask, 0, mask);
-                const encoder = device.createCommandEncoder();
-                batch.encodeReset(encoder);
-                device.queue.submit([encoder.finish()]);
-            },
-            validationError: async () => undefined,
-            dispose() {
-                batch.dispose();
-                app?.dispose();
-            },
-        };
-    } catch (error) {
-        app?.dispose();
-        throw error;
-    }
 }

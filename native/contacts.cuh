@@ -256,7 +256,7 @@ __global__ void prepareContacts(Scene s) {
     Manifold m;
     if (sa.info.y == 2) {
         if (sb.info.y == 0) {
-            // The row tag distinguishes a CUDA capsule cache (even when empty) from the WGSL shortcut.
+            // The row tag identifies the capsule cache encoding even when its simplex is empty.
             constexpr unsigned segmentCache = 1u << 19;
             cache.x = float(static_cast<unsigned>(cache.x) & (segmentCache - 1));
             m = boxCapsule(xyz(sa.b), xyz(sb.a), xyz(sb.b), relativeP, relativeQ, sb.a.w, cache);

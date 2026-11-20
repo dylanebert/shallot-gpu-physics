@@ -56,7 +56,6 @@ function run(args: string[]) {
                 "-O3",
                 "-std=c++17",
                 "-arch=compute_86",
-                `-fmad=${process.env.SHALLOT_CUDA_NOFMAD !== "1"}`,
                 "-Xcompiler=-ffp-contract=off,-ffunction-sections,-fdata-sections",
                 "-Xlinker=--gc-sections",
                 `-I${headers}`,

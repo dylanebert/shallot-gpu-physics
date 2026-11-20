@@ -5,7 +5,6 @@ import { CudaGo1Batch } from "../src/cuda";
 const worlds = Number(process.argv[2] ?? 8192);
 const steps = Number(process.argv[3] ?? 1000);
 if (!Number.isSafeInteger(steps) || steps < 1) throw new Error("Invalid rollout length");
-const noFmad = process.env.SHALLOT_CUDA_NOFMAD === "1";
 const batch = new CudaGo1Batch(worlds);
 try {
     batch.capture();
@@ -28,7 +27,6 @@ try {
             JSON.stringify({
                 worlds,
                 steps,
-                noFmad,
                 depth,
                 seconds,
                 simSecondsPerSecond: (worlds * steps) / 60 / seconds,
@@ -66,7 +64,7 @@ try {
             stages[stage] = (stages[stage] ?? 0) + times[j]! / steps;
         });
     }
-    console.log(JSON.stringify({ worlds, steps, noFmad, stageMicrosecondsPerBatchedStep: stages }));
+    console.log(JSON.stringify({ worlds, steps, stageMicrosecondsPerBatchedStep: stages }));
 } finally {
     batch.dispose();
 }

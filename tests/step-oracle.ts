@@ -300,7 +300,7 @@ function boxConvexCache(scene: SceneRows, words: Uint32Array, floats: Float32Arr
     if (shapes[words[o + 4] * SHAPE_FLOATS + 1] !== SHAPE_KIND.box) return undefined;
     const kind = shapes[words[o + 5] * SHAPE_FLOATS + 1];
     const packed = floats[o + 11];
-    // CUDA tags its four-bit capsule vertex lanes; WGSL doesn't have a capsule cache.
+    // CUDA tags its four-bit capsule vertex lanes.
     const segment = kind === SHAPE_KIND.capsule && (packed & (1 << 19)) !== 0;
     if (!segment && kind !== SHAPE_KIND.sphere) return undefined;
     // b3ContactCache starts with metric, uint16 count, then the two arrays of uint8 indices.

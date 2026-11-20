@@ -11,17 +11,10 @@ for (const backend of HUMANOID_BACKENDS) {
     run(
         `${backend.name}: humanoid subset reset: 512 of 1024 worlds match a fresh batch; 512 stay bit-equal to an unreset run`,
         async () => {
-            const app = await backend.openGpu?.();
-            const gpu = app?.world.gpu;
-            const device = gpu?.device;
-            const errors: string[] = [];
-            const onError = (event: GPUUncapturedErrorEvent) => errors.push(event.error.message);
-            device?.addEventListener("uncapturederror", onError);
-            device?.pushErrorScope("validation");
             const count = 1024;
-            const batch = await backend.open(count, gpu);
-            const unreset = await backend.open(count, gpu);
-            const fresh = await backend.open(count, gpu);
+            const batch = await backend.open(count);
+            const unreset = await backend.open(count);
+            const fresh = await backend.open(count);
             const bodies = 14 * BODY_FLOATS;
             try {
                 // Per-world actions, so every world's motion and contacts differ.
@@ -69,15 +62,10 @@ for (const backend of HUMANOID_BACKENDS) {
                 }
                 const backendError = await batch.validationError();
                 if (backendError) throw new Error(backendError);
-                const validationError = await device?.popErrorScope();
-                if (validationError) throw new Error(validationError.message);
-                expect(errors).toEqual([]);
             } finally {
                 batch.dispose();
                 unreset.dispose();
                 fresh.dispose();
-                device?.removeEventListener("uncapturederror", onError);
-                app?.dispose();
             }
         },
     );

@@ -1,7 +1,7 @@
 {
     "name": "@dylanebert/shallot-gpu-physics",
     "version": "0.1.0",
-    "description": "Batched Box3D soft-step physics on WebGPU.",
+    "description": "CUDA physics batches over TypeScript scene rows for Shallot.",
     "license": "MIT",
     "author": "Dylan Ebert <dylan.ebert@gmail.com>",
     "repository": {
@@ -12,7 +12,7 @@
     "bugs": "https://github.com/dylanebert/shallot-gpu-physics/issues",
     "keywords": [
         "physics",
-        "webgpu",
+        "cuda",
         "shallot-plugin"
     ],
     "type": "module",
@@ -38,7 +38,7 @@
         "lint": "biome check",
         "test": "bun test",
         "qualify-oracle": "bun tests/qualify.ts",
-        "bench": "bun bench/run.ts"
+        "bench": "bun bench/go1-cuda.ts"
     },
     "peerDependencies": {
         "@dylanebert/shallot": "^0.10.3"
@@ -50,7 +50,6 @@
         "@biomejs/biome": "^2.5.13",
         "@dylanebert/shallot": "0.10.3",
         "@types/bun": "^1.4.3",
-        "box3d-oracle": "github:dylanebert/box3d-oracle#90ebe1ebdaa48a52bf28f66373acc5bf49782e8f",
-        "webgpu": "^0.6.2"
+        "box3d-oracle": "github:dylanebert/box3d-oracle#90ebe1ebdaa48a52bf28f66373acc5bf49782e8f"
     }
 }

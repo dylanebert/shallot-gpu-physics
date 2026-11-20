@@ -6,6 +6,7 @@ import { cartpoleRows } from "./cartpole";
 import { CONTACT_FLOATS, SHAPE_FLOATS } from "./contacts";
 import { GO1_HOME, GO1_KP, go1Joints, go1Model, go1Rows } from "./go1";
 import { humanoidModel, humanoidRows, motorGroups } from "./humanoid";
+import { ragdollRows } from "./ragdoll";
 import { BODY_FLOATS, JOINT_FLOATS, type SceneRows } from "./scene";
 
 interface ResetDevicePointers {
@@ -70,7 +71,7 @@ export function cudaAvailable(): boolean {
 
 function loadCudaStep(): Addon {
     if (!cudaAvailable()) throw new Error("CUDA requires Linux x64 and an NVIDIA device node");
-    const filename = process.env.SHALLOT_CUDA_NOFMAD === "1" ? "step-nofmad.node" : "step.node";
+    const filename = "step.node";
     const path = new URL(`../build/${filename}`, import.meta.url);
     if (!existsSync(path)) throw new Error(`Missing build/${filename}; run bun run build`);
     return createRequire(import.meta.url)(path.pathname);
@@ -226,6 +227,12 @@ class CudaStep {
     }
     dispose() {
         this.addon.command(this.handle, 9);
+    }
+}
+
+export class CudaRagdollBatch extends CudaStep {
+    constructor(worldCount: number, scene = ragdollRows()) {
+        super(worldCount, scene);
     }
 }
 

@@ -4,9 +4,9 @@
 // round-to-nearest step, largest first, and for bodies 2, 12 and 13 and the named contacts the port's
 // error beside the distribution of the runs' own (MCA_RUNS from the same state). Needs the GPU, the
 // native lane and a Verificarlo build (VERIFICARLO_PREFIX).
-import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
 import type { StepResult } from "box3d-oracle/bin/step.ts";
-import { ACTION_COUNT, HumanoidBatch } from "../src";
+import { ACTION_COUNT } from "../src";
+import { CudaHumanoidBatch } from "../src/cuda";
 import { humanoidRows } from "../src/humanoid";
 import { BOX3D_SHA, humanoidScene, openStepOracle, portResult, portState } from "./step-oracle";
 
@@ -18,24 +18,18 @@ const actions = (s: number, w: number) =>
     Float32Array.from({ length: ACTION_COUNT }, (_, m) =>
         (Math.floor((s - 1) / 20) + (w % 2 === 0 ? 0 : 3 + m)) % 2 === 0 ? 1 : -1,
     );
-const app = await openGpuApp({ defaults: false, plugins: [{ name: "spread", gpu: {} }] });
-const gpu = app.world.gpu.device;
 const oracle = await openStepOracle(BOX3D_SHA, humanoidScene());
-const batch = new HumanoidBatch(gpu, WORLDS);
+const batch = new CudaHumanoidBatch(WORLDS);
 let previous = oracle.initial;
 let state = portState(rows, await batch.rows(), 0, 0, previous);
 for (let s = 1; ; s++) {
-    gpu.queue.writeBuffer(
-        batch.actions,
-        0,
+    batch.setActions(
         Float32Array.from(
             { length: WORLDS * ACTION_COUNT },
             (_, i) => actions(s, Math.floor(i / ACTION_COUNT))[i % ACTION_COUNT],
         ),
     );
-    const encoder = gpu.createCommandEncoder();
-    batch.encodeActions(encoder);
-    gpu.queue.submit([encoder.finish()]);
+    batch.applyActions();
     state = portState(rows, await batch.rows(), 0, 0, previous);
     if (s === step) break;
     batch.step();
@@ -101,5 +95,4 @@ for (const [name, get] of picks) {
     );
 }
 oracle.close();
-app.dispose();
 process.exit(0);

@@ -19,7 +19,6 @@ import {
     SyncPhysicsSystem,
     setMassData,
 } from "@dylanebert/shallot/standard/physics";
-import { initialBroad, PhysicsBatch, type StageStop } from "./batch";
 import { NO_ID } from "./broadphase";
 import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "./contacts";
 import { axisAngle, conjugate, invert, qmul, rotate, twistAngle, UP } from "./humanoid";
@@ -386,48 +385,6 @@ export function applyGo1Targets(
 }
 
 /** Device targets are radians in MJCF actuator order (one row of 12 per world). */
-export function go1TargetShader(): string {
-    const model = go1Model();
-    const joints = go1Joints(model);
-    const fl = (x: number) => Math.fround(x).toPrecision(9);
-    const q = (xs: Q4) => `vec4f(${xs.map(fl).join(",")})`;
-    return /* wgsl */ `
-@group(0) @binding(0) var<storage, read_write> bodies: array<vec4f>;
-@group(0) @binding(1) var<storage, read> targets: array<f32>;
-fn quat(a: vec4f,b: vec4f) -> vec4f {
-    return vec4f(a.w*b.xyz+b.w*a.xyz+cross(a.xyz,b.xyz),a.w*b.w-dot(a.xyz,b.xyz));
-}
-fn rotate(q: vec4f, v: vec3f) -> vec3f { return v+2.0*cross(q.xyz,cross(q.xyz,v)+q.w*v); }
-@compute @workgroup_size(64) fn applyTargets(@builtin(global_invocation_id) id: vec3u) {
-    let world = id.x;
-    if world >= arrayLength(&targets)/12u { return; }
-    let base = world*${model.length + 1}u;
-    let stride = ${BODY_FLOATS / 4}u;
-    var torque: array<vec3f, ${model.length + 1}>;
-${joints
-    .map((joint, i) => {
-        const body = model[joint.b - 1];
-        const hinge = body.hinge!;
-        return `    {
-        let a = (base+${joint.a}u)*stride;
-        let b = (base+${joint.b}u)*stride;
-        let qa = quat(bodies[a+1u],${q(joint.frameA)});
-        let qb = quat(bodies[b+1u],${q(joint.frameB)});
-        let rel = quat(vec4f(-qa.xyz,qa.w),qb);
-        let sign = select(-1.0,1.0,rel.w>=0.0);
-        let angle = 2.0*atan2(sign*rel.z,abs(rel.w))+${fl(body.midpoint)};
-        let axis = rotate(qa,vec3f(0,0,1));
-        let goal = clamp(targets[world*12u+${i}u],${fl(hinge.range[0])},${fl(hinge.range[1])});
-        let drive = clamp(${fl(GO1_KP)}*(goal-angle),-${fl(hinge.maxForce)},${fl(hinge.maxForce)});
-        let t = axis*drive;
-        torque[${joint.a}] -= t;
-        torque[${joint.b}] += t;
-    }`;
-    })
-    .join("\n")}
-    for (var i=1u; i<${model.length + 1}u; i++) { bodies[(base+i)*stride+14u] = vec4f(torque[i],0); }
-}`;
-}
 const identity: Q4 = [0, 0, 0, 1];
 
 export function go1Joints(model = go1Model()) {
@@ -460,148 +417,6 @@ export function go1Joints(model = go1Model()) {
             upper: hinge.range[1] - body.midpoint,
         };
     });
-}
-
-export class Go1Batch extends PhysicsBatch {
-    readonly targets: GPUBuffer;
-    readonly resetMask: GPUBuffer;
-    /** Four vec4f per dynamic body: origin, quaternion xyzw, center velocity, angular velocity. */
-    readonly resetStates: GPUBuffer;
-    private readonly template: GPUBuffer;
-    private readonly drive: [GPUComputePipeline, GPUBindGroup];
-    private readonly resetWorlds: [GPUComputePipeline, GPUBindGroup];
-
-    constructor(device: GPUDevice, worldCount: number, groundHalfExtent = GO1_GROUND_HALF_EXTENT) {
-        const scene = go1Rows(groundHalfExtent);
-        super(device, worldCount, scene);
-        const storage = (size: number) =>
-            device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-        const { bodyCount, jointCount } = scene;
-        this.targets = storage(worldCount * jointCount * 4);
-        device.queue.writeBuffer(
-            this.targets,
-            0,
-            Float32Array.from(
-                { length: worldCount * jointCount },
-                (_, i) => GO1_HOME[i % jointCount],
-            ),
-        );
-        this.resetMask = storage(worldCount * 4);
-        this.resetStates = storage(worldCount * (bodyCount - 1) * 64);
-        const initial = [
-            scene.bodies,
-            scene.joints,
-            scene.contacts,
-            initialBroad(scene, this.broadWords),
-        ];
-        const offsets = initial.map((_, i) =>
-            initial.slice(0, i).reduce((n, data) => n + data.byteLength, 0),
-        );
-        this.template = storage(initial.reduce((n, data) => n + data.byteLength, 0));
-        initial.forEach((data, i) => {
-            device.queue.writeBuffer(this.template, offsets[i], data);
-        });
-        const pipeline = (
-            label: string,
-            code: string,
-            entryPoint: string,
-            buffers: GPUBuffer[],
-        ): [GPUComputePipeline, GPUBindGroup] => {
-            const p = device.createComputePipeline({
-                label,
-                layout: "auto",
-                compute: { module: device.createShaderModule({ label, code }), entryPoint },
-            });
-            return [
-                p,
-                device.createBindGroup({
-                    layout: p.getBindGroupLayout(0),
-                    entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
-                }),
-            ];
-        };
-        this.drive = pipeline("Go1 targets", go1TargetShader(), "applyTargets", [
-            this.bodies,
-            this.targets,
-        ]);
-        const resetBuffers = [this.bodies, this.joints, this.contacts, this.broad];
-        const strides = [BODY_FLOATS, JOINT_FLOATS, CONTACT_FLOATS, this.broadWords];
-        this.resetWorlds = pipeline(
-            "Go1 subset reset",
-            /* wgsl */ `
-${resetBuffers.map((_, i) => `@group(0) @binding(${i}) var<storage, read_write> rows${i}: array<u32>;`).join("\n")}
-@group(0) @binding(4) var<storage, read> mask: array<u32>;
-@group(0) @binding(5) var<storage, read> initial: array<u32>;
-@group(0) @binding(6) var<storage, read> states: array<vec4f>;
-@compute @workgroup_size(64) fn resetWorlds(@builtin(global_invocation_id) id: vec3u) {
-    let w = id.x;
-    if w >= arrayLength(&mask) { return; }
-    if mask[w] == 0u { return; }
-${initial
-    .map(
-        (data, i) => `    for (var i=0u; i<${data.length}u; i++) {
-        rows${i}[w*${data.length}u+i] = initial[${offsets[i] / 4}u+i]${i === 1 || i === 2 ? ` + select(0u,w*${bodyCount}u,i%${strides[i]}u<2u)` : ""};
-    }`,
-    )
-    .join("\n")}
-    for (var b=1u; b<${bodyCount}u; b++) {
-        let s = 4u*(w*${bodyCount - 1}u+b-1u);
-        let o = ${BODY_FLOATS}u*(w*${bodyCount}u+b);
-        let p = states[s].xyz;
-        let q = states[s+1u];
-        let c = vec3f(bitcast<f32>(rows0[o+52u]),bitcast<f32>(rows0[o+53u]),bitcast<f32>(rows0[o+54u]));
-        let center = p+c+2.0*cross(q.xyz,cross(q.xyz,c)+q.w*c);
-        for (var k=0u; k<3u; k++) {
-            rows0[o+k] = bitcast<u32>(center[k]);
-            rows0[o+60u+k] = bitcast<u32>(p[k]);
-            rows0[o+8u+k] = bitcast<u32>(states[s+2u][k]);
-            rows0[o+12u+k] = bitcast<u32>(states[s+3u][k]);
-        }
-        for (var k=0u; k<4u; k++) { rows0[o+4u+k] = bitcast<u32>(q[k]); }
-    }
-}`,
-            "resetWorlds",
-            [...resetBuffers, this.resetMask, this.template, this.resetStates],
-        );
-    }
-
-    private dispatch(
-        encoder: GPUCommandEncoder,
-        [pipeline, group]: [GPUComputePipeline, GPUBindGroup],
-        timestampWrites?: GPUComputePassTimestampWrites,
-    ): void {
-        const pass = encoder.beginComputePass({ timestampWrites });
-        pass.setPipeline(pipeline);
-        pass.setBindGroup(0, group);
-        pass.dispatchWorkgroups(Math.ceil(this.worldCount / 64));
-        pass.end();
-    }
-
-    encodeTargets(
-        encoder: GPUCommandEncoder,
-        timestampWrites?: GPUComputePassTimestampWrites,
-    ): void {
-        this.dispatch(encoder, this.drive, timestampWrites);
-    }
-
-    override encode(
-        encoder: GPUCommandEncoder,
-        timestamps?: (stage: string) => GPUComputePassTimestampWrites,
-        stop?: StageStop,
-    ): void {
-        this.encodeTargets(encoder, timestamps?.("applyTargets"));
-        super.encode(encoder, timestamps, stop);
-    }
-
-    encodeReset(encoder: GPUCommandEncoder): void {
-        this.dispatch(encoder, this.resetWorlds);
-    }
-
-    override dispose(): void {
-        super.dispose();
-        for (const buffer of [this.targets, this.resetMask, this.resetStates, this.template])
-            buffer.destroy();
-    }
 }
 
 export function go1Rows(groundHalfExtent = GO1_GROUND_HALF_EXTENT): SceneRows {

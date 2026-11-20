@@ -1,6 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
 import { TIMEOUT } from "@dylanebert/shallot/testing";
-import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
 import { BODY_FLOATS } from "../src/scene";
 
 import { CARTPOLE_BACKENDS } from "./cartpole-backend";
@@ -11,19 +10,10 @@ for (const backend of CARTPOLE_BACKENDS)
     test.skipIf(!!backend.skip)(
         `${backend.name}: device subset reset: 512 worlds match a fresh batch; 512 retain bit-equal rows`,
         async () => {
-            const app = await openGpuApp({
-                defaults: false,
-                plugins: [{ name: "subset reset test", gpu: {} }],
-            });
-            const device = app.world.gpu.device;
-            const errors: string[] = [];
-            const onError = (event: GPUUncapturedErrorEvent) => errors.push(event.error.message);
-            device.addEventListener("uncapturederror", onError);
-            device.pushErrorScope("validation");
             const count = 1024;
-            const batch = await backend.open(count, app.world.gpu);
-            const unreset = await backend.open(count, app.world.gpu);
-            const fresh = await backend.open(count, app.world.gpu);
+            const batch = await backend.open(count);
+            const unreset = await backend.open(count);
+            const fresh = await backend.open(count);
             try {
                 const forces = Float32Array.from({ length: count }, (_, w) => ((w % 7) - 3) * 3);
                 for (const b of [batch, unreset, fresh]) b.setForces(forces);
@@ -85,16 +75,11 @@ for (const backend of CARTPOLE_BACKENDS)
                     unreset.step();
                     fresh.step();
                 }
-                const validationError = await device.popErrorScope();
-                if (validationError) throw new Error(validationError.message);
-                expect(errors).toEqual([]);
                 expect(await batch.validationError()).toBeUndefined();
             } finally {
                 batch.dispose();
                 unreset.dispose();
                 fresh.dispose();
-                device.removeEventListener("uncapturederror", onError);
-                app.dispose();
             }
         },
     );

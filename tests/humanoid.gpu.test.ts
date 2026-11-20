@@ -1,12 +1,12 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
 import {
+    createApp,
     StandardPhysicsPlugin,
     StepPhysicsSystem,
     Transform,
     type World,
 } from "@dylanebert/shallot";
 import { TIMEOUT } from "@dylanebert/shallot/testing";
-import { openGpuApp } from "@dylanebert/shallot/testing/gpu";
 import {
     ACTION_COUNT,
     applyHumanoidActions,
@@ -73,13 +73,9 @@ for (const backend of HUMANOID_BACKENDS)
                 const references = await Promise.all(
                     kinds.map(async () => {
                         let entities: number[] = [];
-                        const app = await openGpuApp({
+                        const app = await createApp({
                             defaults: false,
-                            plugins: [
-                                StandardPhysicsPlugin,
-                                HumanoidPlugin,
-                                { name: "humanoid GPU test", gpu: {} },
-                            ],
+                            plugins: [StandardPhysicsPlugin, HumanoidPlugin],
                             setup(world) {
                                 entities = spawnHumanoid(world);
                             },
@@ -92,13 +88,7 @@ for (const backend of HUMANOID_BACKENDS)
                         return { app, entities };
                     }),
                 );
-                const device = references[0].app.world.gpu.device;
-                const errors: string[] = [];
-                const onError = (event: GPUUncapturedErrorEvent) =>
-                    errors.push(event.error.message);
-                device.addEventListener("uncapturederror", onError);
-                device.pushErrorScope("validation");
-                const batch = await backend.open(count, references[0].app.world.gpu);
+                const batch = await backend.open(count);
 
                 const bodies = model.bodies.length;
                 // Each joint's extremes per schedule: revolute angle, spherical cone and twist.
@@ -111,9 +101,6 @@ for (const backend of HUMANOID_BACKENDS)
                     maxRotation = 0,
                     firstGround = 0;
                 try {
-                    const constructionError = await device.popErrorScope();
-                    if (constructionError) throw new Error(constructionError.message);
-                    device.pushErrorScope("validation");
                     const initial = await batch.poses();
                     let firstStep: Pose[] = [];
                     for (let step = 1; step <= STEPS; step++) {
@@ -253,12 +240,8 @@ for (const backend of HUMANOID_BACKENDS)
                     expect(await batch.poses()).toEqual(firstStep);
                     const backendError = await batch.validationError();
                     if (backendError) throw new Error(backendError);
-                    const validationError = await device.popErrorScope();
-                    if (validationError) throw new Error(validationError.message);
-                    expect(errors).toEqual([]);
                 } finally {
                     batch.dispose();
-                    device.removeEventListener("uncapturederror", onError);
                     for (const { app } of references) app.dispose();
                 }
             },
