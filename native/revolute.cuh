@@ -105,14 +105,14 @@ __device__ void saveVelocity(Body &b, V v, V w) {
         b.w = pack(w);
     }
 }
-__device__ void warm(Body *bodies, const Joint &j) {
-    if (j.ids.z == 3)
+template <unsigned kinds> __device__ void warm(Body *bodies, const Joint &j) {
+    if (is<kinds>(j, 3))
         return;
     auto &a = bodies[j.ids.x];
     auto &b = bodies[j.ids.y];
     const auto ia = inertia(a), ib = inertia(b);
     const auto ra = rotate(a.dq, xyz(j.ra)), rb = rotate(b.dq, xyz(j.rb));
-    if (j.ids.z == 0) {
+    if (is<kinds>(j, 0)) {
         const V d = xyz(b.dp) - xyz(a.dp) + xyz(j.dc) + (rb - ra);
         const V px = rotate(a.dq, rotate(j.qa, {1, 0, 0}));
         const V py = rotate(a.dq, rotate(j.qa, {0, 1, 0}));
@@ -129,7 +129,7 @@ __device__ void warm(Body *bodies, const Joint &j) {
     }
     const V p = xyz(j.linear);
     const V angular =
-        j.ids.z == 2 ? xyz(j.spring) + xyz(j.motor) - j.bounds.z * xyz(j.swingAxis) +
+        is<kinds>(j, 2) ? xyz(j.spring) + xyz(j.motor) - j.bounds.z * xyz(j.swingAxis) +
                           (j.bounds.x - j.bounds.y) * xyz(j.twistAxis)
                     : j.angular.x * xyz(j.axisX) + j.angular.y * xyz(j.axisY) +
                           (j.spring.x + j.motor.x + j.bounds.x - j.bounds.y) * xyz(j.axisZ);
@@ -155,8 +155,8 @@ __device__ V pointConstraint(Matrix ia, Matrix ib, V ra, V rb, float m, V rhs) {
     const float det = dot(V{xx, xy, xz}, cx);
     return fabsf(det) > 1000 * FLT_MIN ? (1 / det) * (Matrix{cx, cy, cz} * rhs) : V{};
 }
-__device__ void solve(Body *bodies, Joint &j, bool useBias) {
-    if (j.ids.z == 3)
+template <unsigned kinds> __device__ void solve(Body *bodies, Joint &j, bool useBias) {
+    if (is<kinds>(j, 3))
         return;
     auto &a = bodies[j.ids.x];
     auto &b = bodies[j.ids.y];
@@ -165,7 +165,7 @@ __device__ void solve(Body *bodies, Joint &j, bool useBias) {
     const V ra = rotate(a.dq, xyz(j.ra)), rb = rotate(b.dq, xyz(j.rb));
     const Q qa = quat(a.dq, j.qa);
     Q qb = quat(b.dq, j.qb);
-    if (j.ids.z == 0) {
+    if (is<kinds>(j, 0)) {
         const V cs = useBias ? softness() : V{0, 1, 0};
         const float mm = a.mass.x + b.mass.x;
         const V d = xyz(b.dp) - xyz(a.dp) + xyz(j.dc) + (rb - ra);
@@ -225,9 +225,9 @@ __device__ void solve(Body *bodies, Joint &j, bool useBias) {
     if (j.options.w != 0) {
         const V ss = soft(j.options.x, j.options.y);
         const float angle = twist(rel), cap = h * j.options.z;
-        const Q axisMass = j.ids.z == 2 ? j.twistAxis : j.axisZ;
+        const Q axisMass = is<kinds>(j, 2) ? j.twistAxis : j.axisZ;
         const V axis = xyz(axisMass), iAxisA = ia * axis, iAxisB = ib * axis;
-        if (j.ids.z == 2) {
+        if (is<kinds>(j, 2)) {
             const Matrix mass = inverse(isum);
             // b3DeltaQuatToRotation(rel, goal), negated and rotated by qa.
             const Q source = dot(rel, j.goal) < 0 ? -rel : rel;
@@ -258,19 +258,19 @@ __device__ void solve(Body *bodies, Joint &j, bool useBias) {
             wa -= delta * iAxisA;
             wb += delta * iAxisB;
         }
-        const float dl = j.ids.z == 2
+        const float dl = is<kinds>(j, 2)
             ? sphericalLimit(angle - j.limits.x, dot(wb - wa, axis), axisMass.w, j.bounds.x, useBias)
             : limitImpulse(angle - j.limits.x, dot(wb - wa, axis), axisMass.w, j.bounds.x, useBias);
         j.bounds.x += dl;
         wa -= dl * iAxisA;
         wb += dl * iAxisB;
-        const float du = j.ids.z == 2
+        const float du = is<kinds>(j, 2)
             ? sphericalLimit(j.limits.y - angle, dot(wa - wb, axis), axisMass.w, j.bounds.y, useBias)
             : limitImpulse(j.limits.y - angle, dot(wa - wb, axis), axisMass.w, j.bounds.y, useBias);
         j.bounds.y += du;
         wa += du * iAxisA;
         wb -= du * iAxisB;
-        if (j.ids.z == 2) {
+        if (is<kinds>(j, 2)) {
             const float swingAngle = 2.0f * atan2b(sqrtf(dot(xy(rel), xy(rel))),
                                                   sqrtf(rel.z * rel.z + rel.w * rel.w));
             const V swing = xyz(j.swingAxis);
@@ -281,7 +281,7 @@ __device__ void solve(Body *bodies, Joint &j, bool useBias) {
             wb -= ds * (ib * swing);
         }
     }
-    if (j.ids.z == 1) {
+    if (is<kinds>(j, 1)) {
         const V x = {1, 0, 0}, y = {0, 1, 0};
         const V px = 0.5f * rotate(qa, rel.w * x + cross(xyz(rel), x));
         const V py = 0.5f * rotate(qa, rel.w * y + cross(xyz(rel), y));
@@ -303,7 +303,7 @@ __device__ void solve(Body *bodies, Joint &j, bool useBias) {
     const Matrix k =
         Matrix{{mm, 0, 0}, {0, mm, 0}, {0, 0, mm}} - (mul(sa, mul(ia, sa)) + mul(sb, mul(ib, sb)));
     const V rhs = cdot + cs.x * separation;
-    const V response = j.ids.z == 2 ? pointConstraint(ia, ib, ra, rb, mm, rhs) : inverse(k) * rhs;
+    const V response = is<kinds>(j, 2) ? pointConstraint(ia, ib, ra, rb, mm, rhs) : inverse(k) * rhs;
     const V p = -cs.y * response - cs.z * xyz(j.linear);
     j.linear = pack(xyz(j.linear) + p);
     va -= a.mass.x * p;

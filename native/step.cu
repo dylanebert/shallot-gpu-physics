@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <node_api.h>
 #include <cfloat>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -138,12 +139,18 @@ __global__ void prepareBodies(Body *bodies, unsigned count) {
     b.dp = {};
     b.dq = {0, 0, 0, 1};
 }
+// A batch's joint types, one bit per type, fixed when it is created: a type it does
+// not hold compiles out, and a batch of one type takes its branch without a test.
+template <unsigned kinds> __device__ bool is(const Joint &j, unsigned type) {
+    return (kinds >> type & 1) && (kinds == 1u << type || j.ids.z == type);
+}
+template <unsigned kinds>
 __global__ void prepareJoints(const Body *bodies, Joint *joints, unsigned count) {
     auto i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count)
         return;
     auto &j = joints[i];
-    if (j.ids.z == 3)
+    if (is<kinds>(j, 3))
         return;
     const auto &a = bodies[j.ids.x];
     const auto &b = bodies[j.ids.y];
@@ -165,6 +172,8 @@ __global__ void prepareJoints(const Body *bodies, Joint *joints, unsigned count)
     j.swingAxis = pack(swing, reciprocal(dot(swing, mul(sum, swing))));
     j.twistAxis = pack(jac, reciprocal(dot(jac, mul(sum, jac))));
 }
+// Only a batch with a force body reads forces.
+template <bool forced>
 __global__ void velocities(Body *bodies, unsigned count, V gravity, const float *forces,
                            unsigned nb, unsigned forceBody) {
     auto i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -174,7 +183,7 @@ __global__ void velocities(Body *bodies, unsigned count, V gravity, const float 
     if (b.mass.x == 0)
         return;
     b.v = pack(xyz(b.v) + h * gravity, b.v.w);
-    if (forces && i % nb == forceBody)
+    if (forced && i % nb == forceBody)
         b.v.x += h * b.mass.x * forces[i / nb];
     b.w = pack(xyz(b.w) + h * mul(inertia(b), xyz(b.torque)), b.w.w);
     const Q q = quat(b.dq, b.q);
@@ -194,6 +203,30 @@ __global__ void velocities(Body *bodies, unsigned count, V gravity, const float 
 #include "box-sphere.cuh"
 #include "contacts.cuh"
 #include "actions.cuh"
+
+// Variants for the joint-type sets (bit t for type t) the shipped scenes hold: Go1
+// {revolute}, cartpole {prismatic, revolute}, the humanoid {revolute, spherical} and the
+// ragdoll {revolute, spherical, filter}. Every other set takes the all-types variant, last.
+using Sets = std::integer_sequence<unsigned, 0b0010, 0b0011, 0b0110, 0b1110, 0b1111>;
+constexpr unsigned setCount = Sets::size();
+template <unsigned... sets> unsigned variantOf(unsigned kinds, std::integer_sequence<unsigned, sets...>) {
+    const unsigned list[] = {sets...};
+    for (unsigned i = 0; i + 1 < setCount; ++i)
+        if (list[i] == kinds)
+            return i;
+    return setCount - 1;
+}
+template <Mode mode, unsigned... sets>
+constexpr std::array<void (*)(Scene), setCount> coloredVariants(std::integer_sequence<unsigned, sets...>) {
+    return {colored<mode, sets>...};
+}
+template <Mode mode> constexpr auto coloredKinds = coloredVariants<mode>(Sets{});
+template <unsigned... sets>
+constexpr std::array<void (*)(const Body *, Joint *, unsigned), setCount>
+prepareVariants(std::integer_sequence<unsigned, sets...>) {
+    return {prepareJoints<sets>...};
+}
+constexpr auto prepareKinds = prepareVariants(Sets{});
 
 struct WordRows {
     unsigned *data[4];
@@ -284,7 +317,7 @@ struct Step {
     Buffer rows[4], backup[4], initial[4], drives, targets;
     Buffer shapes, colors, order, offsets, contactIndex, mask, states, mismatch;
     Buffer forces, motors, motorGroups, actions;
-    unsigned worlds, nb, nj, forceBody = 0;
+    unsigned worlds, nb, nj, forceBody = 0, kinds = 0, variant = 0;
     PlanarReset planar{};
     V gravity;
     Scene scene;
@@ -389,27 +422,27 @@ void advance(Step &s, unsigned substep, unsigned stage, StepEvents *profile = nu
     const unsigned nb = s.worlds * s.nb, nj = s.worlds * s.nj;
     const auto scene = s.scene;
     PROFILE_LAUNCH(prepareBodies, blocks(nb), scene.bodies, nb);
-    PROFILE_LAUNCH(prepareJoints, blocks(nj), scene.bodies, scene.joints, nj);
+    PROFILE_LAUNCH(prepareKinds[s.variant], blocks(nj), scene.bodies, scene.joints, nj);
     if (scene.nc) {
         PROFILE_LAUNCH(updatePairs, blocks(s.worlds), scene);
         PROFILE_LAUNCH(prepareContacts, blocks(s.worlds * scene.nc), scene);
         PROFILE_LAUNCH(updateGraph, blocks(s.worlds), scene);
     }
     for (unsigned i = 0; i < 4; ++i) {
-        PROFILE_LAUNCH(velocities, blocks(nb), scene.bodies, nb, s.gravity,
-                       s.forces.as<float>(), s.nb, s.forceBody);
+        PROFILE_LAUNCH((s.forces.bytes ? velocities<true> : velocities<false>), blocks(nb),
+                       scene.bodies, nb, s.gravity, s.forces.as<float>(), s.nb, s.forceBody);
         if (i == substep && stage == 0)
             return;
-        PROFILE_LAUNCH(colored<Warm>, s.worlds, scene);
+        PROFILE_LAUNCH(coloredKinds<Warm>[s.variant], s.worlds, scene);
         if (i == substep && stage == 1)
             return;
-        PROFILE_LAUNCH(colored<Solve>, s.worlds, scene);
+        PROFILE_LAUNCH(coloredKinds<Solve>[s.variant], s.worlds, scene);
         if (i == substep && stage == 2)
             return;
         PROFILE_LAUNCH(positions, blocks(nb), scene.bodies, nb);
         if (i == substep && stage == 3)
             return;
-        PROFILE_LAUNCH(colored<Relax>, s.worlds, scene);
+        PROFILE_LAUNCH(coloredKinds<Relax>[s.variant], s.worlds, scene);
         if (i == substep && stage == 4)
             return;
     }
@@ -469,9 +502,12 @@ napi_value create(napi_env env, napi_callback_info info) {
             throw std::runtime_error("Invalid row size");
         if (i == 1) {
             const auto data = static_cast<const unsigned *>(host.data);
-            for (size_t k = 0; k < host.bytes / 4; k += 92)
+            for (size_t k = 0; k < host.bytes / 4; k += 92) {
                 if (data[k + 2] > 3)
                     throw std::runtime_error("Unsupported CUDA joint type");
+                s->kinds |= 1u << data[k + 2];
+            }
+            s->variant = variantOf(s->kinds, Sets{});
         }
         upload(s->rows[i], host);
         s->backup[i].allocate(host.bytes);
@@ -684,6 +720,11 @@ napi_value command(napi_env env, napi_callback_info info) {
         const auto source = view(env, args[3], napi_float32_array);
         if (offset > row.bytes || source.bytes > row.bytes - offset)
             throw std::runtime_error("Invalid row write size");
+        // The batch's kernel variants hold only the joint types it was created with.
+        const auto words = static_cast<const unsigned *>(source.data);
+        for (size_t k = 0; op == 10 && k < source.bytes / 4; ++k)
+            if ((offset / 4 + k) % 92 == 2 && (words[k] > 3 || !(s.kinds >> words[k] & 1)))
+                throw std::runtime_error("Joint type outside the batch's types");
         check(cudaMemcpy(row.as<char>() + offset, source.data, source.bytes, cudaMemcpyHostToDevice));
         break;
     }

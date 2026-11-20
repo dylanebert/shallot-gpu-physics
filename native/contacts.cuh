@@ -470,7 +470,7 @@ __global__ void storeContacts(Scene s) {
 }
 
 enum Mode { Warm, Solve, Relax, Restitution };
-template <Mode mode> __global__ void colored(Scene s) {
+template <Mode mode, unsigned kinds = 0> __global__ void colored(Scene s) {
     const unsigned world = blockIdx.x, lane = threadIdx.x;
     for (unsigned i = 0; i < s.colorCount; ++i) {
         const unsigned color = s.colors[i];
@@ -479,9 +479,9 @@ template <Mode mode> __global__ void colored(Scene s) {
             for (unsigned j = start + lane; j < end; j += 64) {
                 auto &joint = s.joints[world * s.nj + s.order[j]];
                 if constexpr (mode == Warm)
-                    warm(s.bodies, joint);
+                    warm<kinds>(s.bodies, joint);
                 else
-                    solve(s.bodies, joint, mode == Solve);
+                    solve<kinds>(s.bodies, joint, mode == Solve);
             }
         // Preserve joint-before-contact dispatch order, then fence the next color.
         __syncthreads();
