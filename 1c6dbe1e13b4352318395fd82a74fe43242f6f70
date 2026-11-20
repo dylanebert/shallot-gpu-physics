@@ -1,2 +1,2 @@
 stage: 6
-finding: The fallback test does not fail on an incorrect prepareJoints selection. For mask 0b1011, leave Warm/Solve/Relax on 0b1111 but dispatch prepareJoints<0b0011>: the two real joints get exactly the same preparation, while the filter gets prepared instead of skipped. The correctly selected colored kernels skip that filter, and tests/joint-kinds.gpu.test.ts compares only body rows, so this wrong dispatch is invisible. The reported revolute-only mutation does not cover this case. Least correction: also assert that distinguishable filter preparation fields remain untouched, or assert the actual preparation variant in the test.
+clean
