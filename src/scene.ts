@@ -1,4 +1,4 @@
-import type { Pose } from "./index";
+import type { Pose } from "./batch";
 
 export const BODY_FLOATS = 68;
 /** Stable float offsets in a body row; vectors use xyz, rotation uses xyzw. */

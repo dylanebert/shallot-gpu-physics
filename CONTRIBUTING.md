@@ -7,7 +7,7 @@ bun run lint
 bun run test
 ```
 
-- Import Shallot only through its public exports. Games use Shallot standard physics.
+- `./rows` exports scene rows, models and layouts without importing the engine. Only standard-physics modules import Shallot, through its public exports. Games use Shallot standard physics.
 - `peerDependencies` is the compatibility range; the dev dependency pins the published Shallot used for checks.
 - CUDA parity tests compare poses in every world against standard physics on their declared schedules. Keep the 1e-3 m / 1e-3 rad tolerances where the tests use them.
 - Show a changed assertion red with its behavior broken and record the result in the commit.

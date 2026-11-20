@@ -2,11 +2,11 @@ import { existsSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { type BatchRows, initialBroad, type StageStop } from "./batch";
 import { broadStride } from "./broadphase";
-import { cartpoleRows } from "./cartpole";
+import { cartpoleRows } from "./cartpole-rows";
 import { CONTACT_FLOATS, SHAPE_FLOATS } from "./contacts";
-import { GO1_HOME, GO1_KP, go1Joints, go1Model, go1Rows } from "./go1";
-import { humanoidModel, humanoidRows, motorGroups } from "./humanoid";
-import { ragdollRows } from "./ragdoll";
+import { GO1_HOME, GO1_KP, go1Joints, go1Model, go1Rows } from "./go1-rows";
+import { humanoidModel, humanoidRows, motorGroups } from "./humanoid-rows";
+import { ragdollRows } from "./ragdoll-rows";
 import { BODY_FLOATS, JOINT_FLOATS, type SceneRows } from "./scene";
 
 interface ResetDevicePointers {
