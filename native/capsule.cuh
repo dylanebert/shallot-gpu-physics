@@ -20,23 +20,6 @@ __device__ Segment clipSegment(Segment segment, V normal, float offset) {
     }
     return result;
 }
-// The WGSL port's top-face clip, in the box frame.
-__device__ Manifold boxCapsule(V ext, V p, V q, float r) {
-    Segment segment{{pack(p), pack(q, 65537)}, 2};
-    segment = clipSegment(segment, {1, 0, 0}, ext.x);
-    segment = clipSegment(segment, {-1, 0, 0}, ext.x);
-    segment = clipSegment(segment, {0, 0, 1}, ext.z);
-    segment = clipSegment(segment, {0, 0, -1}, ext.z);
-    if (segment.count != 2 || fminf(segment.vertices[0].y, segment.vertices[1].y) - ext.y > r + speculative)
-        return {};
-    Manifold m{{0, 1, 0}, 2};
-    for (unsigned k = 0; k < 2; ++k) {
-        const Q v = segment.vertices[k];
-        const float s = v.y - ext.y;
-        m.points[k] = {xyz(v) - (0.5f * (r + s)) * m.normal, s - r, v.w};
-    }
-    return m;
-}
 __device__ V pointSegment(V a, V b, V p) {
     const V d = b - a;
     const float alpha = dot(d, p - a);

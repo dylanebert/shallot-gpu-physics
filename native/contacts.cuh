@@ -226,6 +226,7 @@ __device__ Matrix matrixFromQuat(Q q) {
             {2 * (xy - zw), 1 - 2 * (xx + zz), 2 * (yz + xw)},
             {2 * (xz + yw), 2 * (yz - xw), 1 - 2 * (xx + yy)}};
 }
+#include "box-capsule.cuh"
 __device__ V perpendicular(V n) {
     return fabsf(n.x) > 0.5f ? unit({n.y, -n.x, 0}) : unit({0, n.z, -n.y});
 }
@@ -254,8 +255,15 @@ __global__ void prepareContacts(Scene s) {
     const V end = rotate(relativeQ, xyz(sb.b)) + relativeP;
     Manifold m;
     if (sa.info.y == 2) {
-        m = sb.info.y == 0 ? boxCapsule(xyz(sa.b), center, end, sb.a.w)
-                           : boxSphere(xyz(sa.b), center, sb.a.w, cache);
+        if (sb.info.y == 0) {
+            // The row tag distinguishes a CUDA capsule cache (even when empty) from the WGSL shortcut.
+            constexpr unsigned segmentCache = 1u << 19;
+            cache.x = float(static_cast<unsigned>(cache.x) & (segmentCache - 1));
+            m = boxCapsule(xyz(sa.b), xyz(sb.a), xyz(sb.b), relativeP, relativeQ, sb.a.w, cache);
+            cache.x += float(segmentCache);
+        } else {
+            m = boxSphere(xyz(sa.b), center, sb.a.w, cache);
+        }
     } else if (sb.info.y == 1) {
         m = segmentSphere(xyz(sa.a), xyz(sa.b), sa.a.w, center, sb.a.w, sa.info.y == 1);
     } else {
@@ -452,6 +460,9 @@ __global__ void storeContacts(Scene s) {
     if (i >= s.worlds * s.nc)
         return;
     auto &c = s.contacts[i];
+    // An empty manifold has no constraint to store, even when its broad-phase pair lives on.
+    if (!c.ids.w)
+        return;
     c.storedF = pack(c.friction.x * xyz(c.t1) + c.friction.y * xyz(c.t2), c.friction.w);
     c.storedR = c.rolling;
     for (unsigned k = 0; k < c.ids.w; ++k)

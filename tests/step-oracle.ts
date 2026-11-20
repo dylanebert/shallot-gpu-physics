@@ -291,25 +291,26 @@ export function humanoidScene(): StepScene {
 
 const NONE = 0xffffffff;
 
-function boxSphereCache(scene: SceneRows, words: Uint32Array, floats: Float32Array, o: number) {
+function boxConvexCache(scene: SceneRows, words: Uint32Array, floats: Float32Array, o: number) {
     const shapes = new Uint32Array(
         scene.shapes.buffer,
         scene.shapes.byteOffset,
         scene.shapes.length,
     );
-    if (
-        shapes[words[o + 4] * SHAPE_FLOATS + 1] !== SHAPE_KIND.box ||
-        shapes[words[o + 5] * SHAPE_FLOATS + 1] !== SHAPE_KIND.sphere
-    )
-        return undefined;
+    if (shapes[words[o + 4] * SHAPE_FLOATS + 1] !== SHAPE_KIND.box) return undefined;
+    const kind = shapes[words[o + 5] * SHAPE_FLOATS + 1];
     const packed = floats[o + 11];
+    // CUDA tags its four-bit capsule vertex lanes; WGSL doesn't have a capsule cache.
+    const segment = kind === SHAPE_KIND.capsule && (packed & (1 << 19)) !== 0;
+    if (!segment && kind !== SHAPE_KIND.sphere) return undefined;
     // b3ContactCache starts with metric, uint16 count, then the two arrays of uint8 indices.
-    const index = (i: number) => (packed >>> (3 + 3 * i)) & 7;
+    const index = (i: number) => (packed >>> (3 + (segment ? 4 : 3) * i)) & 7;
+    const endpoint = (i: number) => (segment ? (packed >>> (6 + 4 * i)) & 1 : 0);
     return [
         words[o + 15],
         (packed & 7) | (index(0) << 16) | (index(1) << 24),
-        index(2) | (index(3) << 8),
-        0,
+        index(2) | (index(3) << 8) | (endpoint(0) << 16) | (endpoint(1) << 24),
+        endpoint(2) | (endpoint(3) << 8),
     ];
 }
 /** The port's joint rows' warm-start impulses in box3d-oracle's JOINT_IMPULSES order, by row kind. */
@@ -419,7 +420,7 @@ export function portState(
             );
             return {
                 cache:
-                    boxSphereCache(scene, w, x, o) ??
+                    boxConvexCache(scene, w, x, o) ??
                     prior?.cache ??
                     new Array(CACHE_WORDS).fill(0),
                 id: w[o + 7],
