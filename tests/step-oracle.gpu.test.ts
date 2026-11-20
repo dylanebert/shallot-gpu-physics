@@ -58,7 +58,8 @@ import {
 
 // Three tiers. bun run test draws no randomly rounded run: here only the stage stop's native hold runs.
 // bun run qualify-oracle --short (QUALIFY_ORACLE=short) holds each scene over a short schedule with
-// every probe, the loop's check; bun run qualify-oracle (QUALIFY_ORACLE=full) over its full schedule,
+// every probe but ground friction, the loop's check; bun run qualify-oracle (QUALIFY_ORACLE=full) over
+// its full schedule with every probe,
 // with localized sensitivity, its printed JSON recorded in the commit that changes the port, the oracle
 // or the statistics. Each schedule has its own N and k and its own null runs: the scenes are judged by
 // an ensemble consistency test (step-oracle-world.ts), since box3d-oracle's bounds guarantee per
@@ -665,22 +666,26 @@ for (const backend of GO1_BACKENDS) {
         `${backend.name}: Go1: whole steps of the shared-input stage schedule match upstream`,
         async () => holdGo1(await backend.open(WORLDS), schedule(24, GO1_STEPS)),
     );
+    // Every world fails from step 1, so the short tier holds the probe over 4 steps.
     hold(
         `${backend.name}: Go1: reducing FR knee spring damping fails the consistency test`,
-        async () => holdGo1(await backend.open(WORLDS), 24, true),
+        async () => holdGo1(await backend.open(WORLDS), schedule(4, 24), true),
     );
 }
 
 // Each perturbation, including a gross readback error where a world may be excluded,
 // must fail the scene's consistency test over its schedule. The short schedules are
-// unchanged from the shader probes.
+// unchanged from the shader probes. The ground probe first fails at step 39, where the ragdoll
+// reaches the ground, so it runs only in the full tier; the contact probe scales the ground
+// contacts' cap too.
 const perturbations = [
     ["joint warm start's linear impulse scaled by 0.99", "joint", 4],
     ["contact friction cap scaled by 0.99", "contact", 41],
-    ["ground contacts' friction cap scaled by 0.99", "ground", 46],
+    ["ground contacts' friction cap scaled by 0.99", "ground", undefined],
 ] as const;
 for (const [name, kind, short] of perturbations) {
-    ragdollTest(`ragdoll: ${name} fails the consistency test`, async () => {
+    const run = short === undefined && !QUALIFY ? test.concurrent.skip : ragdollTest;
+    run(`ragdoll: ${name} fails the consistency test`, async () => {
         const rows = ragdollRows();
         const port = ragdollRows();
         if (kind !== "joint") {
@@ -694,7 +699,7 @@ for (const [name, kind, short] of perturbations) {
                 rows,
                 ragdollScene(),
                 batch,
-                schedule(short, 180),
+                schedule(short ?? 180, 180),
                 () => 0,
                 undefined,
                 undefined,
