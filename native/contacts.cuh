@@ -230,23 +230,23 @@ __device__ Matrix matrixFromQuat(Q q) {
 __device__ V perpendicular(V n) {
     return fabsf(n.x) > 0.5f ? unit({n.y, -n.x, 0}) : unit({0, n.z, -n.y});
 }
+// Fields are read and written in place: a copy of the row, indexed by point, lives in local memory.
 __global__ void prepareContacts(Scene s) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= s.worlds * s.nc)
+    if (i >= s.worlds * s.nc || !(s.contacts[i].shapes.z & 1))
         return;
-    auto c = s.contacts[i];
-    if (!(c.shapes.z & 1))
-        return;
-    if (!fatOverlap(s.broad + (i / s.nc) * s.broadStride, c.shapes.x, c.shapes.y)) {
-        c.shapes.z |= 4;
+    Contact &c = s.contacts[i];
+    const uint4 ids = c.ids, shapes = c.shapes;
+    unsigned flags = shapes.z;
+    if (!fatOverlap(s.broad + (i / s.nc) * s.broadStride, shapes.x, shapes.y)) {
+        c.shapes.z = flags | 4;
         c.ids.w = 0;
-        s.contacts[i] = c;
         return;
     }
-    const auto &a = s.bodies[c.ids.x];
-    const auto &b = s.bodies[c.ids.y];
-    const auto &sa = s.shapes[c.shapes.x];
-    const auto &sb = s.shapes[c.shapes.y];
+    const auto &a = s.bodies[ids.x];
+    const auto &b = s.bodies[ids.y];
+    const auto &sa = s.shapes[shapes.x];
+    const auto &sb = s.shapes[shapes.y];
     const V originAB = roundedAdd(xyz(a.origin), -xyz(b.origin));
     const Q relativeQ = invMulQuat(a.q, b.q);
     const V relativeP = invRotate(a.q, -originAB);
@@ -271,22 +271,22 @@ __global__ void prepareContacts(Scene s) {
     }
     const Matrix ma = matrixFromQuat(a.q);
     const V n = ma * m.normal, t1 = perpendicular(n), t2 = cross(t1, n);
-    c.material.w = cache.x;
-    c.normal = pack(n, cache.y);
-    c.t1 = pack(t1);
-    c.t2 = pack(t2);
-    c.ca = {};
-    c.cb = {};
-    const bool wasTouching = (c.shapes.z & 2) != 0;
+    const bool wasTouching = (flags & 2) != 0;
     if (m.count && !wasTouching)
-        c.shapes.z |= 8;
+        flags |= 8;
     if (!m.count && wasTouching)
-        c.shapes.z |= 16;
+        flags |= 16;
     if (!m.count) {
+        c.material.w = cache.x;
+        c.normal = pack(n, cache.y);
+        c.t1 = pack(t1);
+        c.t2 = pack(t2);
+        c.ca = {};
+        c.cb = {};
+        c.shapes.z = flags;
         c.ids.w = 0;
         c.storedF = {};
         c.storedR = {};
-        s.contacts[i] = c;
         return;
     }
     const auto ia = inertia(a), ib = inertia(b);
@@ -301,7 +301,7 @@ __global__ void prepareContacts(Scene s) {
         const V ra = anchor - centerA, rb = (anchor + originAB) - centerB;
         const V an = cross(ra, n), bn = cross(rb, n);
         float old = 0;
-        for (unsigned j = 0; j < c.ids.w; ++j)
+        for (unsigned j = 0; j < ids.w; ++j)
             if (c.points[j].stored.y == mp.feature)
                 old = c.points[j].stored.x;
         auto &p = points[k];
@@ -315,6 +315,13 @@ __global__ void prepareContacts(Scene s) {
         weight += w;
     }
     const V ca = (1.0f / weight) * sumA, cb = (1.0f / weight) * sumB;
+    const V a1 = cross(ca, t1), a2 = cross(ca, t2), b1 = cross(cb, t1), b2 = cross(cb, t2);
+    const Q storedF = c.storedF;
+    c.material.w = cache.x;
+    c.normal = pack(n, cache.y);
+    c.t1 = pack(t1);
+    c.t2 = pack(t2);
+    c.shapes.z = flags;
     c.ids.w = m.count;
     for (unsigned k = 0; k < m.count; ++k) {
         points[k].impulse.w = length(xyz(points[k].ra) - ca);
@@ -322,13 +329,11 @@ __global__ void prepareContacts(Scene s) {
     }
     c.ca = pack(ca);
     c.cb = pack(cb);
-    const V a1 = cross(ca, t1), a2 = cross(ca, t2), b1 = cross(cb, t1), b2 = cross(cb, t2);
     c.tm = {mm + dot(a1, ia * a1) + dot(b1, ib * b1), dot(a1, ia * a2) + dot(b1, ib * b2),
             mm + dot(a2, ia * a2) + dot(b2, ib * b2), 0};
-    c.friction = {dot(xyz(c.storedF), t1), dot(xyz(c.storedF), t2),
-                  reciprocal(dot(n, (ia + ib) * n)), c.storedF.w};
+    c.friction = {dot(xyz(storedF), t1), dot(xyz(storedF), t2),
+                  reciprocal(dot(n, (ia + ib) * n)), storedF.w};
     c.rolling = c.storedR;
-    s.contacts[i] = c;
 }
 __device__ void warmContact(Body *bodies, const Contact &c) {
     if (!c.ids.w)
