@@ -1,3 +1,4 @@
+export * from "./ant-rows";
 export * from "./batch";
 export * from "./broadphase";
 export * from "./cartpole-rows";

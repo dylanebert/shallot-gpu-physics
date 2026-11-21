@@ -1,5 +1,6 @@
 import { existsSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
+import { antModel, antRows } from "./ant-rows";
 import { type BatchRows, initialBroad, type StageStop } from "./batch";
 import { broadStride } from "./broadphase";
 import { cartpoleRows } from "./cartpole-rows";
@@ -300,6 +301,35 @@ export class CudaCartpoleBatch extends CudaStep {
     /** Borrowed addresses in the current CUDA context, valid until dispose(). */
     devicePointers(): CartpoleDevicePointers {
         return this.addon.command(this.handle, 13);
+    }
+}
+
+export interface AntDevicePointers extends ResetDevicePointers {
+    actions: bigint;
+}
+
+/** Actions are world-major in MJCF actuator order. Reset poses and velocities are in scene units. */
+export class CudaAntBatch extends CudaStep {
+    constructor(worldCount: number, scale = 1, groundHalfExtent?: number) {
+        const model = antModel(scale);
+        const rows = new Float32Array(model.motors.length * 8);
+        const motors = words(rows);
+        model.motors.forEach(({ a, axis }, i) => {
+            rows.set([...axis, model.units.gear], i * 8);
+            motors[i * 8 + 4] = a;
+        });
+        const groups = Uint32Array.from(model.motors.flatMap(({ a, b }, i) => [a, b, 1, i, 0, 0]));
+        super(worldCount, antRows(scale, groundHalfExtent), { motors, groups });
+    }
+    setActions(actions: Float32Array) {
+        this.addon.command(this.handle, 16, actions);
+    }
+    applyActions() {
+        this.addon.command(this.handle, 17);
+    }
+    /** Borrowed addresses in the current CUDA context, valid until dispose(). */
+    devicePointers(): AntDevicePointers {
+        return this.addon.command(this.handle, 13) as AntDevicePointers;
     }
 }
 
