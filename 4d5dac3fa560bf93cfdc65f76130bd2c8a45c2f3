@@ -1,0 +1,2 @@
+stage: 4
+finding: The amended stage 4 check requires the other world counts to be recorded for the standing comparison. The standing draft records only 8192 worlds. The 2048/4096/16384 port rows in f1f2086 are from the runaway model, not the standing workload, and cannot fill that sweep. Record standing port rows at those counts alongside the repaired Warp sweep.
