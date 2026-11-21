@@ -22,6 +22,8 @@ import {
     BERKELEY_FLOOR_MATERIAL,
     BERKELEY_FRICTION,
     BERKELEY_GROUND_HALF_EXTENT,
+    BERKELEY_JOINT_HERTZ,
+    BERKELEY_SUB_STEP_COUNT,
     berkeleyFootHalfExtents,
     berkeleyJoints,
     berkeleyModel,
@@ -78,6 +80,7 @@ export function spawnBerkeleyHumanoid(
     if (!state.composed) throw new Error("spawnBerkeleyHumanoid requires BerkeleyHumanoidPlugin");
     const definition = world.resource(PhysicsWorldDefinition);
     definition.gravity = { x: 0, y: -9.81, z: 0 };
+    definition.subStepCount = BERKELEY_SUB_STEP_COUNT;
     definition.enableContinuous = false;
     definition.contactRecycleDistance = 0;
     definition.frictionCallback = (_world, a, idA, b, idB) =>
@@ -136,6 +139,7 @@ export function spawnBerkeleyHumanoid(
             dampingRatio: joint.dampingRatio,
             enableMotor: 1,
             maxMotorTorque: joint.maxMotorTorque,
+            constraintHertz: BERKELEY_JOINT_HERTZ,
             motorSpeed: 0,
         });
     }

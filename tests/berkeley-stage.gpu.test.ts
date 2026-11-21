@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { SOLVER_STAGES, type SolverStage } from "box3d-oracle/bin/step.ts";
 import {
     BERKELEY_HOME,
+    BERKELEY_SUB_STEP_COUNT,
     berkeleyFootHalfExtents,
     berkeleyJoints,
     berkeleyModel,
@@ -16,12 +17,14 @@ import { BOX3D_SHA, openStepOracle, portResult, portState } from "./step-oracle"
 
 const rows = berkeleyRows();
 const model = berkeleyModel();
+const joints = berkeleyJoints(model);
 const scene = berkeleyScene();
 const distance = (a: ArrayLike<number>, b: readonly number[]) =>
     Math.hypot(...b.map((x, i) => a[i] - x));
 const HOLD_STEPS = 2;
 const jointLanes = [40, 41, 42, 44, 45, 64, 68, 72, 73];
-const stops = Array.from({ length: 4 }, (_, substep) =>
+const substepRate = 60 * BERKELEY_SUB_STEP_COUNT;
+const stops = Array.from({ length: BERKELEY_SUB_STEP_COUNT }, (_, substep) =>
     (Object.keys(SOLVER_STAGES) as SolverStage[]).map((stage) => ({ substep, stage })),
 ).flat();
 
@@ -103,6 +106,9 @@ for (const worlds of [1, 8192]) {
     test.skipIf(!cudaAvailable())(
         `CUDA: Berkeley stages from shared inputs in ${worlds} worlds`,
         async () => {
+            // Replay every substep in one world, and 0/5/10/15 at batch width.
+            const batchStops =
+                worlds === 1 ? stops : stops.filter(({ substep }) => substep % 5 === 0);
             const batch = new CudaBerkeleyHumanoidBatch(worlds);
             const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
             try {
@@ -184,7 +190,7 @@ for (const worlds of [1, 8192]) {
                     }
                     const limits = first && "limits" in setup ? setup.limits : undefined;
                     const limited = new Set<number>();
-                    for (const stop of stops) {
+                    for (const stop of batchStops) {
                         batch.restore();
                         batch.step(stop);
                         const label = `${stop.substep}/${stop.stage}`;
@@ -224,6 +230,15 @@ for (const worlds of [1, 8192]) {
                                 Math.min(actual[7 + limits], expected[7 + limits]) > 1e-6
                             )
                                 limited.add(i);
+                            if (
+                                stop.substep === 0 &&
+                                stop.stage === "solve" &&
+                                Math.abs(actual[6] - expected[6]) >=
+                                    (0.5 * joints[i].maxMotorTorque) / substepRate
+                            )
+                                throw new Error(
+                                    `${step} ${label} joint ${i}: friction motor ${actual[6]} vs ${expected[6]}`,
+                                );
                             const error =
                                 distance(actual, expected) / Math.max(1, Math.hypot(...expected));
                             worstJoint = Math.max(worstJoint, error);
@@ -320,7 +335,7 @@ for (const worlds of [1, 8192]) {
                 console.log({
                     worlds,
                     scenarios: schedule.length,
-                    stageStops: schedule.length * HOLD_STEPS * stops.length,
+                    stageStops: schedule.length * HOLD_STEPS * batchStops.length,
                     worstStage,
                     worstJoint,
                     worstPosition,

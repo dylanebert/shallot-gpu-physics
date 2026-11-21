@@ -210,6 +210,8 @@ export const BERKELEY_HOME = [
 ] as const;
 export const BERKELEY_GROUND_HALF_EXTENT = 50;
 export const BERKELEY_FRICTION = 0.6;
+export const BERKELEY_SUB_STEP_COUNT = 16;
+export const BERKELEY_JOINT_HERTZ = 240;
 export const BERKELEY_FLOOR_MATERIAL = 1n;
 export const berkeleyFootHalfExtents: V3 = [0.08, 0.0275, 0.006];
 const mjcfQuaternion = ([w, x, y, z]: Q4): Q4 => {
@@ -273,7 +275,7 @@ export function berkeleyModel(
 const dot = (a: readonly number[], b: readonly number[]) => a.reduce((s, x, i) => s + x * b[i], 0);
 const clamp = (x: number, limit: number) => Math.min(limit, Math.max(-limit, x));
 
-/** Frame-sampled position drive, held across all four substeps. The joints solve damping and friction loss. */
+/** Frame-sampled position drive, held across all substeps. The joints solve damping and friction loss. */
 export function berkeleyTorques(rotations: readonly Q4[], targets: ArrayLike<number>): V3[] {
     const model = berkeleyModel();
     const torques = model.map(() => [0, 0, 0] as V3);
@@ -404,6 +406,8 @@ export function berkeleyRows(groundHalfExtent = BERKELEY_GROUND_HALF_EXTENT): Sc
     if (colors.includes(22)) throw new Error("Berkeley joints must leave color 22 free");
     return {
         gravity: [0, -9.81, 0],
+        subStepCount: BERKELEY_SUB_STEP_COUNT,
+        jointHertz: BERKELEY_JOINT_HERTZ,
         bodyCount,
         jointCount,
         bodies,

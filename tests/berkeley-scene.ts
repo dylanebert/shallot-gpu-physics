@@ -3,6 +3,8 @@ import {
     BERKELEY_FLOOR_MATERIAL,
     BERKELEY_FRICTION,
     BERKELEY_GROUND_HALF_EXTENT,
+    BERKELEY_JOINT_HERTZ,
+    BERKELEY_SUB_STEP_COUNT,
     berkeleyFootHalfExtents,
     berkeleyJoints,
     berkeleyModel,
@@ -14,7 +16,7 @@ export function berkeleyScene(): StepScene {
         world: {
             gravity: [0, -9.81, 0],
             timeStep: 1 / 60,
-            subStepCount: 4,
+            subStepCount: BERKELEY_SUB_STEP_COUNT,
             maxFrictionMaterial: BERKELEY_FLOOR_MATERIAL,
         },
         bodies: [
@@ -76,6 +78,7 @@ export function berkeleyScene(): StepScene {
             dampingRatio: j.dampingRatio,
             enableMotor: true,
             maxMotorTorque: j.maxMotorTorque,
+            constraintHertz: BERKELEY_JOINT_HERTZ,
         })),
     };
 }

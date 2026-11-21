@@ -242,6 +242,12 @@ class CudaStep {
             return error instanceof Error ? error.message : String(error);
         }
     }
+    stepTiming() {
+        const values = new Float32Array(3);
+        this.addon.command(this.handle, 18, values);
+        const [h, jointHertz, contactHertz] = values;
+        return { h, jointHertz, contactHertz };
+    }
     dispose() {
         this.addon.command(this.handle, 9);
     }
@@ -326,12 +332,6 @@ export class CudaOp3Batch extends CudaStep {
     }
     profileStep(microseconds: Float32Array) {
         this.addon.command(this.handle, 11, microseconds);
-    }
-    stepTiming() {
-        const values = new Float32Array(3);
-        this.addon.command(this.handle, 18, values);
-        const [h, jointHertz, contactHertz] = values;
-        return { h, jointHertz, contactHertz };
     }
     /** Borrowed addresses in the current CUDA context, valid until dispose(). */
     devicePointers(): Op3DevicePointers {
