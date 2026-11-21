@@ -23,7 +23,7 @@ const basis = [
 const bodyIds = [[1, 2, 5, 8, 11], [3], [4], [6], [7], [9], [10], [12], [13]];
 
 for (const s of [1, 0.585]) {
-    test(`Ant at ${s}: every mass, COM and inertia tensor matches compiled MuJoCo`, () => {
+    test(`Ant at ${s}: compiled MuJoCo mass, COM and inertia with the link moment floor and child armature`, () => {
         const { bodies } = antModel(s);
         expect(bodies).toHaveLength(bodyIds.length);
         for (const [i, ids] of bodyIds.entries()) {
@@ -42,11 +42,15 @@ for (const s of [1, 0.585]) {
             for (const part of parts) {
                 const [w, x, y, z] = part.iquat;
                 const axes = basis.map((axis) => rotate([x, y, z, w], axis));
+                // Named difference: Box3D floors each movable leg link's principal
+                // moments at 2e-4 kg m² before scale and armature. The merged
+                // torso already clears the floor; its fixed parts are unmodified.
+                const moments = i === 0 ? part.inertia : part.inertia.map((m) => Math.max(m, 2e-4));
                 const d = part.ipos.map((v, k) => v - center[k]);
                 for (let r = 0; r < 3; r++) {
                     for (let c = 0; c < 3; c++) {
                         inertia[r][c] += axes.reduce(
-                            (sum, axis, k) => sum + part.inertia[k] * axis[r] * axis[c],
+                            (sum, axis, k) => sum + moments[k] * axis[r] * axis[c],
                             0,
                         );
                         inertia[r][c] += part.mass * ((r === c ? dot(d, d) : 0) - d[r] * d[c]);

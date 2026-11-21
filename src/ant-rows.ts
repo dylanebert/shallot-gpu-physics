@@ -1,6 +1,6 @@
 import { NO_ID } from "./broadphase";
 import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "./contacts";
-import { axisAngle, invert, qmul, rotate, UP } from "./humanoid-rows";
+import { axisAngle, invert, principalInertia, qmul, rotate, UP } from "./humanoid-rows";
 import { BODY_FLOATS, colorJoints, JOINT_FLOATS, type SceneRows } from "./scene";
 
 type V3 = [number, number, number];
@@ -26,7 +26,7 @@ export function antScale(s: number) {
 }
 
 // Brax 0.14.2 ant.xml: density 5, with massless sphere contacts on the ankles.
-function capsule(end: V3) {
+function capsule(end: V3, floor?: number) {
     const r = 0.08;
     const l = Math.hypot(...end);
     const cylinder = 5 * Math.PI * r * r * l;
@@ -38,7 +38,11 @@ function capsule(end: V3) {
     return {
         mass: cylinder + caps,
         center: end.map((x) => x / 2) as V3,
-        inertia: tensor(transverse, (axial - transverse) / (l * l), end),
+        inertia: principalInertia(
+            axisAngle([0, 0, 1], Math.atan2(end[1], end[0])),
+            [axial, transverse, transverse],
+            floor,
+        ),
     };
 }
 
@@ -60,7 +64,8 @@ export function antModel(scale = 1) {
     const torsoInertia = tensor((2 / 5) * sphereMass * 0.25 ** 2, 0, [0, 0, 0]);
     let torsoMass = sphereMass;
     for (const end of diagonals) {
-        const aux = capsule(end);
+        // Floor the translated links, not the fixed parts of the composite torso.
+        const aux = capsule(end, 0);
         torsoMass += aux.mass;
         const shift = tensor(aux.mass * Math.hypot(...aux.center) ** 2, -aux.mass, aux.center);
         for (let i = 0; i < 3; i++)
@@ -72,7 +77,11 @@ export function antModel(scale = 1) {
             rotation: UP,
             center: [0, 0, 0] as V3,
             mass: torsoMass * units.mass,
-            inertia: torsoInertia.map((row) => row.map((x) => x * units.inertia)),
+            // The fourfold symmetry makes the body axes principal axes.
+            inertia: principalInertia(
+                identity,
+                torsoInertia.map((row, i) => row[i]),
+            ).map((row) => row.map((x) => x * units.inertia)),
             foot: undefined as V3 | undefined,
         },
     ];

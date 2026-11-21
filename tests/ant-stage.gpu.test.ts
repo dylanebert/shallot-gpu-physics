@@ -102,12 +102,14 @@ for (const scale of [1, 0.585])
                         maxRot = 0,
                         maxVelocity = 0,
                         maxImpulse = 0;
-                    for (let step = 0; step < 164; step++) {
+                    // With floored link moments, the original 164-step ±0.01
+                    // schedule no longer reaches all the limits or inverts at 1x.
+                    for (let step = 0; step < 240; step++) {
                         const actions = Float32Array.from(
                             { length: count * 8 },
                             (_, i) =>
-                                0.01 *
-                                (Math.floor(step / 20) % 2 ? -1 : 1) *
+                                0.015 *
+                                (Math.floor(step / 25) % 2 ? -1 : 1) *
                                 (i % 4 === 0 || i % 4 === 3 ? -1 : 1),
                         );
                         batch.setActions(actions);
