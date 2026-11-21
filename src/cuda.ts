@@ -327,6 +327,12 @@ export class CudaOp3Batch extends CudaStep {
     profileStep(microseconds: Float32Array) {
         this.addon.command(this.handle, 11, microseconds);
     }
+    stepTiming() {
+        const values = new Float32Array(3);
+        this.addon.command(this.handle, 18, values);
+        const [h, jointHertz, contactHertz] = values;
+        return { h, jointHertz, contactHertz };
+    }
     /** Borrowed addresses in the current CUDA context, valid until dispose(). */
     devicePointers(): Op3DevicePointers {
         return this.addon.command(this.handle, 13);

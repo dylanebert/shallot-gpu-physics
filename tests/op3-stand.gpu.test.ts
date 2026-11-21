@@ -11,6 +11,25 @@ const LINEAR_SLOP = 0.005;
 const STEPS = 1000;
 
 test.skipIf(!cudaAvailable())(
+    "cuda: OP3 uses Box3D's float32 step timing",
+    () => {
+        const batch = new CudaOp3Batch(1);
+        try {
+            const dt = Math.fround(1 / 60);
+            const invH = Math.fround(16 * Math.fround(1 / dt));
+            expect(batch.stepTiming()).toEqual({
+                h: Math.fround(dt / 16),
+                jointHertz: Math.min(240, Math.fround(0.25 * invH)),
+                contactHertz: Math.min(30, Math.fround(0.125 * invH)),
+            });
+        } finally {
+            batch.dispose();
+        }
+    },
+    TIMEOUT.gpu,
+);
+
+test.skipIf(!cudaAvailable())(
     "cuda: an OP3 step does not change a live cartpole batch",
     () => {
         const control = new CudaCartpoleBatch(1);

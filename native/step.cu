@@ -502,8 +502,6 @@ napi_value create(napi_env env, napi_callback_info info) {
     check(napi_get_value_double(env, args[20], &jointHertz));
     if (!s->subStepCount || !(jointHertz >= 0 && std::isfinite(jointHertz)))
         throw std::runtime_error("Invalid scene step parameters");
-    constexpr float stepRate = 60.0f;
-    const float invH = stepRate * s->subStepCount, h = 1.0f / invH;
     s->worlds = integer(env, args[0]);
     s->nb = integer(env, args[1]);
     s->nj = integer(env, args[2]);
@@ -690,8 +688,15 @@ napi_value create(napi_env env, napi_callback_info info) {
                 s->order.as<unsigned>(),
                 s->offsets.as<unsigned>(),
                 s->hulls.as<hullSat::HullRow>()};
-    s->timing = {h, fminf(float(jointHertz), 0.25f * invH),
-                 fminf(defaultContactHertz, 0.125f * invH)};
+    if (s->subStepCount == 4 && float(jointHertz) >= defaultJointHertz) {
+        s->timing = {defaultH, defaultJointHertz, defaultContactHertz};
+    } else {
+        // Box3D rounds the frame interval before deriving h and inv_h separately.
+        constexpr float dt = 1.0f / 60.0f, invDt = 1.0f / dt;
+        const float h = dt / s->subStepCount, invH = s->subStepCount * invDt;
+        s->timing = {h, fminf(float(jointHertz), 0.25f * invH),
+                     fminf(defaultContactHertz, 0.125f * invH)};
+    }
     auto owner = std::make_unique<std::unique_ptr<Step>>(std::move(s));
     napi_value handle;
     check(napi_create_external(
@@ -856,6 +861,18 @@ napi_value command(napi_env env, napi_callback_info info) {
             throw std::runtime_error("No action table");
         applyMotorActions(s);
         break;
+    case 18: {
+        if (argc != 3)
+            throw std::runtime_error("Expected step timing destination");
+        const auto out = view(env, args[2], napi_float32_array);
+        if (out.bytes != 3 * sizeof(float))
+            throw std::runtime_error("Invalid step timing destination size");
+        auto *values = static_cast<float *>(out.data);
+        values[0] = s.timing.h;
+        values[1] = s.timing.jointHertz;
+        values[2] = s.timing.contactHertz;
+        break;
+    }
     default:
         throw std::runtime_error("Unknown CUDA operation");
     }
