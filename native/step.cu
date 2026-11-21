@@ -736,6 +736,8 @@ napi_value command(napi_env env, napi_callback_info info) {
             check(cudaMemcpy(s.states.data, states.data, states.bytes, cudaMemcpyHostToDevice));
         LAUNCH(resetWorlds, blocks(s.worlds), s.words(s.rows), s.words(s.initial), s.nb, s.worlds,
                s.mask.as<unsigned>(), s.states.as<Q>(), s.planar);
+        if (s.scene.ns && s.states.bytes)
+            LAUNCH(finalizeShapes, blocks(s.worlds * s.scene.ns), s.scene, s.mask.as<unsigned>());
         break;
     }
     case 8: {
@@ -798,6 +800,8 @@ napi_value command(napi_env env, napi_callback_info info) {
     case 14:
         LAUNCH(resetWorlds, blocks(s.worlds), s.words(s.rows), s.words(s.initial), s.nb, s.worlds,
                s.mask.as<unsigned>(), s.states.as<Q>(), s.planar);
+        if (s.scene.ns && s.states.bytes)
+            LAUNCH(finalizeShapes, blocks(s.worlds * s.scene.ns), s.scene, s.mask.as<unsigned>());
         break;
     case 15:
     case 16: {

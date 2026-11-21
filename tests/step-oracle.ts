@@ -300,6 +300,13 @@ function boxConvexCache(scene: SceneRows, words: Uint32Array, floats: Float32Arr
     if (shapes[words[o + 4] * SHAPE_FLOATS + 1] !== SHAPE_KIND.box) return undefined;
     const kind = shapes[words[o + 5] * SHAPE_FLOATS + 1];
     const packed = floats[o + 11];
+    if (kind === SHAPE_KIND.box || kind === SHAPE_KIND.hull)
+        return [
+            words[o + 15],
+            (packed & 7) | (((packed >>> 3) & 255) << 8) | (((packed >>> 11) & 255) << 16),
+            0,
+            0,
+        ];
     // CUDA tags its four-bit capsule vertex lanes.
     const segment = kind === SHAPE_KIND.capsule && (packed & (1 << 19)) !== 0;
     if (!segment && kind !== SHAPE_KIND.sphere) return undefined;
@@ -313,6 +320,21 @@ function boxConvexCache(scene: SceneRows, words: Uint32Array, floats: Float32Arr
         endpoint(2) | (endpoint(3) << 8),
     ];
 }
+function portFeatureId(scene: SceneRows, shapeA: number, shapeB: number, feature: number) {
+    const shapes = new Uint32Array(
+        scene.shapes.buffer,
+        scene.shapes.byteOffset,
+        scene.shapes.length,
+    );
+    if (
+        shapes[shapeA * SHAPE_FLOATS + 1] !== SHAPE_KIND.box ||
+        shapes[shapeB * SHAPE_FLOATS + 1] < SHAPE_KIND.box
+    )
+        return feature;
+    // CUDA packs the owner/index pairs into 18 bits so the row float stays exact.
+    return ((feature & 511) << 16) | (((feature >>> 17) & 1) << 8) | ((feature >>> 9) & 255);
+}
+
 /** The port's joint rows' warm-start impulses in box3d-oracle's JOINT_IMPULSES order, by row kind. */
 const JOINT_LANES: Record<number, number[]> = {
     // Prismatic: perpendicular (linear.xy), angular (angular.xyz), no spring or motor, limits (bounds.xy).
@@ -430,7 +452,12 @@ export function portState(
                 color: w[o + 2] === NONE ? -1 : w[o + 2],
                 points: touching
                     ? Array.from({ length: w[o + 3] }, (_, k) => ({
-                          featureId: x[o + 52 + 16 * k + 13],
+                          featureId: portFeatureId(
+                              scene,
+                              w[o + 4],
+                              w[o + 5],
+                              x[o + 52 + 16 * k + 13],
+                          ),
                           normalImpulse: x[o + 52 + 16 * k + 12],
                       }))
                     : [],
@@ -572,7 +599,7 @@ export function portResult(
                 points: Array.from({ length: touching ? w[o + 3] : 0 }, (_, k) => {
                     const po = o + 52 + 16 * k;
                     return {
-                        featureId: x[po + 13],
+                        featureId: portFeatureId(scene, w[o + 4], w[o + 5], x[po + 13]),
                         anchorA: v3(x, po),
                         anchorB: v3(x, po + 4),
                         separation: x[po + 14],

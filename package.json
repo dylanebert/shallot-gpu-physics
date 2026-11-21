@@ -51,6 +51,6 @@
         "@biomejs/biome": "^2.5.13",
         "@dylanebert/shallot": "0.10.3",
         "@types/bun": "^1.4.3",
-        "box3d-oracle": "github:dylanebert/box3d-oracle#90ebe1ebdaa48a52bf28f66373acc5bf49782e8f"
+        "box3d-oracle": "github:dylanebert/box3d-oracle#56482822e9fe0e123b2af05deedf39c556dbb2c1"
     }
 }

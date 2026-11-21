@@ -258,18 +258,21 @@ template <unsigned kinds> __device__ void solve(Body *bodies, Joint &j, bool use
             wa -= delta * iAxisA;
             wb += delta * iAxisB;
         }
-        const float dl = is<kinds>(j, 2)
-            ? sphericalLimit(angle - j.limits.x, dot(wb - wa, axis), axisMass.w, j.bounds.x, useBias)
-            : limitImpulse(angle - j.limits.x, dot(wb - wa, axis), axisMass.w, j.bounds.x, useBias);
-        j.bounds.x += dl;
-        wa -= dl * iAxisA;
-        wb += dl * iAxisB;
-        const float du = is<kinds>(j, 2)
-            ? sphericalLimit(j.limits.y - angle, dot(wa - wb, axis), axisMass.w, j.bounds.y, useBias)
-            : limitImpulse(j.limits.y - angle, dot(wa - wb, axis), axisMass.w, j.bounds.y, useBias);
-        j.bounds.y += du;
-        wa += du * iAxisA;
-        wb -= du * iAxisB;
+        // Unlimited revolutes still solve the spring and friction motor above.
+        if (is<kinds>(j, 2) || j.limits.w == 0) {
+            const float dl = is<kinds>(j, 2)
+                ? sphericalLimit(angle - j.limits.x, dot(wb - wa, axis), axisMass.w, j.bounds.x, useBias)
+                : limitImpulse(angle - j.limits.x, dot(wb - wa, axis), axisMass.w, j.bounds.x, useBias);
+            j.bounds.x += dl;
+            wa -= dl * iAxisA;
+            wb += dl * iAxisB;
+            const float du = is<kinds>(j, 2)
+                ? sphericalLimit(j.limits.y - angle, dot(wa - wb, axis), axisMass.w, j.bounds.y, useBias)
+                : limitImpulse(j.limits.y - angle, dot(wa - wb, axis), axisMass.w, j.bounds.y, useBias);
+            j.bounds.y += du;
+            wa += du * iAxisA;
+            wb -= du * iAxisB;
+        }
         if (is<kinds>(j, 2)) {
             const float swingAngle = 2.0f * atan2b(sqrtf(dot(xy(rel), xy(rel))),
                                                   sqrtf(rel.z * rel.z + rel.w * rel.w));

@@ -7,6 +7,7 @@ import { cartpoleRows } from "./cartpole-rows";
 import { CONTACT_FLOATS, SHAPE_FLOATS } from "./contacts";
 import { GO1_HOME, GO1_KP, go1Joints, go1Model, go1Rows } from "./go1-rows";
 import { humanoidModel, humanoidRows, motorGroups } from "./humanoid-rows";
+import { OP3_CONTROL, OP3_HOME, op3Joints, op3Rows } from "./op3-rows";
 import { ragdollRows } from "./ragdoll-rows";
 import { BODY_FLOATS, JOINT_FLOATS, type SceneRows } from "./scene";
 
@@ -18,6 +19,11 @@ interface ResetDevicePointers {
 }
 
 export interface Go1DevicePointers extends ResetDevicePointers {
+    targets: bigint;
+}
+
+export interface Op3DevicePointers extends ResetDevicePointers {
+    /** 20 float32 target angles per world in MJCF actuator order. */
     targets: bigint;
 }
 
@@ -277,6 +283,40 @@ export class CudaGo1Batch extends CudaStep {
     }
     /** Borrowed addresses in the current CUDA context, valid until dispose(). */
     devicePointers(): Go1DevicePointers {
+        return this.addon.command(this.handle, 13);
+    }
+}
+
+export class CudaOp3Batch extends CudaStep {
+    constructor(worldCount: number, scale = 1, groundHalfExtent?: number) {
+        const scene = op3Rows(scale, groundHalfExtent);
+        const drive = Float32Array.from(
+            op3Joints(scale).flatMap((j) => [
+                ...j.frame,
+                ...j.frame,
+                0,
+                -OP3_CONTROL,
+                OP3_CONTROL,
+                j.maxForce,
+                j.kp,
+            ]),
+        );
+        super(worldCount, scene, { drive });
+        this.setTargets(
+            Float32Array.from(
+                { length: worldCount * OP3_HOME.length },
+                (_, i) => OP3_HOME[i % OP3_HOME.length],
+            ),
+        );
+    }
+    setTargets(targets: Float32Array) {
+        this.addon.command(this.handle, 0, targets);
+    }
+    applyTargets() {
+        this.addon.command(this.handle, 1);
+    }
+    /** Borrowed addresses in the current CUDA context, valid until dispose(). */
+    devicePointers(): Op3DevicePointers {
         return this.addon.command(this.handle, 13);
     }
 }

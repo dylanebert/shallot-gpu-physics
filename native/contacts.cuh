@@ -157,11 +157,13 @@ __global__ void updateGraph(Scene s) {
         list[++list[0]] = i;
     }
 }
-__global__ void finalizeShapes(Scene s) {
+__global__ void finalizeShapes(Scene s, const unsigned *resetMask = nullptr) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= s.worlds * s.ns)
         return;
     const unsigned world = i / s.ns, k = i % s.ns;
+    if (resetMask && !resetMask[world])
+        return;
     const auto &shape = s.shapes[k];
     const auto &b = s.bodies[world * s.nb + shape.info.x];
     if (b.mass.x == 0)

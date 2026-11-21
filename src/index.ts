@@ -20,5 +20,6 @@ export {
     humanoidModel,
     spawnHumanoid,
 } from "./humanoid";
+export * from "./op3";
 export { spawnRagdoll } from "./ragdoll";
 export { BODY_LAYOUT, colorJoints } from "./scene";
