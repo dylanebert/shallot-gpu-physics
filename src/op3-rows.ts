@@ -1,6 +1,15 @@
 import { NO_ID } from "./broadphase";
 import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "./contacts";
-import { axisAngle, conjugate, invert, qmul, rotate, twistAngle, UP } from "./humanoid-rows";
+import {
+    axisAngle,
+    conjugate,
+    invert,
+    principalInertia,
+    qmul,
+    rotate,
+    twistAngle,
+    UP,
+} from "./humanoid-rows";
 import data from "./op3-model.json";
 import { BODY_FLOATS, colorJoints, JOINT_FLOATS, type SceneRows } from "./scene";
 
@@ -49,16 +58,9 @@ export function op3Model(scale = 1) {
             rotations.push(rotation);
             const [w, x, y, z] = principal;
             const n = Math.hypot(w, x, y, z);
-            const q = [x / n, y / n, z / n, w / n];
-            const axes = [rotate(q, [1, 0, 0]), rotate(q, [0, 1, 0]), rotate(q, [0, 0, 1])];
             // Carry the joint-space rotor on the child center inertia, as in Go1.
-            const inertia = axes.map((_, row) =>
-                axes.map(
-                    (__, col) =>
-                        f.inertia *
-                        (axes.reduce((sum, a, k) => sum + moments[k] * a[row] * a[col], 0) +
-                            (axis ? 0.045 * axis[row] * axis[col] : 0)),
-                ),
+            const inertia = principalInertia([x / n, y / n, z / n, w / n], moments).map((row, r) =>
+                row.map((m, c) => f.inertia * (m + (axis ? 0.045 * axis[r] * axis[c] : 0))),
             );
             return {
                 name,

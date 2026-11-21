@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { MIN_PRINCIPAL_MOMENT } from "../src/humanoid-rows";
 import data from "../src/op3-model.json";
 import { op3Joints, op3Model, op3Rows, op3Scale } from "../src/op3-rows";
 
@@ -26,7 +27,10 @@ for (const scale of [1, s]) {
         const model = op3Model(scale);
         for (const [i, b] of model.entries()) {
             const trace = b.inertia.reduce((sum, row, j) => sum + row[j], 0);
-            const principalSum = data[i].moments.reduce((sum, moment) => sum + moment, 0);
+            const principalSum = data[i].moments.reduce(
+                (sum, moment) => sum + Math.max(moment, MIN_PRINCIPAL_MOMENT),
+                0,
+            );
             expect(trace - principalSum * scale ** 5).toBeCloseTo(
                 i === 0 ? 0 : 0.045 * scale ** 5,
                 12,

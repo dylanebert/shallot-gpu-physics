@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
+import { MIN_PRINCIPAL_MOMENT } from "../src/humanoid-rows";
 import { op3Model } from "../src/op3-rows";
 import compiled from "./fixtures/op3-mujoco.json";
 
 for (const scale of [1, 1.83]) {
-    test(`OP3 ${scale}x mass, COM and full inertia agree with compiled MuJoCo`, () => {
+    test(`OP3 ${scale}x mass, COM and floored inertia agree with compiled MuJoCo`, () => {
         const model = op3Model(scale);
         expect(model.map((body) => body.name)).toEqual(compiled.bodies.map((body) => body.name));
         for (const [i, ref] of compiled.bodies.entries()) {
@@ -19,7 +20,8 @@ for (const scale of [1, 1.83]) {
                 expect(actual.center[row]).toBeCloseTo(ref.center[row] * scale, 12);
                 for (let col = 0; col < 3; col++) {
                     const tensor = ref.moments.reduce(
-                        (sum, m, k) => sum + frame[row][k] * m * frame[col][k],
+                        (sum, m, k) =>
+                            sum + frame[row][k] * Math.max(m, MIN_PRINCIPAL_MOMENT) * frame[col][k],
                         0,
                     );
                     const armature = ref.axis ? 0.045 * ref.axis[row] * ref.axis[col] : 0;

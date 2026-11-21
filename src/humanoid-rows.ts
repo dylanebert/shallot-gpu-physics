@@ -254,6 +254,28 @@ export const rotate = (q: readonly number[], v: readonly number[]): V3 => {
     const p = qmul(qmul(q, [v[0], v[1], v[2], 0]), conjugate(q));
     return [p[0], p[1], p[2]];
 };
+/**
+ * Smallest principal moment a translated link carries, in kg m² at native scale.
+ * Box3D softens each joint's locked axes at up to 60 Hz on the lighter body's
+ * inertia, so a lock sags by the torque through it over that inertia times
+ * (2π 60 Hz)². MJCF links far lighter than their neighbours, which reduced
+ * coordinates never ask to hold a joint, then sag by radians and run away.
+ */
+export const MIN_PRINCIPAL_MOMENT = 2e-4;
+/** Inertia from a principal frame (xyzw) and moments, each floored at `floor`. */
+export function principalInertia(
+    frame: readonly number[],
+    moments: readonly number[],
+    floor = MIN_PRINCIPAL_MOMENT,
+): number[][] {
+    const axes = [rotate(frame, [1, 0, 0]), rotate(frame, [0, 1, 0]), rotate(frame, [0, 0, 1])];
+    const floored = moments.map((moment) => Math.max(moment, floor));
+    return axes.map((_, row) =>
+        axes.map((__, col) =>
+            axes.reduce((sum, axis, k) => sum + floored[k] * axis[row] * axis[col], 0),
+        ),
+    );
+}
 export const axisAngle = (axis: readonly number[], angle: number): Q4 => {
     const a = unit(axis),
         s = Math.sin(angle / 2);

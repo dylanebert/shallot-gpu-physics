@@ -1,6 +1,15 @@
 import { NO_ID } from "./broadphase";
 import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "./contacts";
-import { axisAngle, conjugate, invert, qmul, rotate, twistAngle, UP } from "./humanoid-rows";
+import {
+    axisAngle,
+    conjugate,
+    invert,
+    principalInertia,
+    qmul,
+    rotate,
+    twistAngle,
+    UP,
+} from "./humanoid-rows";
 import { BODY_FLOATS, colorJoints, JOINT_FLOATS, type SceneRows } from "./scene";
 
 type V3 = [number, number, number];
@@ -157,9 +166,6 @@ const hinges = {
 
 export const GO1_HOME = [0.1, 0.9, -1.8, -0.1, 0.9, -1.8, 0.1, 0.9, -1.8, -0.1, 0.9, -1.8] as const;
 export const GO1_ARMATURE = 0.005;
-// Box3D's maximal-coordinate solve cannot hold the knee's perpendicular lock
-// under full drive with the calf's MJCF long-axis moment of 3.58427e-5 kg m².
-const GO1_MIN_PRINCIPAL_MOMENT = 2e-4; // kg m²
 export const GO1_KP = 35;
 export const GO1_KD = 0.5;
 export const GO1_FOOT = { center: [0, 0, -0.213], radius: 0.023, friction: 0.6 } as const;
@@ -181,18 +187,9 @@ export function go1Model() {
         bodies.push({ position, rotation });
         const norm = Math.hypot(w, x, y, z);
         const principalFrame = [x / norm, y / norm, z / norm, w / norm];
-        const axes = [
-            rotate(principalFrame, [1, 0, 0]),
-            rotate(principalFrame, [0, 1, 0]),
-            rotate(principalFrame, [0, 0, 1]),
-        ];
-        const flooredMoments = moments.map((moment) => Math.max(moment, GO1_MIN_PRINCIPAL_MOMENT));
-        const inertia = axes.map((_, row) =>
-            axes.map(
-                (__, col) =>
-                    axes.reduce((v, axis, k) => v + flooredMoments[k] * axis[row] * axis[col], 0) +
-                    (hinge ? GO1_ARMATURE * hinge.axis[row] * hinge.axis[col] : 0),
-            ),
+        const floored = principalInertia(principalFrame, moments);
+        const inertia = floored.map((row, r) =>
+            row.map((x, c) => x + (hinge ? GO1_ARMATURE * hinge.axis[r] * hinge.axis[c] : 0)),
         );
         // Box3D's revolute angle is wrapped to ±pi. Subtract the midpoint from
         // its measured angle and limits; targets remain in MJCF coordinates.
