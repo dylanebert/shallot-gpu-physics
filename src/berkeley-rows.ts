@@ -1,6 +1,15 @@
 import { NO_ID } from "./broadphase";
 import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "./contacts";
-import { axisAngle, conjugate, invert, qmul, rotate, twistAngle, UP } from "./humanoid-rows";
+import {
+    axisAngle,
+    conjugate,
+    invert,
+    principalInertia,
+    qmul,
+    rotate,
+    twistAngle,
+    UP,
+} from "./humanoid-rows";
 import { BODY_FLOATS, colorJoints, JOINT_FLOATS, type SceneRows } from "./scene";
 
 type V3 = [number, number, number];
@@ -237,18 +246,9 @@ export function berkeleyModel(
             const position = jointOrigin.map((x, k) => x + worldShift[k]) as V3;
             poses.push({ position, rotation });
             const principal = qmul(invFrame, mjcfQuaternion(principalFrame));
-            const axes = [
-                rotate(principal, [1, 0, 0]),
-                rotate(principal, [0, 1, 0]),
-                rotate(principal, Z),
-            ];
             const axis = rotate(invFrame, Z);
-            const inertia = axes.map((_, row) =>
-                axes.map(
-                    (__, col) =>
-                        axes.reduce((sum, v, k) => sum + moments[k] * v[row] * v[col], 0) +
-                        (hinge?.armature ?? 0) * axis[row] * axis[col],
-                ),
+            const inertia = principalInertia(principal, moments).map((entries, row) =>
+                entries.map((value, col) => value + (hinge?.armature ?? 0) * axis[row] * axis[col]),
             );
             return {
                 name,

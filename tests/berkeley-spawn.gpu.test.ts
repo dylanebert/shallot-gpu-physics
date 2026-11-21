@@ -9,6 +9,7 @@ import {
     spawnBerkeleyHumanoid,
 } from "../src/berkeley";
 import { CudaBerkeleyHumanoidBatch, cudaAvailable } from "../src/cuda";
+import { MIN_PRINCIPAL_MOMENT } from "../src/humanoid-rows";
 import { BODY_FLOATS, JOINT_FLOATS, readPose } from "../src/scene";
 
 test("spawned Berkeley Humanoid installs MJCF mass and armature; CUDA agrees when available", async () => {
@@ -97,19 +98,20 @@ test("spawned Berkeley Humanoid installs MJCF mass and armature; CUDA agrees whe
             5.37812, 0.797, 0.897, 2.689, 0.35, 0.0993228, 0.507, 0.797, 0.897, 2.689, 0.35,
             0.0993223, 0.507,
         ];
+        // The shank and ankle-pitch entries include the Box3D principal-moment floor.
         const expectedTrace = [
             0.0900564 + 0.0815619 + 0.0530251,
             0.00165598 + 0.00124847 + 0.000774206 + 0.0056,
             0.0018904 + 0.0014613 + 0.000923049 + 0.0056,
             0.0191406 + 0.0181903 + 0.00583016 + 0.007614,
-            0.00161117 + 0.00159463 + 0.0000970556 + 0.0056,
-            0.0000820308 + 0.0000784322 + 0.00000934827 + 0.0056,
+            0.00161117 + 0.00159463 + MIN_PRINCIPAL_MOMENT + 0.0056,
+            3 * MIN_PRINCIPAL_MOMENT + 0.0056,
             0.00109422 + 0.000978734 + 0.000375399 + 0.0004941,
             0.00165632 + 0.00124845 + 0.000774613 + 0.0056,
             0.00189204 + 0.00146613 + 0.000918492 + 0.0056,
             0.0191386 + 0.0181883 + 0.00582996 + 0.007614,
-            0.00161117 + 0.00159463 + 0.0000970556 + 0.0056,
-            0.0000820306 + 0.0000784321 + 0.00000934825 + 0.0056,
+            0.00161117 + 0.00159463 + MIN_PRINCIPAL_MOMENT + 0.0056,
+            3 * MIN_PRINCIPAL_MOMENT + 0.0056,
             0.00109488 + 0.000978788 + 0.000376011 + 0.0004941,
         ];
         for (const [i, e] of entities.slice(1).entries()) {

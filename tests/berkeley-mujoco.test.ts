@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { berkeleyModel } from "../src/berkeley-rows";
+import { MIN_PRINCIPAL_MOMENT } from "../src/humanoid-rows";
 import compiled from "./fixtures/berkeley-mujoco.json";
 
 // Independent wxyz rotation matrix, mapping principal or box coordinates into MJCF body axes.
@@ -12,7 +13,7 @@ function matrix([w, x, y, z]: number[]) {
 }
 const dot = (a: number[], b: number[]) => a.reduce((sum, x, i) => sum + x * b[i], 0);
 
-test("Berkeley mass, COM and full inertia agree with compiled MuJoCo", () => {
+test("Berkeley mass, COM and inertia match compiled MuJoCo with the Box3D floor and rotor", () => {
     const model = berkeleyModel();
     expect(model.map((b) => b.name)).toEqual(compiled.bodies.map((b) => b.name));
     for (const [i, ref] of compiled.bodies.entries()) {
@@ -35,8 +36,10 @@ test("Berkeley mass, COM and full inertia agree with compiled MuJoCo", () => {
         for (const [row, axis] of axes.entries()) {
             expect(actual.center[row]).toBeCloseTo(dot(axis, center), 12);
             for (const [col, other] of axes.entries()) {
+                // Box3D floors the raw MuJoCo moments before adding the child-axis rotor.
                 const inertia = ref.moments.reduce(
-                    (sum, m, k) => sum + moments[row][k] * m * moments[col][k],
+                    (sum, m, k) =>
+                        sum + moments[row][k] * Math.max(m, MIN_PRINCIPAL_MOMENT) * moments[col][k],
                     0,
                 );
                 const rotor = hinge
