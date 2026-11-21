@@ -1,5 +1,6 @@
 export * from "./ant-rows";
 export * from "./batch";
+export * from "./berkeley-rows";
 export * from "./broadphase";
 export * from "./cartpole-rows";
 export * from "./contacts";

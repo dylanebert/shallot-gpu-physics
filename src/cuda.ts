@@ -2,6 +2,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { antModel, antRows } from "./ant-rows";
 import { type BatchRows, initialBroad, type StageStop } from "./batch";
+import { BERKELEY_HOME, berkeleyJoints, berkeleyModel, berkeleyRows } from "./berkeley-rows";
 import { broadStride } from "./broadphase";
 import { cartpoleRows } from "./cartpole-rows";
 import { CONTACT_FLOATS, SHAPE_FLOATS } from "./contacts";
@@ -245,30 +246,31 @@ export class CudaRagdollBatch extends CudaStep {
     }
 }
 
-export class CudaGo1Batch extends CudaStep {
-    constructor(worldCount: number) {
-        const scene = go1Rows();
-        const model = go1Model();
-        const joints = go1Joints(model);
+/** Low-level position-drive batch for scenes with revolute actuator rows. */
+export class CudaPositionBatch extends CudaStep {
+    constructor(
+        worldCount: number,
+        scene: SceneRows,
+        joints: readonly Pick<ReturnType<typeof go1Joints>[number], "b" | "frameA" | "frameB">[],
+        home: readonly number[],
+        parameters: (body: number) => {
+            midpoint: number;
+            range: readonly number[];
+            maxForce: number;
+            kp: number;
+        },
+    ) {
         const drive = Float32Array.from(
             joints.flatMap((j) => {
-                const body = model[j.b - 1];
-                const hinge = body.hinge!;
-                return [
-                    ...j.frameA,
-                    ...j.frameB,
-                    body.midpoint,
-                    ...hinge.range,
-                    hinge.maxForce,
-                    GO1_KP,
-                ];
+                const d = parameters(j.b - 1);
+                return [...j.frameA, ...j.frameB, d.midpoint, ...d.range, d.maxForce, d.kp];
             }),
         );
         super(worldCount, scene, { drive });
         this.setTargets(
             Float32Array.from(
                 { length: worldCount * scene.jointCount },
-                (_, i) => GO1_HOME[i % scene.jointCount],
+                (_, i) => home[i % scene.jointCount],
             ),
         );
     }
@@ -318,6 +320,30 @@ export class CudaOp3Batch extends CudaStep {
     /** Borrowed addresses in the current CUDA context, valid until dispose(). */
     devicePointers(): Op3DevicePointers {
         return this.addon.command(this.handle, 13);
+    }
+}
+
+export class CudaGo1Batch extends CudaPositionBatch {
+    constructor(worldCount: number) {
+        const model = go1Model();
+        super(worldCount, go1Rows(), go1Joints(model), GO1_HOME, (i) => ({
+            ...model[i].hinge!,
+            midpoint: model[i].midpoint,
+            kp: GO1_KP,
+        }));
+    }
+}
+
+export class CudaBerkeleyHumanoidBatch extends CudaPositionBatch {
+    constructor(worldCount: number, groundHalfExtent?: number) {
+        const model = berkeleyModel();
+        super(
+            worldCount,
+            berkeleyRows(groundHalfExtent),
+            berkeleyJoints(model),
+            BERKELEY_HOME,
+            (i) => ({ ...model[i].hinge!, midpoint: model[i].midpoint }),
+        );
     }
 }
 

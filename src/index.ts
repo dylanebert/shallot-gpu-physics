@@ -1,7 +1,14 @@
 export { AntPlugin, applyAntActions, spawnAnt } from "./ant";
 export { ANT_ACTION_COUNT, ANT_GROUND_HALF_EXTENT, antModel, antScale } from "./ant-rows";
 export type { BatchRows, Pose, StageStop } from "./batch";
-
+export {
+    applyBerkeleyHumanoidTargets,
+    BERKELEY_GROUND_HALF_EXTENT,
+    BERKELEY_HOME,
+    BerkeleyHumanoidPlugin,
+    berkeleyModel,
+    spawnBerkeleyHumanoid,
+} from "./berkeley";
 export { cartpole, spawnCartpole } from "./cartpole";
 export {
     applyGo1Targets,
