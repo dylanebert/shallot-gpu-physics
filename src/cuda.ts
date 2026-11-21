@@ -367,6 +367,9 @@ export class CudaAntBatch extends CudaStep {
     applyActions() {
         this.addon.command(this.handle, 17);
     }
+    profileStep(microseconds: Float32Array) {
+        this.addon.command(this.handle, 11, microseconds);
+    }
     /** Borrowed addresses in the current CUDA context, valid until dispose(). */
     devicePointers(): AntDevicePointers {
         return this.addon.command(this.handle, 13) as AntDevicePointers;

@@ -1,11 +1,14 @@
-import { CudaGo1Batch } from "../src/cuda";
+import { CudaAntBatch, CudaGo1Batch } from "../src/cuda";
 
-// Match go1.ts: home targets on device, four substeps at 60 Hz, physics only.
+// Physics only: fixed controls on device, four substeps at 60 Hz.
 // Qualification on a shared host requires the external GPU lock and load gates.
 const worlds = Number(process.argv[2] ?? 8192);
 const steps = Number(process.argv[3] ?? 1000);
 if (!Number.isSafeInteger(steps) || steps < 1) throw new Error("Invalid rollout length");
-const batch = new CudaGo1Batch(worlds);
+const task = process.argv[4] ?? "go1";
+if (task !== "go1" && task !== "ant") throw new Error("Expected go1 or ant");
+// Ant holds the default zero controls on device; motor application is still timed.
+const batch = task === "ant" ? new CudaAntBatch(worlds) : new CudaGo1Batch(worlds);
 try {
     batch.capture();
     for (let i = 0; i < 32; i++) {
@@ -29,6 +32,7 @@ try {
                 steps,
                 depth,
                 seconds,
+                millisecondsPerBatchedStep: elapsed / steps,
                 simSecondsPerSecond: (worlds * steps) / 60 / seconds,
             }),
         );
@@ -36,7 +40,7 @@ try {
 
     // Launch order in native/step.cu. Sum each substep's contribution to its pass.
     const labels = [
-        "applyTargets",
+        task === "ant" ? "applyActions" : "applyTargets",
         "prepareBodies",
         "prepareJoints",
         "updatePairs",
