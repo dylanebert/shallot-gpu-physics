@@ -422,25 +422,45 @@ __device__ Manifold collide(Hull a, Hull b, V p, Q q, float limit, Cache &cache)
     }
     return m;
 }
-__device__ Manifold collideBoxes(V extA, V extB, V p, Q q, float limit, Cache &cache) {
-    constexpr HalfEdge edges[] = {
+struct HullRow {
+    V center;
+    float innerRadius;
+    unsigned vertexCount, faceCount, edgeCount;
+    V vertices[64];
+    Plane planes[64];
+    HalfEdge edges[256];
+    unsigned char vertexEdges[64], faceEdges[64];
+    __device__ Hull view() const {
+        return {vertices, planes, edges, int(vertexCount), int(faceCount), int(edgeCount),
+                vertexEdges, faceEdges, center, innerRadius};
+    }
+};
+static_assert(sizeof(HullRow) == 2716);
+
+struct Box {
+    V vertices[8];
+    Plane planes[6];
+    __device__ Box(V ext) : planes{{{-1,0,0}, ext.x}, {{1,0,0}, ext.x}, {{0,-1,0}, ext.y},
+                                    {{0,1,0}, ext.y}, {{0,0,-1}, ext.z}, {{0,0,1}, ext.z}} {
+        for (unsigned i = 0; i < 8; ++i)
+            vertices[i] = boxPoint(ext, i);
+    }
+    const HalfEdge edges[24] = {
         {2,0,2}, {1,5,17}, {1,0,4}, {5,3,20}, {5,0,6}, {6,4,23},
         {6,0,0}, {2,2,18}, {0,1,10}, {3,5,21}, {3,1,12}, {7,2,16},
         {7,1,14}, {4,4,19}, {4,1,8}, {0,3,22}, {3,2,7}, {2,5,9},
         {6,2,11}, {7,4,5}, {1,3,15}, {0,5,1}, {4,3,3}, {5,4,13},
     };
-    constexpr unsigned char vertices[] = {8, 1, 0, 9, 13, 3, 5, 11};
-    constexpr unsigned char faces[] = {0, 8, 16, 20, 19, 21};
-    V a[8], b[8];
-    for (unsigned i = 0; i < 8; ++i) {
-        a[i] = boxPoint(extA, i);
-        b[i] = boxPoint(extB, i);
+    const unsigned char vertexEdges[8] = {8, 1, 0, 9, 13, 3, 5, 11};
+    const unsigned char faceEdges[6] = {0, 8, 16, 20, 19, 21};
+    __device__ Hull view() const {
+        return {vertices, planes, edges, 8, 6, 24, vertexEdges, faceEdges, {},
+                fminf(planes[1].offset, fminf(planes[3].offset, planes[5].offset))};
     }
-    const Plane pa[] = {{{-1,0,0}, extA.x}, {{1,0,0}, extA.x}, {{0,-1,0}, extA.y},
-                        {{0,1,0}, extA.y}, {{0,0,-1}, extA.z}, {{0,0,1}, extA.z}};
-    const Plane pb[] = {{{-1,0,0}, extB.x}, {{1,0,0}, extB.x}, {{0,-1,0}, extB.y},
-                        {{0,1,0}, extB.y}, {{0,0,-1}, extB.z}, {{0,0,1}, extB.z}};
-    return collide({a, pa, edges, 8, 6, 24, vertices, faces, {}, fminf(extA.x, fminf(extA.y, extA.z))},
-                   {b, pb, edges, 8, 6, 24, vertices, faces, {}, fminf(extB.x, fminf(extB.y, extB.z))}, p, q, limit, cache);
+};
+
+__device__ Manifold collideBoxes(V extA, V extB, V p, Q q, float limit, Cache &cache) {
+    const Box a(extA), b(extB);
+    return collide(a.view(), b.view(), p, q, limit, cache);
 }
 } // namespace hullSat

@@ -47,14 +47,17 @@ export function initialBroad(scene: SceneRows, words: number): Uint32Array {
         const origin = [0, 1, 2].map((k) => p[k] - center[k]);
         let lower: number[], upper: number[];
         if (shapeIds[o + 1] === SHAPE_KIND.box) {
-            // A static box: its rotated extents, inflated by the speculative distance twice.
+            // A box uses rotated half-extents rather than capsule endpoints.
             const ext = scene.shapes.subarray(o + 8, o + 11);
             const axes = [rotate(q, [1, 0, 0]), rotate(q, [0, 1, 0]), rotate(q, [0, 0, 1])];
             const half = [0, 1, 2].map((k) =>
                 axes.reduce((sum, axis, i) => sum + Math.abs(axis[k]) * ext[i], 0),
             );
-            lower = origin.map((v, k) => v - half[k] - 2 * speculative);
-            upper = origin.map((v, k) => v + half[k] + 2 * speculative);
+            const offset = rotate(q, scene.shapes.subarray(o + 4, o + 7));
+            const padding =
+                speculative + (dynamic(shapeIds[o]) ? scene.shapes[o + 11] : speculative);
+            lower = origin.map((v, k) => v + offset[k] - half[k] - padding);
+            upper = origin.map((v, k) => v + offset[k] + half[k] + padding);
         } else {
             const r = scene.shapes[o + 7],
                 margin = scene.shapes[o + 11];

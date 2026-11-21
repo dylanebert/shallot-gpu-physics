@@ -21,6 +21,8 @@ export interface SceneRows {
     contacts: Uint32Array;
     /** Scene-local shape rows shared by every world. */
     shapes: Float32Array;
+    /** Packed convex hull geometry for CUDA shape rows of kind hull. */
+    hulls?: Uint32Array;
     contactColors: number[];
     /** Contacts enter colors as they touch, as Box3D's constraint graph adds them;
      * otherwise each row keeps the color it was built with. */

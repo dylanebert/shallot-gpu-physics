@@ -16,6 +16,7 @@ struct Contact {
 static_assert(sizeof(Shape) == 12 * sizeof(float));
 constexpr unsigned contactFloats = sizeof(Contact) / sizeof(float);
 static_assert(contactFloats == 116);
+namespace hullSat { struct HullRow; }
 struct Scene {
     unsigned worlds, nb, nj, nc, ns, broadStride, colorBound, colorCount;
     Body *bodies;
@@ -27,6 +28,7 @@ struct Scene {
     const unsigned *colors;
     const unsigned *order;
     const unsigned *offsets;
+    const hullSat::HullRow *hulls;
 };
 constexpr unsigned none = 0xffffffffu, broadHeader = 28;
 constexpr float speculative = 0.02f;
@@ -167,7 +169,18 @@ __global__ void finalizeShapes(Scene s) {
     const V p = xyz(b.origin) + rotate(b.q, xyz(shape.a));
     const V q = xyz(b.origin) + rotate(b.q, xyz(shape.b));
     const V r = splat(shape.a.w), extra = splat(speculative);
-    const V lower = min(p, q) - r - extra, upper = max(p, q) + r + extra;
+    V lower = min(p, q) - r, upper = max(p, q) + r;
+    if (shape.info.y == 2) {
+        const auto ext = xyz(shape.b);
+        lower = upper = p + rotate(b.q, boxPoint(ext, 0));
+        for (unsigned j = 1; j < 8; ++j) {
+            const V v = p + rotate(b.q, boxPoint(ext, j));
+            lower = min(lower, v);
+            upper = max(upper, v);
+        }
+    }
+    lower = lower - extra;
+    upper = upper + extra;
     auto fat = s.broad + world * s.broadStride + broadHeader + 8 * k;
     if (anyGreater(readCorner(fat), lower) || anyGreater(upper, readCorner(fat + 4))) {
         const V margin = splat(shape.b.w);
@@ -258,12 +271,17 @@ __global__ void prepareContacts(Scene s) {
     const V end = rotate(relativeQ, xyz(sb.b)) + relativeP;
     Manifold m;
     if (sa.info.y == 2) {
-        if (sb.info.y == 2) {
+        if (sb.info.y >= 2) {
             const unsigned packed = static_cast<unsigned>(cache.x);
             hullSat::Cache sat{cache.y, static_cast<hullSat::AxisType>(packed & 7),
                                static_cast<unsigned char>(packed >> 3), static_cast<unsigned char>(packed >> 11), 0};
             const V offset = xyz(sa.a);
-            m = hullSat::collideBoxes(xyz(sa.b), xyz(sb.b), center - offset, relativeQ, speculative, sat);
+            if (sb.info.y == 2) {
+                m = hullSat::collideBoxes(xyz(sa.b), xyz(sb.b), center - offset, relativeQ, speculative, sat);
+            } else {
+                const hullSat::Box box(xyz(sa.b));
+                m = hullSat::collide(box.view(), s.hulls[sb.info.z].view(), relativeP - offset, relativeQ, speculative, sat);
+            }
             for (unsigned k = 0; k < m.count; ++k)
                 m.points[k].position = m.points[k].position + offset;
             cache = {float(unsigned(sat.type) | (unsigned(sat.indexA) << 3) | (unsigned(sat.indexB) << 11)), sat.separation};

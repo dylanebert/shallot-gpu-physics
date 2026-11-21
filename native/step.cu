@@ -315,7 +315,7 @@ struct Buffer {
 };
 struct Step {
     Buffer rows[4], backup[4], initial[4], drives, targets;
-    Buffer shapes, colors, order, offsets, contactIndex, mask, states, mismatch;
+    Buffer shapes, hulls, colors, order, offsets, contactIndex, mask, states, mismatch;
     Buffer forces, motors, motorGroups, actions;
     unsigned worlds, nb, nj, forceBody = 0, kinds = 0, variant = 0;
     PlanarReset planar{};
@@ -422,7 +422,8 @@ void advance(Step &s, unsigned substep, unsigned stage, StepEvents *profile = nu
     const unsigned nb = s.worlds * s.nb, nj = s.worlds * s.nj;
     const auto scene = s.scene;
     PROFILE_LAUNCH(prepareBodies, blocks(nb), scene.bodies, nb);
-    PROFILE_LAUNCH(prepareKinds[s.variant], blocks(nj), scene.bodies, scene.joints, nj);
+    if (nj)
+        PROFILE_LAUNCH(prepareKinds[s.variant], blocks(nj), scene.bodies, scene.joints, nj);
     if (scene.nc) {
         PROFILE_LAUNCH(updatePairs, blocks(s.worlds), scene);
         PROFILE_LAUNCH(prepareContacts, blocks(s.worlds * scene.nc), scene);
@@ -464,10 +465,10 @@ napi_value guarded(napi_env env, napi_callback_info info) {
     }
 }
 napi_value create(napi_env env, napi_callback_info info) {
-    size_t argc = 18;
-    napi_value args[18];
+    size_t argc = 19;
+    napi_value args[19];
     check(napi_get_cb_info(env, info, &argc, args, nullptr, nullptr));
-    if (argc != 18)
+    if (argc != 19)
         throw std::runtime_error(
             "Expected dimensions, gravity, rows, drive, shapes and color schedule");
     auto s = std::make_unique<Step>();
@@ -475,7 +476,7 @@ napi_value create(napi_env env, napi_callback_info info) {
     s->nb = integer(env, args[1]);
     s->nj = integer(env, args[2]);
     const auto gravity = view(env, args[3], napi_float32_array);
-    if (!s->worlds || s->worlds > 65535 || s->nb < 2 || s->nb > 32 || !s->nj || gravity.bytes != 12)
+    if (!s->worlds || s->worlds > 65535 || s->nb < 2 || s->nb > 32 || gravity.bytes != 12)
         throw std::runtime_error("Invalid scene dimensions");
     s->forceBody = integer(env, args[13]);
     if (s->forceBody < s->nb) {
@@ -542,14 +543,52 @@ napi_value create(napi_env env, napi_callback_info info) {
         std::memcpy(&value, hostShapes + 12 * i + 1, 4);
         return value;
     };
-    for (unsigned i = 0; i < ns; ++i)
-        if (kind(i) > 2)
-            throw std::runtime_error("Unsupported CUDA shape type");
+    const auto hulls = view(env, args[18], napi_uint32_array);
+    const unsigned nh = hulls.bytes / sizeof(hullSat::HullRow);
+    if (hulls.bytes % sizeof(hullSat::HullRow))
+        throw std::runtime_error("Invalid CUDA hull row size");
+    for (unsigned i = 0; i < nh; ++i) {
+        hullSat::HullRow h;
+        std::memcpy(&h, static_cast<const char *>(hulls.data) + i * sizeof(h), sizeof(h));
+        if (h.vertexCount < 4 || h.vertexCount > 64 || h.faceCount < 4 || h.faceCount > 64 ||
+            h.edgeCount < 6 || h.edgeCount > 256 || h.edgeCount % 2)
+            throw std::runtime_error("Invalid CUDA hull counts");
+        for (unsigned j = 0; j < h.edgeCount; ++j) {
+            const auto e = h.edges[j];
+            if (e.origin >= h.vertexCount || e.face >= h.faceCount || e.next >= h.edgeCount)
+                throw std::runtime_error("Invalid CUDA hull edge");
+        }
+        for (unsigned j = 0; j < h.faceCount; ++j) {
+            unsigned start = h.faceEdges[j], edge = start, count = 0;
+            do {
+                if (edge >= h.edgeCount || h.edges[edge].face != j || ++count > h.edgeCount)
+                    throw std::runtime_error("Invalid CUDA hull face loop");
+                edge = h.edges[edge].next;
+            } while (edge != start);
+            if (count < 3 || count > hullSat::maxClipPoints)
+                throw std::runtime_error("Invalid CUDA hull face size");
+        }
+        for (unsigned j = 0; j < h.vertexCount; ++j) {
+            unsigned start = h.vertexEdges[j], edge = start, count = 0;
+            do {
+                if (edge >= h.edgeCount || h.edges[edge].origin != j || ++count > h.edgeCount)
+                    throw std::runtime_error("Invalid CUDA hull vertex loop");
+                edge = h.edges[edge ^ 1].next;
+            } while (edge != start);
+        }
+    }
+    for (unsigned i = 0; i < ns; ++i) {
+        const unsigned type = kind(i);
+        unsigned index;
+        std::memcpy(&index, hostShapes + 12 * i + 2, 4);
+        if (type > 3 || (type == 3 && index >= nh))
+            throw std::runtime_error("Unsupported CUDA shape type or hull index");
+    }
     const auto hostContacts =
         static_cast<const unsigned *>(view(env, args[6], napi_uint32_array).data);
     for (unsigned i = 0; i < nc; ++i) {
         const unsigned a = hostContacts[contactFloats * i + 4], b = hostContacts[contactFloats * i + 5];
-        if (a >= ns || b >= ns || kind(b) == 2 || (kind(a) == 1 && kind(b) != 1))
+        if (a >= ns || b >= ns || kind(a) == 3 || (kind(b) >= 2 && kind(a) != 2) || (kind(a) == 1 && kind(b) != 1))
             throw std::runtime_error("Unsupported CUDA contact pair order");
     }
     unsigned bound = 0;
@@ -559,6 +598,7 @@ napi_value create(napi_env env, napi_callback_info info) {
         if (hostBodies[i * 68 + 24] != 0)
             ++bound;
     upload(s->shapes, shapes);
+    upload(s->hulls, hulls);
     upload(s->colors, colors);
     upload(s->order, order);
     upload(s->offsets, offsets);
@@ -616,7 +656,8 @@ napi_value create(napi_env env, napi_callback_info info) {
                 s->contactIndex.as<unsigned>(),
                 s->colors.as<unsigned>(),
                 s->order.as<unsigned>(),
-                s->offsets.as<unsigned>()};
+                s->offsets.as<unsigned>(),
+                s->hulls.as<hullSat::HullRow>()};
     auto owner = std::make_unique<std::unique_ptr<Step>>(std::move(s));
     napi_value handle;
     check(napi_create_external(

@@ -7,7 +7,7 @@ extern "C" {
 
 namespace {
 using namespace hullSat;
-struct Box {
+struct TestHull {
     V vertices[64];
     Plane planes[64];
     HalfEdge edges[256];
@@ -27,7 +27,7 @@ struct Result {
     Manifold cold, warm;
     Cache coldCache, warmCache;
 };
-__global__ void axes(const Box *boxes, const Case *cases, Result *results, int count) {
+__global__ void axes(const TestHull *boxes, const Case *cases, Result *results, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count)
         return;
@@ -44,8 +44,8 @@ __global__ void axes(const Box *boxes, const Case *cases, Result *results, int c
     result.warm = collide(a, b, c.p, c.q, 0.02f, result.warmCache);
 }
 V vector(b3Vec3 v) { return {v.x, v.y, v.z}; }
-Box box(const b3HullData *hull) {
-    Box out{};
+TestHull box(const b3HullData *hull) {
+    TestHull out{};
     out.vertexCount = hull->vertexCount;
     out.faceCount = hull->faceCount;
     out.edgeCount = hull->edgeCount;
@@ -68,13 +68,62 @@ Box box(const b3HullData *hull) {
 }
 }
 
-int main() {
+int integrationFixture() {
+    const auto a = b3MakeBoxHull(0.65f, 0.31f, 0.52f), b = b3MakeBoxHull(0.41f, 0.52f, 0.28f);
+    auto *cylinder = b3CreateCylinder(0.82f, 0.42f, -0.41f, 12);
+    const auto src = box(cylinder);
+    HullRow row{};
+    row.center = src.center;
+    row.innerRadius = src.innerRadius;
+    row.vertexCount = src.vertexCount;
+    row.faceCount = src.faceCount;
+    row.edgeCount = src.edgeCount;
+    std::memcpy(row.vertices, src.vertices, sizeof(row.vertices));
+    std::memcpy(row.planes, src.planes, sizeof(row.planes));
+    std::memcpy(row.edges, src.edges, sizeof(row.edges));
+    std::memcpy(row.vertexEdges, src.vertexEdges, sizeof(row.vertexEdges));
+    std::memcpy(row.faceEdges, src.faceEdges, sizeof(row.faceEdges));
+    unsigned words[sizeof(row) / 4];
+    std::memcpy(words, &row, sizeof(row));
+    for (const unsigned word : words)
+        printf("%u ", word);
+    puts("");
+    for (int kind = 0; kind < 2; ++kind) {
+        const auto *shape = kind ? cylinder : &b.base;
+        for (int tipped = 0; tipped < 2; ++tipped) {
+            const auto q = b3MakeQuatFromAxisAngle({1, 0, 0}, tipped ? 0.43f : 0.0f);
+            const b3Vec3 p{0, (kind ? 0.68f : 0.79f) + (tipped ? 0.03f : 0.0f), 0};
+            b3LocalManifoldPoint points[4]{};
+            b3LocalManifold m{};
+            m.points = points;
+            b3SATCache cache{};
+            b3CollideHulls(&m, 4, &a.base, shape, {p, q}, &cache);
+            if (!m.pointCount)
+                return 1;
+            printf("%d %.9g %.9g %.9g %.9g %.9g %.9g %.9g %d %.9g %.9g %.9g", kind,
+                   p.x, p.y, p.z, q.v.x, q.v.y, q.v.z, q.s, m.pointCount, m.normal.x, m.normal.y, m.normal.z);
+            for (int i = 0; i < m.pointCount; ++i) {
+                const auto pt = m.points[i];
+                const unsigned id = pt.pair.index1 | (unsigned(pt.pair.owner1) << 8) |
+                                    (unsigned(pt.pair.index2) << 9) | (unsigned(pt.pair.owner2) << 17);
+                printf(" %.9g %.9g %.9g %.9g %u", pt.point.x, pt.point.y, pt.point.z, pt.separation, id);
+            }
+            puts("");
+        }
+    }
+    b3DestroyHull(cylinder);
+    return 0;
+}
+
+int main(int argc, char **) {
+    if (argc > 1)
+        return integrationFixture();
     constexpr int count = 2048;
     const auto a = b3MakeBoxHull(0.65f, 0.31f, 0.52f), b = b3MakeBoxHull(0.41f, 0.52f, 0.28f);
-    Box *boxes;
+    TestHull *boxes;
     Case *cases;
     Result *results;
-    check(cudaMallocManaged(&boxes, 3 * sizeof(Box)));
+    check(cudaMallocManaged(&boxes, 3 * sizeof(TestHull)));
     check(cudaMallocManaged(&cases, count * sizeof(Case)));
     check(cudaMallocManaged(&results, count * sizeof(Result)));
     boxes[0] = box(&a.base);
@@ -84,8 +133,16 @@ int main() {
     b3AxisQuery expected[count];
     b3LocalManifoldPoint expectedPoints[count][2][4]{};
     b3LocalManifold expectedManifolds[count][2]{};
-    bool hits[count];
-    unsigned coverage[2][3]{};
+    bool hits[count][2];
+    unsigned coverage[2][2][3]{};
+    auto cover = [](unsigned (&seen)[3], const b3LocalManifold &m, const b3SATCache &cache) {
+        if (!m.pointCount)
+            ++seen[0];
+        else if ((cache.type == b3_faceAxisA || cache.type == b3_faceAxisB) && fabsf(cache.separation) < 0.02f)
+            ++seen[1];
+        else if (cache.type == b3_edgePairAxis && cache.separation < -0.02f)
+            ++seen[2];
+    };
     unsigned seed = 113;
     auto sample = [&] {
         seed = 1664525u * seed + 1013904223u;
@@ -99,13 +156,8 @@ int main() {
         cold.points = expectedPoints[i][0];
         b3SATCache cache{};
         b3CollideHulls(&cold, 4, &a.base, other, xf, &cache);
-        auto &seen = coverage[i & 1];
-        if (!cold.pointCount)
-            ++seen[0];
-        else if ((cache.type == b3_faceAxisA || cache.type == b3_faceAxisB) && fabsf(cache.separation) < 0.02f)
-            ++seen[1];
-        else if (cache.type == b3_edgePairAxis && cache.separation < -0.02f)
-            ++seen[2];
+        cover(coverage[i & 1][0], cold, cache);
+        hits[i][0] = cache.hit;
         const V coldP = vector(xf.p);
         xf.p.x += 0.002f;
         cases[i] = {vector(xf.p), coldP, {q.v.x, q.v.y, q.v.z, q.s},
@@ -113,7 +165,8 @@ int main() {
         auto &warm = expectedManifolds[i][1];
         warm.points = expectedPoints[i][1];
         b3CollideHulls(&warm, 4, &a.base, other, xf, &cache);
-        hits[i] = cache.hit && warm.pointCount == 0;
+        cover(coverage[i & 1][1], warm, cache);
+        hits[i][1] = cache.hit;
         expected[i] = b3ComputeSeparatingAxis(&a.base, other, xf, false);
     }
     axes<<<count / 64, 64>>>(boxes, cases, results, count);
@@ -122,6 +175,11 @@ int main() {
         for (int warm = 0; warm < 2; ++warm) {
             const auto &m = warm ? results[i].warm : results[i].cold;
             const auto &ref = expectedManifolds[i][warm];
+            const auto cache = warm ? results[i].warmCache : results[i].coldCache;
+            if (bool(cache.hit) != hits[i][warm]) {
+                fprintf(stderr, "case %d warm %d: contact cache hit differs (%u/%d)\n", i, warm, cache.hit, hits[i][warm]);
+                return 1;
+            }
             auto close = [](V a, b3Vec3 b) {
                 return fabsf(a.x - b.x) <= 2e-5f && fabsf(a.y - b.y) <= 2e-5f && fabsf(a.z - b.z) <= 2e-5f;
             };
@@ -170,20 +228,22 @@ int main() {
                 return 1;
             }
         }
-        if (results[i].hit != hits[i]) {
+        if (results[i].hit != (hits[i][1] && expectedManifolds[i][1].pointCount == 0)) {
             fprintf(stderr, "case %d: cached separation differs\n", i);
             return 1;
         }
     }
     b3DestroyHull(cylinder);
     for (unsigned i = 0; i < 2; ++i) {
-        const auto &seen = coverage[i];
-        if (!seen[0] || !seen[1] || !seen[2]) {
-            fprintf(stderr, "hull %u: missing separated, shallow-face or deep-edge cases (%u/%u/%u)\n",
-                    i, seen[0], seen[1], seen[2]);
-            return 1;
+        for (unsigned warm = 0; warm < 2; ++warm) {
+            const auto &seen = coverage[i][warm];
+            if (!seen[0] || !seen[1] || !seen[2]) {
+                fprintf(stderr, "hull %u warm %u: missing separated, shallow-face or deep-edge cases (%u/%u/%u)\n",
+                        i, warm, seen[0], seen[1], seen[2]);
+                return 1;
+            }
+            printf("hull %u warm %u: %u separated, %u shallow face, %u deep edge\n", i, warm, seen[0], seen[1], seen[2]);
         }
-        printf("hull %u: %u separated, %u shallow face, %u deep edge\n", i, seen[0], seen[1], seen[2]);
     }
     puts("2048 rotated box–box and box–cylinder pairs: scalar cold and warm manifolds agree");
     return 0;

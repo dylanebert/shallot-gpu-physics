@@ -48,6 +48,7 @@ interface Addon {
         motors: Uint32Array,
         groups: Uint32Array,
         templateReset: number,
+        hulls: Uint32Array,
     ): object;
     command(
         handle: object,
@@ -160,6 +161,7 @@ class CudaStep {
             motors,
             groups,
             Number(templateReset),
+            scene.hulls ?? new Uint32Array(),
         );
     }
     step(stop?: StageStop) {
