@@ -57,6 +57,8 @@ interface Addon {
         groups: Uint32Array,
         templateReset: number,
         hulls: Uint32Array,
+        subStepCount: number,
+        jointHertz: number,
     ): object;
     command(
         handle: object,
@@ -108,6 +110,7 @@ class CudaStep {
     protected readonly addon: Addon;
     protected readonly handle: object;
     readonly #sizes: number[];
+    readonly #subStepCount: number;
 
     constructor(
         readonly worldCount: number,
@@ -124,6 +127,8 @@ class CudaStep {
         if (!Number.isSafeInteger(worldCount) || worldCount < 1)
             throw new Error("World count must be a positive safe integer");
         if (worldCount > 0xffff) throw new Error("World count exceeds CUDA device limits");
+        const { subStepCount = 4, jointHertz = 60 } = scene;
+        this.#subStepCount = subStepCount;
         const jointRows = words(scene.joints);
         const broad = scene.dynamicContacts
             ? initialBroad(
@@ -170,6 +175,8 @@ class CudaStep {
             groups,
             Number(templateReset),
             scene.hulls ?? new Uint32Array(),
+            subStepCount,
+            jointHertz,
         );
     }
     step(stop?: StageStop) {
@@ -181,7 +188,7 @@ class CudaStep {
             if (
                 !Number.isInteger(stop.substep) ||
                 stop.substep < 0 ||
-                stop.substep > 3 ||
+                stop.substep >= this.#subStepCount ||
                 stage < 0
             )
                 throw new Error("Invalid CUDA stage stop");

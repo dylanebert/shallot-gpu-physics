@@ -11,6 +11,8 @@ export const BODY_LAYOUT = Object.freeze({
 });
 export const JOINT_FLOATS = 92;
 export interface SceneRows {
+    subStepCount?: number;
+    jointHertz?: number;
     gravity: readonly [number, number, number];
     bodyCount: number;
     jointCount: number;

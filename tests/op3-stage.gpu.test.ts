@@ -13,6 +13,8 @@ import {
     OP3_FRICTION,
     OP3_GROUND_HALF_EXTENT,
     OP3_HOME,
+    OP3_JOINT_HERTZ,
+    OP3_SUB_STEP_COUNT,
     op3Joints,
     op3Model,
     op3Rows,
@@ -24,7 +26,7 @@ import { BOX3D_SHA, portResult, portState } from "./step-oracle";
 function op3Scene(scale: number): StepScene {
     const model = op3Model(scale);
     return {
-        world: { gravity: [0, -9.81, 0], timeStep: 1 / 60, subStepCount: 4 },
+        world: { gravity: [0, -9.81, 0], timeStep: 1 / 60, subStepCount: OP3_SUB_STEP_COUNT },
         bodies: [
             { type: "static", position: [0, -scale, 0], rotation: [0, 0, 0, 1] },
             ...model.map((b) => ({
@@ -82,13 +84,15 @@ function op3Scene(scale: number): StepScene {
             dampingRatio: j.dampingRatio,
             enableMotor: true,
             maxMotorTorque: j.frictionLoss,
+            constraintHertz: OP3_JOINT_HERTZ,
         })),
     };
 }
 
 const distance = (a: ArrayLike<number>, b: readonly number[]) =>
     Math.hypot(...b.map((x, i) => x - a[i]));
-const stops = Array.from({ length: 4 }, (_, substep) =>
+const substepRate = 60 * OP3_SUB_STEP_COUNT;
+const stops = Array.from({ length: OP3_SUB_STEP_COUNT }, (_, substep) =>
     (Object.keys(SOLVER_STAGES) as SolverStage[]).map((stage) => ({ substep, stage })),
 ).flat();
 const impulses = [40, 41, 42, 44, 45, 64, 68, 72, 73];
@@ -206,6 +210,10 @@ for (const scale of [1, 1.83])
                 const oracle = await openStepOracle(BOX3D_SHA, op3Scene(scale), undefined, {
                     lanes: 0,
                 });
+                // Replay every substep in one world. At batch width, replay four
+                // distributed substeps plus the full step at every schedule input.
+                const batchStops =
+                    count === 1 ? stops : stops.filter(({ substep }) => substep % 5 === 0);
                 const joints = op3Joints(scale);
                 const shapeIds = new Uint32Array(rows.shapes.buffer);
                 const positiveCaps = new Set<number>(),
@@ -261,7 +269,7 @@ for (const scale of [1, 1.83])
                             if (demand > j.maxForce) positiveCaps.add(i);
                             if (demand < -j.maxForce) negativeCaps.add(i);
                         }
-                        for (const stop of stops) {
+                        for (const stop of batchStops) {
                             const at = `${step}/${stop.substep}/${stop.stage}`;
                             batch.restore();
                             batch.step(stop);
@@ -322,7 +330,7 @@ for (const scale of [1, 1.83])
                                     stop.substep === 0 &&
                                     stop.stage === "solve" &&
                                     Math.abs(actual[6] - want[6]) >=
-                                        (0.5 * joints[i].frictionLoss) / 240
+                                        (0.5 * joints[i].frictionLoss) / substepRate
                                 )
                                     throw new Error(
                                         `${at} joint ${i}: friction motor ${actual[6]} vs ${want[6]}`,

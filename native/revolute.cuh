@@ -32,13 +32,22 @@ __device__ Q normalize(Q a) {
 __device__ float length(V a) {
     return sqrtf(dot(a, a));
 }
-__device__ V soft(float hertz, float damping) {
+__device__ V defaultSoft(float hertz, float damping) {
+    const float omega = 2.0f * 3.14159265359f * hertz;
+    const float a1 = 2.0f * damping + defaultH * omega, a2 = defaultH * omega * a1,
+                a3 = 1.0f / (1.0f + a2);
+    return {omega / a1, a2 * a3, a3};
+}
+template <bool fixed>
+__device__ V soft(float stepH, float hertz, float damping) {
+    const float h = fixed ? defaultH : stepH;
     const float omega = 2.0f * 3.14159265359f * hertz;
     const float a1 = 2.0f * damping + h * omega, a2 = h * omega * a1, a3 = 1.0f / (1.0f + a2);
     return {omega / a1, a2 * a3, a3};
 }
-__device__ V softness() {
-    return soft(60, 2);
+template <bool fixed>
+__device__ V softness(float h, float jointHertz) {
+    return soft<fixed>(h, fixed ? defaultJointHertz : jointHertz, 2);
 }
 __device__ float atan2b(float y, float x) {
     if (x == 0 && y == 0)
@@ -59,20 +68,26 @@ __device__ float twist(Q q) {
     float sign = q.w < 0 ? -1 : 1;
     return 2 * atan2b(sign * q.z, sign * q.w);
 }
-__device__ float limitImpulse(float c, float speed, float mass, float old, bool biasEnabled) {
+template <bool fixed>
+__device__ float limitImpulse(float c, float speed, float mass, float old, bool biasEnabled,
+                              float stepH, float jointHertz) {
+    const float h = fixed ? defaultH : stepH;
     V s = {0, 1, 0};
     float bias = 0;
     if (c > 0)
         bias = c / h;
     else if (biasEnabled) {
-        s = softness();
+        s = softness<fixed>(h, jointHertz);
         bias = s.x * c;
     }
     return fmaxf(old - s.y * mass * (speed + bias) - s.z * old, 0) - old;
 }
 // Clamp spherical limit increments before accumulating them, as Box3D does.
-__device__ float sphericalLimit(float c, float speed, float mass, float old, bool useBias) {
-    const V s = c <= 0 && useBias ? softness() : V{0, 1, 0};
+template <bool fixed>
+__device__ float sphericalLimit(float c, float speed, float mass, float old, bool useBias,
+                                float stepH, float jointHertz) {
+    const float h = fixed ? defaultH : stepH;
+    const V s = c <= 0 && useBias ? softness<fixed>(h, jointHertz) : V{0, 1, 0};
     const float bias = c > 0 ? c * (1.0f / h) : s.x * c;
     return fmaxf(-s.y * mass * (speed + bias) - s.z * old, -old);
 }
@@ -155,7 +170,9 @@ __device__ V pointConstraint(Matrix ia, Matrix ib, V ra, V rb, float m, V rhs) {
     const float det = dot(V{xx, xy, xz}, cx);
     return fabsf(det) > 1000 * FLT_MIN ? (1 / det) * (Matrix{cx, cy, cz} * rhs) : V{};
 }
-template <unsigned kinds> __device__ void solve(Body *bodies, Joint &j, bool useBias) {
+template <unsigned kinds, bool fixed>
+__device__ void solve(Body *bodies, Joint &j, bool useBias, float stepH, float jointHertz) {
+    const float h = fixed ? defaultH : stepH;
     if (is<kinds>(j, 3))
         return;
     auto &a = bodies[j.ids.x];
@@ -166,7 +183,7 @@ template <unsigned kinds> __device__ void solve(Body *bodies, Joint &j, bool use
     const Q qa = quat(a.dq, j.qa);
     Q qb = quat(b.dq, j.qb);
     if (is<kinds>(j, 0)) {
-        const V cs = useBias ? softness() : V{0, 1, 0};
+        const V cs = useBias ? softness<fixed>(h, jointHertz) : V{0, 1, 0};
         const float mm = a.mass.x + b.mass.x;
         const V d = xyz(b.dp) - xyz(a.dp) + xyz(j.dc) + (rb - ra);
         if (j.options.w != 0) {
@@ -181,7 +198,7 @@ template <unsigned kinds> __device__ void solve(Body *bodies, Joint &j, bool use
                 const float c = side ? j.limits.y - translation : translation - j.limits.x;
                 if (c < speculative) {
                     const float speed = sign * dot(vb + cross(wb, rb) - va - cross(wa, ra + d), axis);
-                    const float delta = limitImpulse(c, speed, mass, bound, useBias);
+                    const float delta = limitImpulse<fixed>(c, speed, mass, bound, useBias, h, jointHertz);
                     bound += delta;
                     const float impulse = sign * delta;
                     va -= a.mass.x * impulse * axis;
@@ -220,10 +237,10 @@ template <unsigned kinds> __device__ void solve(Body *bodies, Joint &j, bool use
     if (dot(qa, qb) < 0)
         qb = -qb;
     const Q rel = quat(conjugate(qa), qb);
-    const V cs = useBias ? softness() : V{0, 1, 0};
+    const V cs = useBias ? softness<fixed>(h, jointHertz) : V{0, 1, 0};
     const float mm = a.mass.x + b.mass.x;
     if (j.options.w != 0) {
-        const V ss = soft(j.options.x, j.options.y);
+        const V ss = soft<fixed>(h, j.options.x, j.options.y);
         const float angle = twist(rel), cap = h * j.options.z;
         const Q axisMass = is<kinds>(j, 2) ? j.twistAxis : j.axisZ;
         const V axis = xyz(axisMass), iAxisA = ia * axis, iAxisB = ib * axis;
@@ -261,14 +278,18 @@ template <unsigned kinds> __device__ void solve(Body *bodies, Joint &j, bool use
         // Unlimited revolutes still solve the spring and friction motor above.
         if (is<kinds>(j, 2) || j.limits.w == 0) {
             const float dl = is<kinds>(j, 2)
-                ? sphericalLimit(angle - j.limits.x, dot(wb - wa, axis), axisMass.w, j.bounds.x, useBias)
-                : limitImpulse(angle - j.limits.x, dot(wb - wa, axis), axisMass.w, j.bounds.x, useBias);
+                ? sphericalLimit<fixed>(angle - j.limits.x, dot(wb - wa, axis), axisMass.w,
+                                        j.bounds.x, useBias, h, jointHertz)
+                : limitImpulse<fixed>(angle - j.limits.x, dot(wb - wa, axis), axisMass.w,
+                                      j.bounds.x, useBias, h, jointHertz);
             j.bounds.x += dl;
             wa -= dl * iAxisA;
             wb += dl * iAxisB;
             const float du = is<kinds>(j, 2)
-                ? sphericalLimit(j.limits.y - angle, dot(wa - wb, axis), axisMass.w, j.bounds.y, useBias)
-                : limitImpulse(j.limits.y - angle, dot(wa - wb, axis), axisMass.w, j.bounds.y, useBias);
+                ? sphericalLimit<fixed>(j.limits.y - angle, dot(wa - wb, axis), axisMass.w,
+                                        j.bounds.y, useBias, h, jointHertz)
+                : limitImpulse<fixed>(j.limits.y - angle, dot(wa - wb, axis), axisMass.w,
+                                      j.bounds.y, useBias, h, jointHertz);
             j.bounds.y += du;
             wa += du * iAxisA;
             wb -= du * iAxisB;
@@ -277,8 +298,8 @@ template <unsigned kinds> __device__ void solve(Body *bodies, Joint &j, bool use
             const float swingAngle = 2.0f * atan2b(sqrtf(dot(xy(rel), xy(rel))),
                                                   sqrtf(rel.z * rel.z + rel.w * rel.w));
             const V swing = xyz(j.swingAxis);
-            const float ds = sphericalLimit(j.limits.z - swingAngle, dot(wa - wb, swing),
-                                          j.swingAxis.w, j.bounds.z, useBias);
+            const float ds = sphericalLimit<fixed>(j.limits.z - swingAngle, dot(wa - wb, swing),
+                                                 j.swingAxis.w, j.bounds.z, useBias, h, jointHertz);
             j.bounds.z += ds;
             wa += ds * (ia * swing);
             wb -= ds * (ib * swing);
@@ -316,7 +337,9 @@ template <unsigned kinds> __device__ void solve(Body *bodies, Joint &j, bool use
     saveVelocity(a, va, wa);
     saveVelocity(b, vb, wb);
 }
-__global__ void positions(Body *bodies, unsigned count) {
+template <bool fixed>
+__global__ void positions(Body *bodies, unsigned count, float stepH) {
+    const float h = fixed ? defaultH : stepH;
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count || bodies[i].mass.x == 0)
         return;

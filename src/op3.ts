@@ -18,7 +18,15 @@ import {
     SyncPhysicsSystem,
     setMassData,
 } from "@dylanebert/shallot/standard/physics";
-import { OP3_FRICTION, OP3_GROUND_HALF_EXTENT, op3Joints, op3Model, op3Torques } from "./op3-rows";
+import {
+    OP3_FRICTION,
+    OP3_GROUND_HALF_EXTENT,
+    OP3_JOINT_HERTZ,
+    OP3_SUB_STEP_COUNT,
+    op3Joints,
+    op3Model,
+    op3Torques,
+} from "./op3-rows";
 
 export * from "./op3-rows";
 
@@ -71,6 +79,7 @@ export function spawnOp3(
     if (!state.composed) throw new Error("spawnOp3 requires Op3Plugin");
     const definition = world.resource(PhysicsWorldDefinition);
     definition.gravity = { x: 0, y: -9.81, z: 0 };
+    definition.subStepCount = OP3_SUB_STEP_COUNT;
     definition.enableContinuous = false;
     definition.contactRecycleDistance = 0;
     const ground = world.create();
@@ -130,6 +139,7 @@ export function spawnOp3(
             dampingRatio: joint.dampingRatio,
             enableMotor: 1,
             maxMotorTorque: joint.frictionLoss,
+            constraintHertz: OP3_JOINT_HERTZ,
             motorSpeed: 0,
         });
     }

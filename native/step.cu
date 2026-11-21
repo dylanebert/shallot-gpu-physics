@@ -3,11 +3,13 @@
 #include <cuda_runtime.h>
 #include <node_api.h>
 #include <cfloat>
+#include <cmath>
 #include <array>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 using V = float3;
@@ -83,7 +85,8 @@ struct Joint {
 };
 static_assert(sizeof(Body) == 68 * sizeof(float));
 static_assert(sizeof(Joint) == 92 * sizeof(float));
-constexpr float h = 1.0f / 240.0f;
+constexpr float defaultH = 1.0f / 240.0f, defaultJointHertz = 60, defaultContactHertz = 30;
+struct StepTiming { float h, jointHertz, contactHertz; };
 __device__ Matrix inertia(const Body &b) {
     return {xyz(b.ix), xyz(b.iy), xyz(b.iz)};
 }
@@ -173,9 +176,10 @@ __global__ void prepareJoints(const Body *bodies, Joint *joints, unsigned count)
     j.twistAxis = pack(jac, reciprocal(dot(jac, mul(sum, jac))));
 }
 // Only a batch with a force body reads forces.
-template <bool forced>
+template <bool forced, bool fixed>
 __global__ void velocities(Body *bodies, unsigned count, V gravity, const float *forces,
-                           unsigned nb, unsigned forceBody) {
+                           unsigned nb, unsigned forceBody, float stepH) {
+    const float h = fixed ? defaultH : stepH;
     auto i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count)
         return;
@@ -216,11 +220,15 @@ template <unsigned... sets> unsigned variantOf(unsigned kinds, std::integer_sequ
             return i;
     return setCount - 1;
 }
-template <Mode mode, unsigned... sets>
-constexpr std::array<void (*)(Scene), setCount> coloredVariants(std::integer_sequence<unsigned, sets...>) {
-    return {colored<mode, sets>...};
+template <Mode mode, bool fixed, unsigned... sets>
+constexpr auto coloredVariants(std::integer_sequence<unsigned, sets...>) {
+    if constexpr (fixed)
+        return std::array<void (*)(Scene), setCount>{colored<mode, sets>...};
+    else
+        return std::array<void (*)(Scene, StepTiming), setCount>{timed::colored<mode, sets>...};
 }
-template <Mode mode> constexpr auto coloredKinds = coloredVariants<mode>(Sets{});
+template <Mode mode, bool fixed = true>
+constexpr auto coloredKinds = coloredVariants<mode, fixed>(Sets{});
 template <unsigned... sets>
 constexpr std::array<void (*)(const Body *, Joint *, unsigned), setCount>
 prepareVariants(std::integer_sequence<unsigned, sets...>) {
@@ -314,6 +322,8 @@ struct Buffer {
     template <class T> T *as() const { return static_cast<T *>(data); }
 };
 struct Step {
+    unsigned subStepCount;
+    StepTiming timing;
     Buffer rows[4], backup[4], initial[4], drives, targets;
     Buffer shapes, hulls, colors, order, offsets, contactIndex, mask, states, mismatch;
     Buffer forces, motors, motorGroups, actions;
@@ -366,9 +376,9 @@ unsigned blocks(unsigned count) {
     return (count + 63) / 64;
 }
 struct StepEvents {
-    static constexpr unsigned launches = 30;
-    cudaEvent_t events[launches][2]{};
+    std::vector<std::array<cudaEvent_t, 2>> events;
     unsigned count = 0;
+    explicit StepEvents(unsigned launches) : events(launches) {}
     ~StepEvents() {
         for (auto &pair : events)
             for (auto event : pair)
@@ -381,13 +391,13 @@ struct StepEvents {
                 check(cudaEventCreate(&event));
     }
     void begin() {
-        if (count == launches)
+        if (count == events.size())
             throw std::runtime_error("CUDA profile launch count exceeded");
         check(cudaEventRecord(events[count][0]));
     }
     void end() { check(cudaEventRecord(events[count++][1])); }
     void read(float *out) {
-        if (count != launches)
+        if (count != events.size())
             throw std::runtime_error("Unexpected CUDA profile launch count");
         check(cudaDeviceSynchronize());
         for (unsigned i = 0; i < count; ++i) {
@@ -413,7 +423,8 @@ void applyMotorActions(Step &s) {
            s.actions.as<float>(), s.motors.as<Motor>(), s.motors.bytes / sizeof(Motor),
            s.motorGroups.as<MotorGroup>(), s.motorGroups.bytes / sizeof(MotorGroup));
 }
-void advance(Step &s, unsigned substep, unsigned stage, StepEvents *profile = nullptr) {
+template <bool fixed>
+void advanceStep(Step &s, unsigned substep, unsigned stage, StepEvents *profile) {
     if (profile) profile->begin();
     apply(s);
     if (s.actions.bytes)
@@ -429,21 +440,27 @@ void advance(Step &s, unsigned substep, unsigned stage, StepEvents *profile = nu
         PROFILE_LAUNCH(prepareContacts, blocks(s.worlds * scene.nc), scene);
         PROFILE_LAUNCH(updateGraph, blocks(s.worlds), scene);
     }
-    for (unsigned i = 0; i < 4; ++i) {
-        PROFILE_LAUNCH((s.forces.bytes ? velocities<true> : velocities<false>), blocks(nb),
-                       scene.bodies, nb, s.gravity, s.forces.as<float>(), s.nb, s.forceBody);
+    for (unsigned i = 0; i < s.subStepCount; ++i) {
+        PROFILE_LAUNCH((s.forces.bytes ? velocities<true, fixed> : velocities<false, fixed>), blocks(nb),
+                       scene.bodies, nb, s.gravity, s.forces.as<float>(), s.nb, s.forceBody, s.timing.h);
         if (i == substep && stage == 0)
             return;
         PROFILE_LAUNCH(coloredKinds<Warm>[s.variant], s.worlds, scene);
         if (i == substep && stage == 1)
             return;
-        PROFILE_LAUNCH(coloredKinds<Solve>[s.variant], s.worlds, scene);
+        if constexpr (fixed)
+            PROFILE_LAUNCH(coloredKinds<Solve>[s.variant], s.worlds, scene);
+        else
+            PROFILE_LAUNCH((coloredKinds<Solve, false>[s.variant]), s.worlds, scene, s.timing);
         if (i == substep && stage == 2)
             return;
-        PROFILE_LAUNCH(positions, blocks(nb), scene.bodies, nb);
+        PROFILE_LAUNCH(positions<fixed>, blocks(nb), scene.bodies, nb, s.timing.h);
         if (i == substep && stage == 3)
             return;
-        PROFILE_LAUNCH(coloredKinds<Relax>[s.variant], s.worlds, scene);
+        if constexpr (fixed)
+            PROFILE_LAUNCH(coloredKinds<Relax>[s.variant], s.worlds, scene);
+        else
+            PROFILE_LAUNCH((coloredKinds<Relax, false>[s.variant]), s.worlds, scene, s.timing);
         if (i == substep && stage == 4)
             return;
     }
@@ -455,6 +472,14 @@ void advance(Step &s, unsigned substep, unsigned stage, StepEvents *profile = nu
     if (scene.ns)
         PROFILE_LAUNCH(finalizeShapes, blocks(s.worlds * scene.ns), scene);
 }
+void advance(Step &s, unsigned substep, unsigned stage, StepEvents *profile = nullptr) {
+    // Keep the default step's constant-folded arithmetic for existing batches.
+    if (s.timing.h == defaultH && s.timing.jointHertz == defaultJointHertz &&
+        s.timing.contactHertz == defaultContactHertz)
+        advanceStep<true>(s, substep, stage, profile);
+    else
+        advanceStep<false>(s, substep, stage, profile);
+}
 template <napi_value (*Fn)(napi_env, napi_callback_info)>
 napi_value guarded(napi_env env, napi_callback_info info) {
     try {
@@ -465,13 +490,20 @@ napi_value guarded(napi_env env, napi_callback_info info) {
     }
 }
 napi_value create(napi_env env, napi_callback_info info) {
-    size_t argc = 19;
-    napi_value args[19];
+    size_t argc = 21;
+    napi_value args[21];
     check(napi_get_cb_info(env, info, &argc, args, nullptr, nullptr));
-    if (argc != 19)
+    if (argc != 21)
         throw std::runtime_error(
             "Expected dimensions, gravity, rows, drive, shapes and color schedule");
     auto s = std::make_unique<Step>();
+    s->subStepCount = integer(env, args[19]);
+    double jointHertz;
+    check(napi_get_value_double(env, args[20], &jointHertz));
+    if (!s->subStepCount || !(jointHertz >= 0 && std::isfinite(jointHertz)))
+        throw std::runtime_error("Invalid scene step parameters");
+    constexpr float stepRate = 60.0f;
+    const float invH = stepRate * s->subStepCount, h = 1.0f / invH;
     s->worlds = integer(env, args[0]);
     s->nb = integer(env, args[1]);
     s->nj = integer(env, args[2]);
@@ -658,6 +690,8 @@ napi_value create(napi_env env, napi_callback_info info) {
                 s->order.as<unsigned>(),
                 s->offsets.as<unsigned>(),
                 s->hulls.as<hullSat::HullRow>()};
+    s->timing = {h, fminf(float(jointHertz), 0.25f * invH),
+                 fminf(defaultContactHertz, 0.125f * invH)};
     auto owner = std::make_unique<std::unique_ptr<Step>>(std::move(s));
     napi_value handle;
     check(napi_create_external(
@@ -775,9 +809,12 @@ napi_value command(napi_env env, napi_callback_info info) {
         if (argc != 3)
             throw std::runtime_error("Expected CUDA profile destination");
         const auto out = view(env, args[2], napi_float32_array);
-        if (out.bytes != StepEvents::launches * sizeof(float))
+        const auto &scene = s.scene;
+        const unsigned launches = 3 + (s.nj != 0) + (scene.nc ? 5 : 0) + (scene.ns != 0) +
+                                  5 * s.subStepCount;
+        if (out.bytes != launches * sizeof(float))
             throw std::runtime_error("Invalid CUDA profile destination size");
-        StepEvents profile;
+        StepEvents profile(launches);
         profile.create();
         advance(s, none, none, &profile);
         profile.read(static_cast<float *>(out.data));

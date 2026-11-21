@@ -25,6 +25,8 @@ export const OP3_HOME = [
 export const OP3_CONTROL = 3.141592;
 export const OP3_GROUND_HALF_EXTENT = 50;
 export const OP3_FRICTION = 0.8;
+export const OP3_SUB_STEP_COUNT = 16;
+export const OP3_JOINT_HERTZ = 240;
 
 /** Dynamic similarity factors. Angles, gravity and the port's fixed step are unchanged. */
 export function op3Scale(s: number) {
@@ -217,6 +219,8 @@ export function op3Rows(scale = 1, groundHalfExtent = OP3_GROUND_HALF_EXTENT * s
     ];
     return {
         gravity: [0, -9.81, 0],
+        subStepCount: OP3_SUB_STEP_COUNT,
+        jointHertz: OP3_JOINT_HERTZ,
         bodyCount,
         jointCount: defs.length,
         bodies,

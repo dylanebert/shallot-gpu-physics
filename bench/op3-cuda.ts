@@ -1,7 +1,8 @@
 import { CudaOp3Batch } from "../src/cuda";
+import { OP3_SUB_STEP_COUNT } from "../src/op3-rows";
 
 // bun bench/op3-cuda.ts [worlds] [steps] [windowSteps]
-// OP3 home targets on device, four substeps at 60 Hz, physics only.
+// OP3 home targets on device at 60 Hz, physics only.
 // Qualification on a shared host requires the external GPU lock and load gates.
 const worlds = Number(process.argv[2] ?? 8192);
 const steps = Number(process.argv[3] ?? 1000);
@@ -58,7 +59,7 @@ try {
         "updatePairs",
         "prepareContacts",
         "updateGraph",
-        ...Array.from({ length: 4 }, () => [
+        ...Array.from({ length: OP3_SUB_STEP_COUNT }, () => [
             "velocities",
             "warmColored",
             "solveColored",
