@@ -66,7 +66,7 @@ function op3Scene(scale: number): StepScene {
                     halfExtents: foot.halfExtents,
                     friction: OP3_FRICTION,
                     categoryBits: 2n,
-                    maskBits: 1n,
+                    maskBits: 3n,
                 })),
             ),
         ],
@@ -101,11 +101,21 @@ const cross = ([x, y, z]: V3, [a, b, c]: V3): V3 => [y * c - z * b, z * a - x * 
 // Isolate wraps so a tumble or another joint cannot mask a missing crossing.
 function schedule(scale: number) {
     const model = op3Model(scale);
-    return [-5, -4, -3, -2, -1, ...OP3_HOME.map((_, j) => j)]
+    return [-6, -5, -4, -3, -2, -1, ...OP3_HOME.map((_, j) => j)]
         .map((probe) => {
             const angles = [...OP3_HOME] as number[];
             const floor = probe === -3 || probe === -2;
-            if (floor) angles.fill(0);
+            if (floor || probe === -6) angles.fill(0);
+            if (probe === -6) {
+                angles[9] = angles[13] = 0.17;
+                angles[15] = angles[19] = -0.17;
+                angles[8] = 0.04;
+                angles[18] = 0.02;
+            } else if (probe < 8) {
+                // Separate the soles for the floor, cap and inversion probes.
+                angles[9] = angles[13] = -0.16;
+                angles[15] = angles[19] = 0.16;
+            }
             if (probe >= 0)
                 angles[probe] = Math.PI - (probe === 10 || probe === 16 ? 0.000005 : 0.00025);
             const rootAngle = probe === -2 ? 0.25 : probe === -1 ? Math.PI - 0.012 : 0;
@@ -202,7 +212,8 @@ for (const scale of [1, 1.83])
                     negativeCaps = new Set<number>(),
                     wraps = new Set<number>();
                 const flat = new Set<number>(),
-                    edgeFeet = new Set<number>();
+                    edgeFeet = new Set<number>(),
+                    crossFeet = new Set<string>();
                 let previous = oracle.initial,
                     lowestUp = 1,
                     pastInverted = false;
@@ -349,7 +360,9 @@ for (const scale of [1, 1.83])
                                 c.touching,
                                 c.manifold?.points.map((p) => p.featureId) ?? [],
                             ]);
-                        expect(contacts(result)).toEqual(contacts(previous));
+                        expect(contacts(result), `step ${step} probe ${sample.probe}`).toEqual(
+                            contacts(previous),
+                        );
                         for (const [i, b] of result.bodies.entries()) {
                             const r = previous.bodies[i];
                             const sign =
@@ -371,9 +384,17 @@ for (const scale of [1, 1.83])
                                 );
                         }
                         for (const c of previous.contacts) {
-                            expect(c.shapeA).toBe(0);
+                            const a = shapeIds[c.shapeA * SHAPE_FLOATS];
+                            const b = shapeIds[c.shapeB * SHAPE_FLOATS];
+                            expect(
+                                a === 0 || (a === 15 && b === 21) || (a === 21 && b === 15),
+                            ).toBe(true);
                             if (!c.touching || !c.manifold?.points.some((p) => p.separation < 0))
                                 continue;
+                            if (a !== 0) {
+                                crossFeet.add([c.shapeA, c.shapeB].sort((x, y) => x - y).join(":"));
+                                continue;
+                            }
                             const foot = shapeIds[c.shapeB * SHAPE_FLOATS];
                             const up = Math.abs(
                                 rotate(previous.bodies[foot].rotation, [0, 0, 1])[1],
@@ -401,6 +422,7 @@ for (const scale of [1, 1.83])
                         wraps: [...wraps],
                         flat: [...flat],
                         edgeFeet: [...edgeFeet],
+                        crossFeet: [...crossFeet].sort(),
                         lowestUp,
                         pastInverted,
                         worst,
@@ -412,6 +434,7 @@ for (const scale of [1, 1.83])
                     expect([...edgeFeet].sort((a, b) => a - b)).toEqual([15, 21]);
                     expect(lowestUp).toBeLessThan(-0.999);
                     expect(pastInverted).toBe(true);
+                    expect([...crossFeet].sort()).toEqual(["1:3", "1:4", "2:3", "2:4"]);
                 } finally {
                     oracle.close();
                     batch.dispose();

@@ -108,7 +108,7 @@ export function spawnOp3(
                     friction: OP3_FRICTION,
                     filterCategoryLow: 2,
                     filterCategoryHigh: 0,
-                    filterMaskLow: 1,
+                    filterMaskLow: 3,
                     filterMaskHigh: 0,
                 });
             }

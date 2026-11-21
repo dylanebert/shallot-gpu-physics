@@ -177,7 +177,11 @@ export function op3Rows(scale = 1, groundHalfExtent = OP3_GROUND_HALF_EXTENT * s
     const shapeIds = new Uint32Array(shapes.buffer);
     shapeIds.set([0, SHAPE_KIND.box]);
     shapes.set([groundHalfExtent, scale, groundHalfExtent], 8);
-    const contacts = new Uint32Array(feet.length * CONTACT_FLOATS);
+    const pairs = feet.map((_, i) => [0, i + 1]);
+    for (const [i, a] of feet.entries())
+        for (let j = i + 1; j < feet.length; j++)
+            if (a.body !== feet[j].body) pairs.push([i + 1, j + 1]);
+    const contacts = new Uint32Array(pairs.length * CONTACT_FLOATS);
     const materials = new Float32Array(contacts.buffer);
     for (const [i, foot] of feet.entries()) {
         const o = (i + 1) * SHAPE_FLOATS;
@@ -187,11 +191,28 @@ export function op3Rows(scale = 1, groundHalfExtent = OP3_GROUND_HALF_EXTENT * s
             [...foot.halfExtents, Math.min(0.05, Math.hypot(...foot.halfExtents) / 8)],
             o + 8,
         );
-        contacts.set([0, foot.body, NO_ID, 0, 0, i + 1, 0, 0], i * CONTACT_FLOATS);
-        materials[i * CONTACT_FLOATS + 8] = OP3_FRICTION;
     }
-    // Two static pairs can touch each foot. Box3D allocates colors 22 then 21.
-    const contactColors = [21, 22];
+    for (const [i, [a, b]] of pairs.entries()) {
+        const o = i * CONTACT_FLOATS;
+        contacts.set(
+            [shapeIds[a * SHAPE_FLOATS], shapeIds[b * SHAPE_FLOATS], NO_ID, 0, a, b, 0, 0],
+            o,
+        );
+        materials[o + 8] = OP3_FRICTION;
+    }
+    // The four dynamic pairs share the same two ankles; they use the first
+    // four colors unused by those ankles' joints. Static pairs take 22 and 21.
+    const footBodies = new Set(feet.map((foot) => foot.body));
+    const ankleColors = new Set(
+        defs.flatMap(({ a, b }, i) => (footBodies.has(a) || footBodies.has(b) ? [colors[i]] : [])),
+    );
+    const contactColors = [
+        ...Array.from({ length: 20 }, (_, i) => i)
+            .filter((i) => !ankleColors.has(i))
+            .slice(0, pairs.length - feet.length),
+        21,
+        22,
+    ];
     return {
         gravity: [0, -9.81, 0],
         bodyCount,

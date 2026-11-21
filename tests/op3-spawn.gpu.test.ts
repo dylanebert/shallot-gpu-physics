@@ -54,12 +54,26 @@ for (const scale of [1, 1.83]) {
             }
             const joints = world.storage(RevoluteJoint);
             const shapes = world.storage(Shape);
-            const parents = [...world.query([Shape])].map((e) => shapes.body.get(e) || e);
+            const colliders = [...world.query([Shape])];
+            const parents = colliders.map((e) => shapes.body.get(e) || e);
             expect(parents.toSorted((a, b) => a - b)).toEqual(
                 [entities[0], entities[15], entities[15], entities[21], entities[21]].toSorted(
                     (a, b) => a - b,
                 ),
             );
+            // All distinct-body combinations among ground and soles follow the
+            // compiled MJCF masks; Box3D excludes two shapes on the same body.
+            for (const [i, a] of colliders.entries())
+                for (let j = i + 1; j < colliders.length; j++) {
+                    if (parents[i] === parents[j]) continue;
+                    const b = colliders[j];
+                    expect(shapes.filterCategoryLow.get(a) & shapes.filterMaskLow.get(b)).not.toBe(
+                        0,
+                    );
+                    expect(shapes.filterCategoryLow.get(b) & shapes.filterMaskLow.get(a)).not.toBe(
+                        0,
+                    );
+                }
             const revolutes = [...world.query([RevoluteJoint])];
             expect(revolutes.length).toBe(20);
             for (const e of revolutes) expect(joints.enableLimit.get(e)).toBe(0);

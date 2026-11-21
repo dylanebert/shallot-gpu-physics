@@ -11,7 +11,7 @@
         "@biomejs/biome": "^2.5.13",
         "@dylanebert/shallot": "0.10.3",
         "@types/bun": "^1.4.3",
-        "box3d-oracle": "github:dylanebert/box3d-oracle#56482822e9fe0e123b2af05deedf39c556dbb2c1",
+        "box3d-oracle": "github:dylanebert/box3d-oracle#38add75e67721c7a6f6cc95289b76d42caeff4a2",
       },
       "peerDependencies": {
         "@dylanebert/shallot": "^0.10.3",
@@ -109,7 +109,7 @@
 
     "ast-kit": ["ast-kit@2.2.0", "", { "dependencies": { "@babel/parser": "^7.28.5", "pathe": "^2.0.3" } }, "sha512-m1Q/RaVOnTp9JxPX+F+Zn7IcLYMzM8kZofDImfsKZd8MbR+ikdOzTeztStWqfrqIxZnYWryyI9ePm3NGjnZgGw=="],
 
-    "box3d-oracle": ["box3d-oracle@github:dylanebert/box3d-oracle#5648282", {}, "dylanebert-box3d-oracle-5648282", "sha512-dNu4NvyGTbsL8k5QACzEN37l5NFvrFfTvrn4fVCjsTPbRd/ygFd/6Miy8wXHxVK1shbvS86wNAL4zD0PP+zIvQ=="],
+    "box3d-oracle": ["box3d-oracle@github:dylanebert/box3d-oracle#38add75", {}, "dylanebert-box3d-oracle-38add75", "sha512-Cskn2nuYyCG6EyUOkoEn1keTlA/EvzLWE/ecNyETFvsUdww2jj6XWuXY2r+G4MYyYX56p609eDNbyJe7KoVVcA=="],
 
     "bun-types": ["bun-types@1.4.3", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-tinRJNGOmUN+tEAsn2y2e942n9JHRHR42iUYzDH75NmhJqVBokGSQkkfSFdNWwsANIdrK6ACH9t01M452YyTwg=="],
 
