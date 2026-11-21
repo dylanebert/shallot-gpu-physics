@@ -229,6 +229,7 @@ __device__ Matrix matrixFromQuat(Q q) {
             {2 * (xz + yw), 2 * (yz - xw), 1 - 2 * (xx + yy)}};
 }
 #include "box-capsule.cuh"
+#include "hull-hull.cuh"
 __device__ V perpendicular(V n) {
     return fabsf(n.x) > 0.5f ? unit({n.y, -n.x, 0}) : unit({0, n.z, -n.y});
 }
@@ -257,7 +258,16 @@ __global__ void prepareContacts(Scene s) {
     const V end = rotate(relativeQ, xyz(sb.b)) + relativeP;
     Manifold m;
     if (sa.info.y == 2) {
-        if (sb.info.y == 0) {
+        if (sb.info.y == 2) {
+            const unsigned packed = static_cast<unsigned>(cache.x);
+            hullSat::Cache sat{cache.y, static_cast<hullSat::AxisType>(packed & 7),
+                               static_cast<unsigned char>(packed >> 3), static_cast<unsigned char>(packed >> 11), 0};
+            const V offset = xyz(sa.a);
+            m = hullSat::collideBoxes(xyz(sa.b), xyz(sb.b), center - offset, relativeQ, speculative, sat);
+            for (unsigned k = 0; k < m.count; ++k)
+                m.points[k].position = m.points[k].position + offset;
+            cache = {float(unsigned(sat.type) | (unsigned(sat.indexA) << 3) | (unsigned(sat.indexB) << 11)), sat.separation};
+        } else if (sb.info.y == 0) {
             // The row tag identifies the capsule cache encoding even when its simplex is empty.
             constexpr unsigned segmentCache = 1u << 19;
             cache.x = float(static_cast<unsigned>(cache.x) & (segmentCache - 1));
