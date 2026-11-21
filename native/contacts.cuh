@@ -7,13 +7,15 @@ struct Shape {
     uint4 info;
     Q a, b;
 };
+constexpr unsigned maxManifoldPoints = 4;
 struct Contact {
     uint4 ids, shapes;
     Q material, normal, t1, t2, ca, cb, tm, friction, rolling, storedF, storedR;
-    Point points[2];
+    Point points[maxManifoldPoints];
 };
 static_assert(sizeof(Shape) == 12 * sizeof(float));
-static_assert(sizeof(Contact) == 84 * sizeof(float));
+constexpr unsigned contactFloats = sizeof(Contact) / sizeof(float);
+static_assert(contactFloats == 116);
 struct Scene {
     unsigned worlds, nb, nj, nc, ns, broadStride, colorBound, colorCount;
     Body *bodies;
@@ -177,7 +179,7 @@ __global__ void finalizeShapes(Scene s) {
 struct Manifold {
     V normal;
     unsigned count;
-    struct { V position; float separation, feature; } points[2];
+    struct { V position; float separation, feature; } points[maxManifoldPoints];
 };
 #include "capsule.cuh"
 __device__ Manifold boxSphere(V ext, V c, float radius, P &cache) {
@@ -292,7 +294,7 @@ __global__ void prepareContacts(Scene s) {
     const auto ia = inertia(a), ib = inertia(b);
     const float mm = a.mass.x + b.mass.x;
     const V centerA = rotate(a.q, xyz(a.center)), centerB = rotate(b.q, xyz(b.center));
-    Point points[2];
+    Point points[maxManifoldPoints];
     V sumA{}, sumB{};
     float weight = 0;
     for (unsigned k = 0; k < m.count; ++k) {

@@ -233,7 +233,7 @@ struct WordRows {
     unsigned words[4];
 };
 __device__ unsigned idOffset(unsigned row, unsigned k, unsigned world, unsigned nb) {
-    return ((row == 1 && k % 92 < 2) || (row == 2 && k % 84 < 2)) ? world * nb : 0;
+    return ((row == 1 && k % 92 < 2) || (row == 2 && k % contactFloats < 2)) ? world * nb : 0;
 }
 __global__ void compare(WordRows rows, unsigned nb, unsigned *result) {
     const unsigned world = blockIdx.x + 1;
@@ -548,7 +548,7 @@ napi_value create(napi_env env, napi_callback_info info) {
     const auto hostContacts =
         static_cast<const unsigned *>(view(env, args[6], napi_uint32_array).data);
     for (unsigned i = 0; i < nc; ++i) {
-        const unsigned a = hostContacts[84 * i + 4], b = hostContacts[84 * i + 5];
+        const unsigned a = hostContacts[contactFloats * i + 4], b = hostContacts[contactFloats * i + 5];
         if (a >= ns || b >= ns || kind(b) == 2 || (kind(a) == 1 && kind(b) != 1))
             throw std::runtime_error("Unsupported CUDA contact pair order");
     }
