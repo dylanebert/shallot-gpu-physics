@@ -38,8 +38,8 @@ def export(fn, model, data, render, callback, ctrls):
         "worlds": data.nworld,
         "steps": len(step_means),
         "contactPointsHistogram": histogram.tolist(),
-        "meanPointsBy100Steps": [
-            float(np.mean(step_means[i:i + 100])) for i in range(0, len(step_means), 100)
+        "meanPointsBySimSecond": [
+            float(np.mean(step_means[i:i + 500])) for i in range(0, len(step_means), 500)
         ],
     }))
     return result

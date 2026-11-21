@@ -29,16 +29,24 @@ if (task !== "go1" && task !== "ant" && task !== "berkeley") {
 }
 const controlsPath = process.argv[5];
 if (task === "berkeley" && !controlsPath) throw new Error("Berkeley requires Warp controls (.f32)");
-const controls = controlsPath ? new Float32Array(await Bun.file(controlsPath).arrayBuffer()) : null;
+const mapped = controlsPath ? Bun.mmap(controlsPath) : null;
+const controls = mapped ? new Float32Array(mapped.buffer, mapped.byteOffset) : null;
 const frameSize = worlds * BERKELEY_HOME.length;
-if (controls && (task !== "berkeley" || controls.length !== steps * frameSize)) {
-    throw new Error("Expected Berkeley controls in step, world, actuator order");
+const portHz = 60;
+const warpHz = 500;
+if (
+    controls &&
+    (task !== "berkeley" || controls.length !== Math.ceil((steps * warpHz) / portHz) * frameSize)
+) {
+    throw new Error("Expected Berkeley controls at 500 Hz in step, world, actuator order");
 }
 // Ant holds zero controls; Go1 holds home targets.
 const batch = new batches[task](worlds);
 const setFrame = (i: number) => {
     if (controls && batch instanceof BerkeleyBenchmark) {
-        batch.setTargets(controls.subarray(i * frameSize, (i + 1) * frameSize));
+        // Sample the Warp schedule at the start of this port step, without stretching time.
+        const frame = Math.floor((i * warpHz) / portHz);
+        batch.setTargets(controls.subarray(frame * frameSize, (frame + 1) * frameSize));
         batch.synchronize();
     }
 };
@@ -67,7 +75,7 @@ try {
                 depth,
                 seconds,
                 millisecondsPerBatchedStep: elapsed / steps,
-                simSecondsPerSecond: (worlds * steps) / 60 / seconds,
+                simSecondsPerSecond: (worlds * steps) / portHz / seconds,
             }),
         );
     }
@@ -102,10 +110,10 @@ try {
         setFrame(i);
         batch.profileStep(times);
         if (batch instanceof BerkeleyBenchmark) {
-            const window = Math.floor(i / 100);
+            const window = Math.floor(i / portHz);
             means[window] =
                 (means[window] ?? 0) +
-                batch.sampleContacts(histogram) / Math.min(100, steps - 100 * window);
+                batch.sampleContacts(histogram) / Math.min(portHz, steps - portHz * window);
         }
         labels.forEach((stage, j) => {
             stages[stage] = (stages[stage] ?? 0) + times[j]! / steps;
@@ -118,7 +126,7 @@ try {
                 worlds,
                 steps,
                 contactPointsHistogram: Array.from(histogram, (count) => count ?? 0),
-                meanPointsBy100Steps: means,
+                meanPointsBySimSecond: means,
             }),
         );
     }
