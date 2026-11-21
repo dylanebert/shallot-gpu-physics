@@ -317,6 +317,9 @@ export class CudaOp3Batch extends CudaStep {
     applyTargets() {
         this.addon.command(this.handle, 1);
     }
+    profileStep(microseconds: Float32Array) {
+        this.addon.command(this.handle, 11, microseconds);
+    }
     /** Borrowed addresses in the current CUDA context, valid until dispose(). */
     devicePointers(): Op3DevicePointers {
         return this.addon.command(this.handle, 13);
