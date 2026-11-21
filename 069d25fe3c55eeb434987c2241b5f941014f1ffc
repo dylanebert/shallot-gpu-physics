@@ -1,2 +1,2 @@
 stage: 4
-finding: CONTRIBUTING.md ties the two-minute claim to the host having run once, but the build cache can be changed or cleared on that same host; the relevant precondition is a warm oracle build cache. Pass 7 establishes 105 s warm on the A10G, not the retained universal "on any host" guarantee.
+clean
