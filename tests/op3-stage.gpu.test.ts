@@ -18,6 +18,7 @@ import {
     op3Joints,
     op3Model,
     op3Rows,
+    op3Scale,
     op3Torques,
 } from "../src/op3-rows";
 import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
@@ -26,7 +27,12 @@ import { BOX3D_SHA, portResult, portState } from "./step-oracle";
 function op3Scene(scale: number): StepScene {
     const model = op3Model(scale);
     return {
-        world: { gravity: [0, -9.81, 0], timeStep: 1 / 60, subStepCount: OP3_SUB_STEP_COUNT },
+        world: {
+            gravity: [0, -9.81, 0],
+            timeStep: 1 / 60,
+            subStepCount: OP3_SUB_STEP_COUNT,
+            contactSpeed: op3Scale(scale).contactSpeed,
+        },
         bodies: [
             { type: "static", position: [0, -scale, 0], rotation: [0, 0, 0, 1] },
             ...model.map((b) => ({

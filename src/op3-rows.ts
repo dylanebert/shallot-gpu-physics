@@ -41,6 +41,7 @@ export function op3Scale(s: number) {
         angularVelocity: s ** -0.5,
         time: s ** 0.5,
         gravity: 1,
+        contactSpeed: 3 * Math.sqrt(s),
     };
 }
 
@@ -221,6 +222,7 @@ export function op3Rows(scale = 1, groundHalfExtent = OP3_GROUND_HALF_EXTENT * s
         gravity: [0, -9.81, 0],
         subStepCount: OP3_SUB_STEP_COUNT,
         jointHertz: OP3_JOINT_HERTZ,
+        contactSpeed: op3Scale(scale).contactSpeed,
         bodyCount,
         jointCount: defs.length,
         bodies,

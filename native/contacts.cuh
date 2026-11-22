@@ -440,6 +440,7 @@ enum Mode { Warm, Solve, Relax, Restitution };
 #define STEP_ARGS
 #define STEP_INTERVAL defaultH
 #define JOINT_HERTZ defaultJointHertz
+#define PUSH_SPEED defaultContactSpeed
 #define STATIC_SOFTNESS defaultSoft(60, 5)
 #define CONTACT_SOFTNESS defaultSoft(30, 10)
 #include "colored-solve.cuh"
@@ -450,6 +451,7 @@ enum Mode { Warm, Solve, Relax, Restitution };
 #undef JOINT_HERTZ
 #undef STATIC_SOFTNESS
 #undef CONTACT_SOFTNESS
+#undef PUSH_SPEED
 
 namespace timed {
 #define FIXED_STEP false
@@ -457,6 +459,7 @@ namespace timed {
 #define STEP_ARGS , timing
 #define STEP_INTERVAL timing.h
 #define JOINT_HERTZ timing.jointHertz
+#define PUSH_SPEED timing.contactSpeed
 #define STATIC_SOFTNESS soft<false>(timing.h, 2 * timing.contactHertz, 5)
 #define CONTACT_SOFTNESS soft<false>(timing.h, timing.contactHertz, 10)
 #include "colored-solve.cuh"
@@ -467,4 +470,5 @@ namespace timed {
 #undef JOINT_HERTZ
 #undef STATIC_SOFTNESS
 #undef CONTACT_SOFTNESS
+#undef PUSH_SPEED
 } // namespace timed

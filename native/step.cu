@@ -86,7 +86,8 @@ struct Joint {
 static_assert(sizeof(Body) == 68 * sizeof(float));
 static_assert(sizeof(Joint) == 92 * sizeof(float));
 constexpr float defaultH = 1.0f / 240.0f, defaultJointHertz = 60, defaultContactHertz = 30;
-struct StepTiming { float h, jointHertz, contactHertz; };
+constexpr float defaultContactSpeed = 3;
+struct StepTiming { float h, jointHertz, contactHertz, contactSpeed; };
 __device__ Matrix inertia(const Body &b) {
     return {xyz(b.ix), xyz(b.iy), xyz(b.iz)};
 }
@@ -481,7 +482,7 @@ void advanceStep(Step &s, unsigned substep, unsigned stage, StepEvents *profile)
 void advance(Step &s, unsigned substep, unsigned stage, StepEvents *profile = nullptr) {
     // Keep the default step's constant-folded arithmetic for existing batches.
     if (s.timing.h == defaultH && s.timing.jointHertz == defaultJointHertz &&
-        s.timing.contactHertz == defaultContactHertz)
+        s.timing.contactHertz == defaultContactHertz && s.timing.contactSpeed == defaultContactSpeed)
         advanceStep<true>(s, substep, stage, profile);
     else
         advanceStep<false>(s, substep, stage, profile);
@@ -496,17 +497,19 @@ napi_value guarded(napi_env env, napi_callback_info info) {
     }
 }
 napi_value create(napi_env env, napi_callback_info info) {
-    size_t argc = 21;
-    napi_value args[21];
+    size_t argc = 22;
+    napi_value args[22];
     check(napi_get_cb_info(env, info, &argc, args, nullptr, nullptr));
-    if (argc != 21)
+    if (argc != 22)
         throw std::runtime_error(
             "Expected dimensions, gravity, rows, drive, shapes and color schedule");
     auto s = std::make_unique<Step>();
     s->subStepCount = integer(env, args[19]);
-    double jointHertz;
+    double jointHertz, contactSpeed;
     check(napi_get_value_double(env, args[20], &jointHertz));
-    if (!s->subStepCount || !(jointHertz >= 0 && std::isfinite(jointHertz)))
+    check(napi_get_value_double(env, args[21], &contactSpeed));
+    if (!s->subStepCount || !(jointHertz >= 0 && std::isfinite(jointHertz)) ||
+        !(contactSpeed >= 0 && std::isfinite(float(contactSpeed))))
         throw std::runtime_error("Invalid scene step parameters");
     s->worlds = integer(env, args[0]);
     s->nb = integer(env, args[1]);
@@ -695,13 +698,13 @@ napi_value create(napi_env env, napi_callback_info info) {
                 s->offsets.as<unsigned>(),
                 s->hulls.as<hullSat::HullRow>()};
     if (s->subStepCount == 4 && float(jointHertz) >= defaultJointHertz) {
-        s->timing = {defaultH, defaultJointHertz, defaultContactHertz};
+        s->timing = {defaultH, defaultJointHertz, defaultContactHertz, float(contactSpeed)};
     } else {
         // Box3D rounds the frame interval before deriving h and inv_h separately.
         constexpr float dt = 1.0f / 60.0f, invDt = 1.0f / dt;
         const float h = dt / s->subStepCount, invH = s->subStepCount * invDt;
         s->timing = {h, fminf(float(jointHertz), 0.25f * invH),
-                     fminf(defaultContactHertz, 0.125f * invH)};
+                     fminf(defaultContactHertz, 0.125f * invH), float(contactSpeed)};
     }
     auto owner = std::make_unique<std::unique_ptr<Step>>(std::move(s));
     napi_value handle;

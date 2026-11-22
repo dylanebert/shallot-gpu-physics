@@ -77,6 +77,7 @@ export function spawnAnt(
     const definition = world.resource(PhysicsWorldDefinition);
     definition.gravity = { x: 0, y: -9.81, z: 0 };
     definition.subStepCount = ANT_SUB_STEP_COUNT;
+    definition.contactSpeed = model.units.contactSpeed;
     definition.enableContinuous = false;
     definition.contactRecycleDistance = 0;
     const ground = world.create();

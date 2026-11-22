@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ANT_GROUND_HALF_EXTENT, antModel, antRows } from "../src/ant-rows";
+import { ANT_GROUND_HALF_EXTENT, antModel, antRows, antScale } from "../src/ant-rows";
 import { conjugate, invert, qmul, rotate, twistAngle } from "../src/humanoid-rows";
 import { JOINT_FLOATS } from "../src/scene";
 import mujoco from "./fixtures/brax-ant-mujoco.json";
@@ -23,6 +23,14 @@ const basis = [
 const bodyIds = [[1, 2, 5, 8, 11], [3], [4], [6], [7], [9], [10], [12], [13]];
 
 for (const s of [1, 0.585]) {
+    test(`Ant at ${s}: contact speed scales like velocity`, () => {
+        expect(antScale(s).contactSpeed).toBeCloseTo(3 * s ** 0.5, 12);
+    });
+
+    test(`Ant at ${s}: rows carry the scaled contact speed`, () => {
+        expect(antRows(s).contactSpeed).toBeCloseTo(3 * s ** 0.5, 12);
+    });
+
     test(`Ant at ${s}: compiled MuJoCo mass, COM and inertia with the link moment floor and isotropic rotors`, () => {
         const { bodies } = antModel(s);
         expect(bodies).toHaveLength(bodyIds.length);

@@ -61,10 +61,15 @@ async function nudgedDecisions(oracle: StepOracle, state: StepState): Promise<De
 }
 
 function sceneAt(scale: number): StepScene {
-    const { bodies, joints, radius } = antModel(scale);
+    const { bodies, joints, radius, units } = antModel(scale);
     const extent = ANT_GROUND_HALF_EXTENT * scale;
     return {
-        world: { gravity: [0, -9.81, 0], timeStep: 1 / 60, subStepCount: ANT_SUB_STEP_COUNT },
+        world: {
+            gravity: [0, -9.81, 0],
+            timeStep: 1 / 60,
+            subStepCount: ANT_SUB_STEP_COUNT,
+            contactSpeed: units.contactSpeed,
+        },
         bodies: [
             { type: "static", position: [0, -scale, 0], rotation: [0, 0, 0, 1] },
             ...bodies.map((b) => ({

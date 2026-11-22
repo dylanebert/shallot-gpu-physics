@@ -16,11 +16,16 @@ const expected = {
     angularVelocity: 1 / Math.sqrt(s),
     time: Math.sqrt(s),
     gravity: 1,
+    contactSpeed: 3 * s ** 0.5,
 };
 for (const key of Object.keys(expected) as (keyof typeof expected)[]) {
     test(`OP3 race-scale factor: ${key}`, () =>
         expect(factors[key]).toBeCloseTo(expected[key], 12));
 }
+
+test("OP3 rows carry the scaled contact speed", () => {
+    expect(op3Rows(s).contactSpeed).toBeCloseTo(3 * s ** 0.5, 12);
+});
 
 for (const scale of [1, s]) {
     test(`OP3 ${scale}x inertia includes the scaled rotor along its hinge`, () => {

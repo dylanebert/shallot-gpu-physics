@@ -2,11 +2,17 @@ import { expect, test } from "bun:test";
 import { createApp, RevoluteJoint, Shape, Transform } from "@dylanebert/shallot";
 import { getMassData } from "@dylanebert/shallot/standard/physics";
 import { CudaOp3Batch, cudaAvailable } from "../src/cuda";
+import { rotate } from "../src/humanoid-rows";
 import { applyOp3Targets, OP3_HOME, Op3Plugin, op3Model, spawnOp3 } from "../src/op3";
 import { BODY_FLOATS, readPose } from "../src/scene";
 
-for (const scale of [1, 1.83]) {
-    test.skipIf(!cudaAvailable())(`cuda: public OP3 spawn at ${scale}x`, async () => {
+for (const [scale, sink] of [
+    [1, 0],
+    [1.83, 0],
+    [1.83, 0.08],
+] as const) {
+    const scenario = sink ? "penetrating reset" : "public spawn";
+    test.skipIf(!cudaAvailable())(`cuda: OP3 ${scenario} at ${scale}x`, async () => {
         let entities: number[] = [];
         const app = await createApp({
             defaults: false,
@@ -20,7 +26,16 @@ for (const scale of [1, 1.83]) {
         const model = op3Model(scale);
         const t = world.storage(Transform);
         try {
-            for (let step = 0; step < 2; step++) {
+            if (sink) {
+                const states = new Float32Array(model.length * 16);
+                for (const [i, b] of model.entries()) {
+                    const y = b.position[1] - sink * scale;
+                    t.translation.y.set(entities[i + 1], y);
+                    states.set([b.position[0], y, b.position[2], 0, ...b.rotation], i * 16);
+                }
+                batch.reset(Uint32Array.of(1), states);
+            }
+            for (let step = 0; step < (sink ? 1 : 2); step++) {
                 if (step > 0) {
                     const targets = Float32Array.from(OP3_HOME, (q, i) => q + 0.002 * Math.sin(i));
                     applyOp3Targets(world, entities, targets, scale);
@@ -30,6 +45,25 @@ for (const scale of [1, 1.83]) {
                 world.tick();
                 batch.step();
                 const bodies = new Float32Array(batch.rows().bodies.buffer);
+                if (sink) {
+                    const footSpeed = Math.max(
+                        ...model.flatMap((b, i) => {
+                            const pose = readPose(bodies, (i + 1) * BODY_FLOATS);
+                            return b.feet.map(({ center }) => {
+                                const startY =
+                                    b.position[1] - sink * scale + rotate(b.rotation, center)[1];
+                                return (
+                                    60 *
+                                    (pose.position[1] + rotate(pose.rotation, center)[1] - startY)
+                                );
+                            });
+                        }),
+                    );
+                    // The 3 m/s bias cap makes this fixture's soles rise at only 3.44 m/s.
+                    // Foot motion includes rotation, so the measured rise is not the solver bias.
+                    if (!(3.6 < footSpeed && footSpeed <= 3 * Math.sqrt(scale)))
+                        throw new Error(`OP3 foot rose at ${footSpeed} m/s`);
+                }
                 for (const [i, e] of entities.entries()) {
                     const p = [
                         t.translation.x.get(e),
@@ -52,6 +86,7 @@ for (const scale of [1, 1.83]) {
                         );
                 }
             }
+            if (sink) return;
             const joints = world.storage(RevoluteJoint);
             const shapes = world.storage(Shape);
             const colliders = [...world.query([Shape])];

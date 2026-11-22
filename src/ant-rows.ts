@@ -22,6 +22,7 @@ export function antScale(s: number) {
         gear: 150 * s ** 4,
         damping: s ** 4.5,
         time: Math.sqrt(s),
+        contactSpeed: 3 * Math.sqrt(s),
         linearVelocity: Math.sqrt(s),
         angularVelocity: 1 / Math.sqrt(s),
     };
@@ -216,6 +217,7 @@ export function antRows(scale = 1, groundHalfExtent = ANT_GROUND_HALF_EXTENT * s
         gravity: [0, -9.81, 0],
         subStepCount: ANT_SUB_STEP_COUNT,
         jointHertz: ANT_JOINT_HERTZ,
+        contactSpeed: model.units.contactSpeed,
         bodyCount,
         jointCount,
         bodies,

@@ -20,7 +20,7 @@ __device__ void solveContact(Body *bodies, Contact &c, bool useBias STEP_PARAMS)
         if (s > 0)
             bias = s / STEP_INTERVAL;
         else if (useBias) {
-            bias = fmaxf(ss.y * ss.x * s, -3);
+            bias = fmaxf(ss.y * ss.x * s, -PUSH_SPEED);
             ms = ss.y;
             isc = ss.z;
         }

@@ -25,6 +25,7 @@ import {
     OP3_SUB_STEP_COUNT,
     op3Joints,
     op3Model,
+    op3Scale,
     op3Torques,
 } from "./op3-rows";
 
@@ -80,6 +81,7 @@ export function spawnOp3(
     const definition = world.resource(PhysicsWorldDefinition);
     definition.gravity = { x: 0, y: -9.81, z: 0 };
     definition.subStepCount = OP3_SUB_STEP_COUNT;
+    definition.contactSpeed = op3Scale(scale).contactSpeed;
     definition.enableContinuous = false;
     definition.contactRecycleDistance = 0;
     const ground = world.create();
