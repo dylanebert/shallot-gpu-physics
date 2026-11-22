@@ -6,11 +6,11 @@ import { BODY_FLOATS, BODY_LAYOUT, readPose, rotate } from "../src/scene";
 const STEPS = 300;
 const FLIP_STEPS = 5;
 
-// Floored A10G peaks: 807 and 2105 rad/s, respectively. These are
-// regression limits for this schedule, not a claim that the hinges stay rigid.
+// A10G peaks with isotropic rotors: 6.39 and 11.41 rad/s, respectively.
+// These are regression limits for this schedule, not rigid-hinge bounds.
 for (const [scale, maxOffAxisSpeed] of [
-    [1, 1050],
-    [0.585, 2700],
+    [1, 8],
+    [0.585, 15],
 ]) {
     for (const worlds of [1, 4096]) {
         test.skipIf(!cudaAvailable())(

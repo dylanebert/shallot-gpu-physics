@@ -23,7 +23,7 @@ const basis = [
 const bodyIds = [[1, 2, 5, 8, 11], [3], [4], [6], [7], [9], [10], [12], [13]];
 
 for (const s of [1, 0.585]) {
-    test(`Ant at ${s}: compiled MuJoCo mass, COM and inertia with the link moment floor and child armature`, () => {
+    test(`Ant at ${s}: compiled MuJoCo mass, COM and inertia with the link moment floor and isotropic rotors`, () => {
         const { bodies } = antModel(s);
         expect(bodies).toHaveLength(bodyIds.length);
         for (const [i, ids] of bodyIds.entries()) {
@@ -57,11 +57,16 @@ for (const s of [1, 0.585]) {
                     }
                 }
             }
-            // MuJoCo reports armature separately; the port carries it on the child.
-            const axis = i === 0 ? [0, 0, 0] : hingeAxis(i - 1);
+            // Named difference: MuJoCo's armature acts only on the joint coordinate.
+            // Box3D carries an isotropic rotor on both parent and child per hinge.
+            const incidentHinges = i === 0 ? 4 : i % 2 === 1 ? 2 : 1;
             for (let r = 0; r < 3; r++)
                 for (let c = 0; c < 3; c++)
-                    scaled(body.inertia[r][c], inertia[r][c] + axis[r] * axis[c], s ** 5);
+                    scaled(
+                        body.inertia[r][c],
+                        inertia[r][c] + (r === c ? incidentHinges : 0),
+                        s ** 5,
+                    );
         }
     });
 
@@ -99,6 +104,8 @@ for (const s of [1, 0.585]) {
             expect(((rows.joints[offset + 60] + midpoint) * 180) / Math.PI).toBeCloseTo(lo, 5);
             expect(((rows.joints[offset + 61] + midpoint) * 180) / Math.PI).toBeCloseTo(hi, 5);
             for (const [k, x] of j.anchorA.entries()) scaled(x, reference.joints[i].anchorA[k], s);
+            // Named difference: approximate MuJoCo's joint damping with a Box3D
+            // spring calibrated against both bodies' final rotor-loaded inertias.
             const mobility = [j.a, j.b].reduce(
                 (sum, body) =>
                     sum +

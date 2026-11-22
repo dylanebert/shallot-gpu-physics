@@ -170,7 +170,7 @@ __device__ V pointConstraint(Matrix ia, Matrix ib, V ra, V rb, float m, V rhs) {
     const float det = dot(V{xx, xy, xz}, cx);
     return fabsf(det) > 1000 * FLT_MIN ? (1 / det) * (Matrix{cx, cy, cz} * rhs) : V{};
 }
-template <unsigned kinds, bool fixed>
+template <unsigned kinds, bool fixed, bool captureLimitMargins = false>
 __device__ void solve(Body *bodies, Joint &j, bool useBias, float stepH, float jointHertz) {
     const float h = fixed ? defaultH : stepH;
     if (is<kinds>(j, 3))
@@ -277,6 +277,13 @@ __device__ void solve(Body *bodies, Joint &j, bool useBias, float stepH, float j
         }
         // Unlimited revolutes still solve the spring and friction motor above.
         if (is<kinds>(j, 2) || j.limits.w == 0) {
+            if constexpr (captureLimitMargins) {
+                if (is<kinds>(j, 1)) {
+                    // Snapshot the speculative switch operands in unused revolute lanes.
+                    j.bounds.z = angle - j.limits.x;
+                    j.bounds.w = j.limits.y - angle;
+                }
+            }
             const float dl = is<kinds>(j, 2)
                 ? sphericalLimit<fixed>(angle - j.limits.x, dot(wb - wa, axis), axisMass.w,
                                         j.bounds.x, useBias, h, jointHertz)

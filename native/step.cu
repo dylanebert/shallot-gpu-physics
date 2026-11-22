@@ -220,15 +220,15 @@ template <unsigned... sets> unsigned variantOf(unsigned kinds, std::integer_sequ
             return i;
     return setCount - 1;
 }
-template <Mode mode, bool fixed, unsigned... sets>
+template <Mode mode, bool fixed, bool captureLimitMargins, unsigned... sets>
 constexpr auto coloredVariants(std::integer_sequence<unsigned, sets...>) {
     if constexpr (fixed)
-        return std::array<void (*)(Scene), setCount>{colored<mode, sets>...};
+        return std::array<void (*)(Scene), setCount>{colored<mode, sets, captureLimitMargins>...};
     else
-        return std::array<void (*)(Scene, StepTiming), setCount>{timed::colored<mode, sets>...};
+        return std::array<void (*)(Scene, StepTiming), setCount>{timed::colored<mode, sets, captureLimitMargins>...};
 }
-template <Mode mode, bool fixed = true>
-constexpr auto coloredKinds = coloredVariants<mode, fixed>(Sets{});
+template <Mode mode, bool fixed = true, bool captureLimitMargins = false>
+constexpr auto coloredKinds = coloredVariants<mode, fixed, captureLimitMargins>(Sets{});
 template <unsigned... sets>
 constexpr std::array<void (*)(const Body *, Joint *, unsigned), setCount>
 prepareVariants(std::integer_sequence<unsigned, sets...>) {
@@ -448,12 +448,18 @@ void advanceStep(Step &s, unsigned substep, unsigned stage, StepEvents *profile)
         PROFILE_LAUNCH(coloredKinds<Warm>[s.variant], s.worlds, scene);
         if (i == substep && stage == 1)
             return;
+        if (i == substep && stage == 2) {
+            // Keep ordinary solve kernels separate from snapshot instrumentation.
+            if constexpr (fixed)
+                PROFILE_LAUNCH((coloredKinds<Solve, true, true>[s.variant]), s.worlds, scene);
+            else
+                PROFILE_LAUNCH((coloredKinds<Solve, false, true>[s.variant]), s.worlds, scene, s.timing);
+            return;
+        }
         if constexpr (fixed)
             PROFILE_LAUNCH(coloredKinds<Solve>[s.variant], s.worlds, scene);
         else
             PROFILE_LAUNCH((coloredKinds<Solve, false>[s.variant]), s.worlds, scene, s.timing);
-        if (i == substep && stage == 2)
-            return;
         PROFILE_LAUNCH(positions<fixed>, blocks(nb), scene.bodies, nb, s.timing.h);
         if (i == substep && stage == 3)
             return;

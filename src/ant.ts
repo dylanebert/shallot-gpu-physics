@@ -18,7 +18,13 @@ import {
     SyncPhysicsSystem,
     setMassData,
 } from "@dylanebert/shallot/standard/physics";
-import { ANT_FRICTION, ANT_GROUND_HALF_EXTENT, antModel } from "./ant-rows";
+import {
+    ANT_FRICTION,
+    ANT_GROUND_HALF_EXTENT,
+    ANT_JOINT_HERTZ,
+    ANT_SUB_STEP_COUNT,
+    antModel,
+} from "./ant-rows";
 import { rotate } from "./humanoid-rows";
 
 type Model = ReturnType<typeof antModel>;
@@ -70,6 +76,7 @@ export function spawnAnt(
     const model = antModel(scale);
     const definition = world.resource(PhysicsWorldDefinition);
     definition.gravity = { x: 0, y: -9.81, z: 0 };
+    definition.subStepCount = ANT_SUB_STEP_COUNT;
     definition.enableContinuous = false;
     definition.contactRecycleDistance = 0;
     const ground = world.create();
@@ -116,6 +123,7 @@ export function spawnAnt(
             enableLimit: 1,
             lowerAngle: j.lower,
             upperAngle: j.upper,
+            constraintHertz: ANT_JOINT_HERTZ,
             enableSpring: 1,
             hertz: j.hertz,
             dampingRatio: j.dampingRatio,

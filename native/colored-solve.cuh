@@ -76,7 +76,8 @@ __device__ void solveContact(Body *bodies, Contact &c, bool useBias STEP_PARAMS)
     saveVelocity(b, vb, wb);
 }
 
-template <Mode mode, unsigned kinds = 0> __global__ void colored(Scene s STEP_PARAMS) {
+template <Mode mode, unsigned kinds = 0, bool captureLimitMargins = false>
+__global__ void colored(Scene s STEP_PARAMS) {
     const unsigned world = blockIdx.x, lane = threadIdx.x;
     for (unsigned i = 0; i < s.colorCount; ++i) {
         const unsigned color = s.colors[i];
@@ -87,7 +88,8 @@ template <Mode mode, unsigned kinds = 0> __global__ void colored(Scene s STEP_PA
                 if constexpr (mode == Warm)
                     warm<kinds>(s.bodies, joint);
                 else
-                    solve<kinds, FIXED_STEP>(s.bodies, joint, mode == Solve, STEP_INTERVAL, JOINT_HERTZ);
+                    solve<kinds, FIXED_STEP, captureLimitMargins>(
+                        s.bodies, joint, mode == Solve, STEP_INTERVAL, JOINT_HERTZ);
             }
         // Preserve joint-before-contact dispatch order, then fence the next color.
         __syncthreads();

@@ -9,6 +9,8 @@ const identity: Q4 = [0, 0, 0, 1];
 export const ANT_ACTION_COUNT = 8;
 export const ANT_GROUND_HALF_EXTENT = 256;
 export const ANT_FRICTION = 1;
+export const ANT_SUB_STEP_COUNT = 16;
+export const ANT_JOINT_HERTZ = 240;
 
 export function antScale(s: number) {
     if (!(s > 0 && Number.isFinite(s))) throw new Error("Invalid Ant scale");
@@ -99,10 +101,7 @@ export function antModel(scale = 1) {
             const home = ankle ? (positive ? 1 : -1) : 0;
             const tip = ankle ? (end.map((x) => 2 * x) as V3) : end;
             const geom = capsule(tip);
-            const rotor = tensor(0, units.armature, axis);
-            const inertia = geom.inertia.map((row, i) =>
-                row.map((x, j) => x * units.inertia + rotor[i][j]),
-            );
+            const inertia = geom.inertia.map((row) => row.map((x) => x * units.inertia));
             const parent = bodies[a];
             const anchorA = length(end);
             const offset = rotate(parent.rotation, anchorA);
@@ -116,14 +115,6 @@ export function antModel(scale = 1) {
                 foot: ankle ? length(tip) : undefined,
             });
             const frameB = ankle ? axisAngle([-axis[1], axis[0], 0], Math.PI / 2) : identity;
-            const mobility = (matrix: number[][]) =>
-                invert(matrix).reduce(
-                    (sum, row, i) => sum + row.reduce((v, x, j) => v + x * axis[i] * axis[j], 0),
-                    0,
-                );
-            // Calibrate the low-frequency Box3D spring to the MJCF's aligned-axis
-            // damping, as in Go1. Its residual stiffness is not an actuator.
-            const hertz = 0.01 / units.time;
             joints.push({
                 a: a + 1,
                 b: b + 1,
@@ -135,18 +126,33 @@ export function antModel(scale = 1) {
                 midpoint,
                 lower: -limit,
                 upper: limit,
-                hertz,
-                dampingRatio:
-                    (units.damping * (mobility(parent.inertia) + mobility(inertia))) /
-                    (4 * Math.PI * hertz),
             });
         }
     }
+    // Carry each joint's armature on both bodies. Isotropic rotors avoid the
+    // angular-momentum drift Box3D exhibits with the rank-one rotor on thin links.
+    for (const { a, b } of joints)
+        for (const body of [a, b])
+            for (let i = 0; i < 3; i++) bodies[body - 1].inertia[i][i] += units.armature;
+
+    // Match MJCF aligned-axis damping with a low-frequency Box3D spring,
+    // using the final inertias after all rotors have been added.
+    const hertz = 0.01 / units.time;
+    const springs = joints.map((joint) => {
+        const { a, b, axis } = joint;
+        const mobility = (body: number) =>
+            invert(bodies[body - 1].inertia).reduce(
+                (sum, row, i) => sum + row.reduce((v, x, j) => v + x * axis[i] * axis[j], 0),
+                0,
+            );
+        const dampingRatio = (units.damping * (mobility(a) + mobility(b))) / (4 * Math.PI * hertz);
+        return { ...joint, hertz, dampingRatio };
+    });
     // Actuator order is leg 4, then legs 1–3, hip before ankle in each pair.
     return {
         bodies,
-        joints,
-        motors: [...joints.slice(6), ...joints.slice(0, 6)],
+        joints: springs,
+        motors: [...springs.slice(6), ...springs.slice(0, 6)],
         units,
         radius: 0.08 * scale,
     };
@@ -208,6 +214,8 @@ export function antRows(scale = 1, groundHalfExtent = ANT_GROUND_HALF_EXTENT * s
     }
     return {
         gravity: [0, -9.81, 0],
+        subStepCount: ANT_SUB_STEP_COUNT,
+        jointHertz: ANT_JOINT_HERTZ,
         bodyCount,
         jointCount,
         bodies,
