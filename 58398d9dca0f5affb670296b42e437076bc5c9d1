@@ -1,2 +1,2 @@
 stage: 2
-finding: CONTRIBUTING.md:28 requires full `bun run qualify-oracle` “once per candidate that changes the port, the oracle or the statistics” and its printed JSON in the commit. This candidate changes the CUDA port (native/colored-solve.cuh:23 and native/step.cu:485), and the commit explicitly says “Did not run the full 55-minute tier.” Matching sampled default digests and short qualification are strong regression evidence, not a documented substitute for the full tier.
+finding: CONTRIBUTING.md:28 says of the full qualification tier, “Record its printed JSON in that commit.” Full qualification is now verified (13 pass, 0 fail, 47m6.017s), but 58398d9 records a summary and a remote path, not the printed JSON. This is the only remaining blocker.
