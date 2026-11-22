@@ -1,0 +1,2 @@
+stage: 9
+finding: CONTRIBUTING.md:34 broadens the approved Ant sampled revolute c > 0 exception into a repository-wide exception for any discrete branch occurrence, and omits the fixed 128-replay limit (line 35 gives Ant evidence, but does not bound the policy in line 34). As written a future stage could waive an unrelated discrete branch mismatch or search arbitrarily many one-ULP replays. Scope the exception to Ant's sampled biased-solve revolute limit occurrences, with one of the 128 prescribed replays, and retain exactness elsewhere.
