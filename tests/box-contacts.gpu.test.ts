@@ -44,6 +44,7 @@ function manifold(batch: CudaRagdollBatch, count: number, normal: number[], sepa
         expect(Math.abs(f[52 + 16 * i + 14] - separation)).toBeLessThan(2e-5);
     return {
         cache: f[11],
+        cachedSeparation: f[15],
         features: Array.from({ length: count }, (_, i) => f[52 + 16 * i + 13]),
     };
 }
@@ -53,12 +54,22 @@ const test = bunTest.skipIf(!cudaAvailable());
 test(
     "cuda: box–box SAT clips four face contacts",
     () => {
-        const batch = boxPair(SHAPE_KIND.box, [0, 1.375, 0], [0, 0, 0, 0, 0.5, 0.5, 0.5, 0.05]);
+        const position = 1.375;
+        const geometry = [0, 0, 0, 0, 0.5, 0.5, 0.5, 0.05];
+        const batch = boxPair(SHAPE_KIND.box, [0, position, 0], geometry);
         try {
             const cold = manifold(batch, 4, [0, 1, 0], -0.125);
             expect(cold.cache).not.toBe(0);
-            // The second prepare sees the SAT cache from the first.
-            expect(manifold(batch, 4, [0, 1, 0], -0.125)).toEqual(cold);
+            expect(cold.cachedSeparation).toBe(-0.125);
+            // Move less than the SAT cache's 0.005 m slop. The manifold follows
+            // the new pose, but a hit preserves the previous cached separation.
+            const shift = 1 / 256;
+            const y = Float32Array.of(position + shift);
+            batch.writeBodies(BODY_FLOATS + 1, y);
+            batch.writeBodies(BODY_FLOATS + 61, y);
+            const warm = manifold(batch, 4, [0, 1, 0], -0.125 + shift);
+            expect(warm.cachedSeparation).toBe(cold.cachedSeparation);
+            expect(warm.features).toEqual(cold.features);
         } finally {
             batch.dispose();
         }

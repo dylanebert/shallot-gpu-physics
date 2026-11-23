@@ -437,15 +437,12 @@ export function registerAntStages(count: number, prefix?: number) {
                         low: [...low],
                         high: [...high],
                     });
+                    expect(feet.size).toBe(4);
                     // Only the full schedule is designed to reach both limits and invert.
                     if (prefix === undefined) {
-                        expect([
-                            feet.size,
-                            low.size,
-                            high.size,
-                            nativeLow.size,
-                            nativeHigh.size,
-                        ]).toEqual([4, 8, 8, 8, 8]);
+                        expect([low.size, high.size, nativeLow.size, nativeHigh.size]).toEqual([
+                            8, 8, 8, 8,
+                        ]);
                         expect(up).toBeLessThan(-0.97);
                     }
                 } finally {
