@@ -19,7 +19,14 @@ import {
     SyncPhysicsSystem,
     setMassData,
 } from "@dylanebert/shallot/standard/physics";
-import { GO1_FOOT, GO1_GROUND_HALF_EXTENT, go1Joints, go1Model, go1Torques } from "./go1-rows";
+import {
+    GO1_FOOT,
+    GO1_GROUND_HALF_EXTENT,
+    go1Joints,
+    go1Model,
+    go1ModelWithoutArmature,
+    go1Torques,
+} from "./go1-rows";
 
 export * from "./go1-rows";
 
@@ -126,6 +133,20 @@ export function spawnGo1(world: World, groundHalfExtent = GO1_GROUND_HALF_EXTENT
         });
     }
     return entities;
+}
+
+/** Drop the joint-space rotor inertia when the spawned body stops driving. */
+export function releaseGo1Armature(world: World, entities: readonly number[]): void {
+    const vec = ([x, y, z]: readonly number[]) => ({ x, y, z });
+    for (const [i, body] of go1ModelWithoutArmature().entries()) {
+        if (body.parent < 0) continue;
+        const [cx, cy, cz] = body.inertia.map(vec);
+        setMassData(world, entities[i + 1], {
+            mass: body.mass,
+            center: vec(body.center),
+            inertia: { cx, cy, cz },
+        });
+    }
 }
 
 /** Apply device-equivalent targets to the spawned model before a fixed step. */

@@ -172,6 +172,14 @@ export const GO1_FOOT = { center: [0, 0, -0.213], radius: 0.023, friction: 0.6 }
 
 /** Body frames stay MJCF-local; only the root transform changes from z-up to y-up. */
 export function go1Model() {
+    return buildGo1Model(true);
+}
+
+export function go1ModelWithoutArmature() {
+    return buildGo1Model(false);
+}
+
+function buildGo1Model(includeArmature: boolean) {
     const bodies: { position: V3; rotation: Q4 }[] = [];
     return data.map(([name, parent, offset, center, [w, x, y, z], moments, mass, kind], i) => {
         const hinge = kind ? hinges[kind] : undefined;
@@ -189,7 +197,11 @@ export function go1Model() {
         const principalFrame = [x / norm, y / norm, z / norm, w / norm];
         const floored = principalInertia(principalFrame, moments);
         const inertia = floored.map((row, r) =>
-            row.map((x, c) => x + (hinge ? GO1_ARMATURE * hinge.axis[r] * hinge.axis[c] : 0)),
+            row.map(
+                (x, c) =>
+                    x +
+                    (hinge && includeArmature ? GO1_ARMATURE * hinge.axis[r] * hinge.axis[c] : 0),
+            ),
         );
         // Box3D's revolute angle is wrapped to ±pi. Subtract the midpoint from
         // its measured angle and limits; targets remain in MJCF coordinates.

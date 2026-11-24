@@ -146,6 +146,20 @@ export function spawnBerkeleyHumanoid(
     return entities;
 }
 
+/** Drop the joint-space rotor inertia when the spawned body stops driving. */
+export function releaseBerkeleyHumanoidArmature(world: World, entities: readonly number[]): void {
+    const vec = ([x, y, z]: readonly number[]) => ({ x, y, z });
+    for (const [i, body] of berkeleyModel(undefined, undefined, undefined, false).entries()) {
+        if (body.parent < 0) continue;
+        const [cx, cy, cz] = body.inertia.map(vec);
+        setMassData(world, entities[i + 1], {
+            mass: body.mass,
+            center: vec(body.center),
+            inertia: { cx, cy, cz },
+        });
+    }
+}
+
 /** Apply device-equivalent targets to the spawned model before a fixed step. */
 export function applyBerkeleyHumanoidTargets(
     world: World,

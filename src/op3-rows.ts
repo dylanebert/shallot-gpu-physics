@@ -45,7 +45,7 @@ export function op3Scale(s: number) {
     };
 }
 
-export function op3Model(scale = 1) {
+export function op3Model(scale = 1, includeArmature = true) {
     const f = op3Scale(scale);
     const positions: V3[] = [],
         rotations: Q4[] = [];
@@ -63,7 +63,10 @@ export function op3Model(scale = 1) {
             const n = Math.hypot(w, x, y, z);
             // Carry the joint-space rotor on the child center inertia, as in Go1.
             const inertia = principalInertia([x / n, y / n, z / n, w / n], moments).map((row, r) =>
-                row.map((m, c) => f.inertia * (m + (axis ? 0.045 * axis[r] * axis[c] : 0))),
+                row.map(
+                    (m, c) =>
+                        f.inertia * (m + (axis && includeArmature ? 0.045 * axis[r] * axis[c] : 0)),
+                ),
             );
             return {
                 name,

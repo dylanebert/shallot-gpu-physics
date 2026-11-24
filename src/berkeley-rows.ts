@@ -227,6 +227,7 @@ export function berkeleyModel(
     angles: ArrayLike<number> = BERKELEY_HOME,
     root: Q4 = UP,
     origin: V3 = [0, 0.515, 0],
+    includeArmature = true,
 ) {
     const poses: { position: V3; rotation: Q4 }[] = [];
     return data.map(
@@ -250,7 +251,11 @@ export function berkeleyModel(
             const principal = qmul(invFrame, mjcfQuaternion(principalFrame));
             const axis = rotate(invFrame, Z);
             const inertia = principalInertia(principal, moments).map((entries, row) =>
-                entries.map((value, col) => value + (hinge?.armature ?? 0) * axis[row] * axis[col]),
+                entries.map(
+                    (value, col) =>
+                        value +
+                        (includeArmature ? (hinge?.armature ?? 0) : 0) * axis[row] * axis[col],
+                ),
             );
             return {
                 name,

@@ -7,6 +7,7 @@ export {
     BERKELEY_HOME,
     BerkeleyHumanoidPlugin,
     berkeleyModel,
+    releaseBerkeleyHumanoidArmature,
     spawnBerkeleyHumanoid,
 } from "./berkeley";
 export { cartpole, spawnCartpole } from "./cartpole";
@@ -18,6 +19,7 @@ export {
     GO1_KP,
     Go1Plugin,
     go1Model,
+    releaseGo1Armature,
     spawnGo1,
 } from "./go1";
 export {
