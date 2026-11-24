@@ -92,12 +92,13 @@ for (const [scale, sink] of [
             const colliders = [...world.query([Shape])];
             const parents = colliders.map((e) => shapes.body.get(e) || e);
             expect(parents.toSorted((a, b) => a - b)).toEqual(
-                [entities[0], entities[15], entities[15], entities[21], entities[21]].toSorted(
-                    (a, b) => a - b,
-                ),
+                [
+                    entities[0],
+                    ...model.flatMap((b, i) => b.geometries.map(() => entities[i + 1])),
+                ].toSorted((a, b) => a - b),
             );
-            // All distinct-body combinations among ground and soles follow the
-            // compiled MJCF masks; Box3D excludes two shapes on the same body.
+            // Shape masks allow distinct bodies to collide. Joints and explicit exclusions
+            // filter body pairs separately.
             for (const [i, a] of colliders.entries())
                 for (let j = i + 1; j < colliders.length; j++) {
                     if (parents[i] === parents[j]) continue;

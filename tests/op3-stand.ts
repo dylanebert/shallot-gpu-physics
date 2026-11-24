@@ -18,6 +18,13 @@ export function registerOp3Stand(worlds: number, scale: number) {
                 body.feet.map((foot) => ({ ...foot, body: i + 1 })),
             );
             const ankles = [...new Set(feet.map((foot) => foot.body))];
+            const pairs = batch.rows(1).contacts;
+            const floorRows = ankles.map((body) => {
+                const rows: number[] = [];
+                for (let i = 0; i < pairs.length; i += CONTACT_FLOATS)
+                    if (pairs[i] === 0 && pairs[i + 1] === body) rows.push(i);
+                return rows;
+            });
             let landed = -1,
                 lowest = Infinity,
                 linear = 0,
@@ -50,12 +57,8 @@ export function registerOp3Stand(worlds: number, scale: number) {
                         linear = Math.max(linear, Math.hypot(...v));
                         angular = Math.max(angular, Math.hypot(...w));
                     }
-                    // The first rows pair the floor with each foot box.
-                    const touching = ankles.map((body) =>
-                        feet.some(
-                            (foot, i) =>
-                                foot.body === body && rows.contacts[i * CONTACT_FLOATS + 3],
-                        ),
+                    const touching = floorRows.map((offsets) =>
+                        offsets.some((i) => rows.contacts[i + 3] > 0),
                     );
                     if (landed < 0 && touching.every(Boolean)) landed = step;
                     else if (landed > 0 && !touching.every(Boolean))
