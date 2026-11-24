@@ -154,6 +154,10 @@ export function registerGo1Stages(count: number) {
                             c.manifold?.points.map((p) => p.featureId) ?? [],
                         ]);
                     expect(contacts(port)).toEqual(contacts(previous));
+                    if (step === 184) {
+                        const overflow = port.contacts.find((c) => c.id === 139);
+                        expect(overflow?.color).toBe(23);
+                    }
                     if (step === 0) {
                         // The 50 m hull's first shallow contact has a native float32
                         // witness normal measurably off the analytic top-face normal.

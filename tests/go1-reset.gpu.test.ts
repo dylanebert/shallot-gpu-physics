@@ -53,23 +53,43 @@ for (const backend of GO1_BACKENDS) {
             );
             fresh.reset(new Uint32Array(count).fill(1), states);
             for (let step = 0; step <= 4; step++) {
-                const a = await batch.rows(),
-                    u = await unreset.rows(),
-                    f = await fresh.rows();
-                for (const key of ["bodies", "joints", "contacts", "broad"] as const) {
-                    const stride = a[key].length / count;
-                    for (let w = 0; w < count; w++) {
-                        const reference = (w % 2 === 0 ? f : u)[key];
-                        const start = w * stride;
-                        for (let i = start; i < start + stride; i++)
-                            if (a[key][i] !== reference[i])
-                                throw new Error(
-                                    `step ${step}, world ${w}, ${key} word ${i - start} changed`,
-                                );
+                // Compare every word, without retaining gigabytes of dense contact readbacks.
+                const window = 128;
+                for (let first = 0; first < count; first += window) {
+                    const a = await batch.rows(window, first),
+                        u = await unreset.rows(window, first),
+                        f = await fresh.rows(window, first);
+                    for (const key of ["bodies", "joints", "contacts", "broad"] as const) {
+                        const stride = a[key].length / window;
+                        const actual = Buffer.from(a[key].buffer);
+                        const unresetBytes = Buffer.from(u[key].buffer);
+                        const freshBytes = Buffer.from(f[key].buffer);
+                        for (let w = 0; w < window; w++) {
+                            const reset = (first + w) % 2 === 0;
+                            const start = w * stride,
+                                end = start + stride;
+                            const reference = reset ? freshBytes : unresetBytes;
+                            if (
+                                actual.compare(
+                                    reference,
+                                    4 * start,
+                                    4 * end,
+                                    4 * start,
+                                    4 * end,
+                                ) === 0
+                            )
+                                continue;
+                            const words = (reset ? f : u)[key];
+                            for (let i = start; i < end; i++)
+                                if (a[key][i] !== words[i])
+                                    throw new Error(
+                                        `step ${step}, world ${first + w}, ${key} word ${i - start} changed`,
+                                    );
+                        }
                     }
                 }
                 if (step === 0) {
-                    const bodies = new Float32Array(a.bodies.buffer);
+                    const bodies = new Float32Array((await batch.bodyRows()).buffer);
                     for (let w = 0; w < count; w += 2)
                         for (let b = 0; b < model.length; b++) {
                             const row = (w * (1 + model.length) + 1 + b) * BODY_FLOATS;

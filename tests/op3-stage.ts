@@ -26,7 +26,7 @@ import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
 import { menagerieSceneShapes } from "./menagerie-scene";
 import { BOX3D_SHA, portResult, portState } from "./step-oracle";
 
-function op3Scene(scale: number): StepScene {
+function op3Scene(scale: number, selfContacts = true): StepScene {
     const model = op3Model(scale);
     const bodyId = (name: string) => model.findIndex((body) => body.name === name) + 1;
     return {
@@ -69,7 +69,9 @@ function op3Scene(scale: number): StepScene {
                 categoryBits: 1n,
                 maskBits: 2n,
             },
-            ...menagerieSceneShapes(model, OP3_FRICTION),
+            ...menagerieSceneShapes(model, OP3_FRICTION).map((shape) =>
+                selfContacts ? shape : { ...shape, maskBits: 1n },
+            ),
         ],
         joints: [
             ...op3Joints(scale, model).map((j): StepScene["joints"][number] => ({
@@ -211,24 +213,36 @@ export function registerOp3Stages(count: number) {
         test.skipIf(!cudaAvailable())(
             `cuda: OP3 shared stages at ${scale}x, ${count} worlds`,
             async () => {
-                const batch = new CudaOp3Batch(count, scale);
-                const rows = op3Rows(scale);
-                const oracle = await openStepOracle(BOX3D_SHA, op3Scene(scale), undefined, {
+                const full = new CudaOp3Batch(count, scale);
+                const fullRows = op3Rows(scale);
+                const fullOracle = await openStepOracle(BOX3D_SHA, op3Scene(scale), undefined, {
                     lanes: 0,
                 });
+                // Self contact can physically stop a joint short of pi. Keep ground contact,
+                // but omit self pairs on both sides so these probes isolate the angle wrap.
+                const ground = new CudaOp3Batch(count, scale, undefined, false);
+                const groundRows = op3Rows(scale, undefined, false);
+                const groundOracle = await openStepOracle(
+                    BOX3D_SHA,
+                    op3Scene(scale, false),
+                    undefined,
+                    {
+                        lanes: 0,
+                    },
+                );
                 // Replay every substep in one world. At batch width, replay four
                 // distributed substeps plus the full step at every schedule input.
                 const batchStops =
                     count === 1 ? stops : stops.filter(({ substep }) => substep % 5 === 0);
                 const joints = op3Joints(scale);
-                const shapeIds = new Uint32Array(rows.shapes.buffer);
+                const shapeIds = new Uint32Array(fullRows.shapes.buffer);
                 const positiveCaps = new Set<number>(),
                     negativeCaps = new Set<number>(),
                     wraps = new Set<number>();
                 const flat = new Set<number>(),
                     edgeFeet = new Set<number>(),
                     crossFeet = new Set<string>();
-                let previous = oracle.initial,
+                let previous = fullOracle.initial,
                     lowestUp = 1,
                     pastInverted = false;
                 const worst = {
@@ -242,6 +256,10 @@ export function registerOp3Stages(count: number) {
                 const mask = new Uint32Array(count).fill(1);
                 try {
                     for (const [step, sample] of schedule(scale).entries()) {
+                        const wrap = sample.probe >= 0;
+                        const batch = wrap ? ground : full;
+                        const rows = wrap ? groundRows : fullRows;
+                        const oracle = wrap ? groundOracle : fullOracle;
                         if (sample.states) {
                             const states = new Float32Array(count * sample.states.length);
                             for (let world = 0; world < count; world++)
@@ -454,8 +472,10 @@ export function registerOp3Stages(count: number) {
                     expect(pastInverted).toBe(true);
                     expect([...crossFeet].sort()).toEqual(["21:28", "21:29", "22:28", "22:29"]);
                 } finally {
-                    oracle.close();
-                    batch.dispose();
+                    fullOracle.close();
+                    groundOracle.close();
+                    full.dispose();
+                    ground.dispose();
                 }
             },
             180_000,

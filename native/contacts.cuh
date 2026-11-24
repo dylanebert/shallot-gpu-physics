@@ -29,6 +29,7 @@ struct Scene {
     const unsigned *order;
     const unsigned *offsets;
     const hullSat::HullRow *hulls;
+    unsigned *overflowIndex;
 };
 constexpr unsigned none = 0xffffffffu, broadHeader = 28;
 constexpr float speculative = 0.02f;
@@ -110,10 +111,6 @@ __device__ void assignColor(unsigned *base, Contact &c, const Scene &s) {
                 break;
             }
     }
-    if (color == 23 && base[2] == 0) {
-        base[2] = 1;
-        base[3] = c.shapes.w;
-    }
     c.ids.z = color;
 }
 __global__ void updateGraph(Scene s) {
@@ -122,6 +119,25 @@ __global__ void updateGraph(Scene s) {
         return;
     auto base = s.broad + world * s.broadStride;
     auto stack = base + broadHeader + 8 * s.ns, rows = stack + s.nc;
+    // Box3D constraint_graph.c: append overflow contacts and swap-remove on exit.
+    // Persist the local index in the contact snapshot; rebuild the dispatch list after restore.
+    auto overflow = s.overflowIndex + world * s.nc;
+    if (base[3])
+        for (unsigned r = 0; r < s.nc; ++r) {
+            const auto &c = s.contacts[world * s.nc + r];
+            if (c.ids.z == 23)
+                overflow[__float_as_uint(c.t1.w)] = world * s.nc + r;
+        }
+    auto removeColor = [&](Contact &c) {
+        if (c.ids.z == 23) {
+            const unsigned slot = __float_as_uint(c.t1.w);
+            const unsigned last = overflow[--base[3]];
+            overflow[slot] = last;
+            s.contacts[last].t1.w = __uint_as_float(slot);
+            c.t1.w = 0;
+        }
+        releaseColor(base, c, s.nb);
+    };
     for (unsigned id = 0; id < base[0]; ++id) {
         const unsigned r = rows[id];
         if (r == none)
@@ -130,7 +146,7 @@ __global__ void updateGraph(Scene s) {
         const unsigned flags = c.shapes.z;
         if (flags & 4) {
             if (flags & 2)
-                releaseColor(base, c, s.nb);
+                removeColor(c);
             stack[base[1]++] = id;
             rows[id] = none;
             clearState(c);
@@ -138,9 +154,13 @@ __global__ void updateGraph(Scene s) {
             c.shapes.w = none;
         } else if (flags & 8) {
             assignColor(base, c, s);
+            if (c.ids.z == 23) {
+                c.t1.w = __uint_as_float(base[3]);
+                overflow[base[3]++] = world * s.nc + r;
+            }
             c.shapes.z = 3;
         } else if (flags & 16) {
-            releaseColor(base, c, s.nb);
+            removeColor(c);
             c.shapes.z = 1;
         }
     }
@@ -154,8 +174,7 @@ __global__ void updateGraph(Scene s) {
         auto list = index(s, world, ids.z);
         if (list[0] >= s.colorBound) {
             if (base[2] == 0) {
-                base[2] = 2;
-                base[3] = ids.z;
+                base[2] = ids.z + 1;
             }
             continue;
         }
@@ -332,7 +351,7 @@ __global__ void prepareContacts(Scene s) {
     if (!m.count) {
         c.material.w = cache.x;
         c.normal = pack(n, cache.y);
-        c.t1 = pack(t1);
+        c.t1 = pack(t1, c.t1.w);
         c.t2 = pack(t2);
         c.ca = {};
         c.cb = {};
@@ -372,7 +391,7 @@ __global__ void prepareContacts(Scene s) {
     const Q storedF = c.storedF;
     c.material.w = cache.x;
     c.normal = pack(n, cache.y);
-    c.t1 = pack(t1);
+    c.t1 = pack(t1, c.t1.w);
     c.t2 = pack(t2);
     c.shapes.z = flags;
     c.ids.w = m.count;
@@ -439,11 +458,7 @@ __device__ void restituteContact(Body *bodies, Contact &c) {
     saveVelocity(a, va, wa);
     saveVelocity(b, vb, wb);
 }
-__global__ void storeContacts(Scene s) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= s.worlds * s.nc)
-        return;
-    auto &c = s.contacts[i];
+__device__ void storeContact(Contact &c) {
     // An empty manifold has no constraint to store, even when its broad-phase pair lives on.
     if (!c.ids.w)
         return;
@@ -451,6 +466,18 @@ __global__ void storeContacts(Scene s) {
     c.storedR = c.rolling;
     for (unsigned k = 0; k < c.ids.w; ++k)
         c.points[k].stored.x = c.points[k].impulse.x;
+}
+
+__global__ void storeOverflowContacts(Scene s) {
+    const unsigned world = blockIdx.x * blockDim.x + threadIdx.x;
+    if (world < s.worlds)
+        for (unsigned j = 0; j < s.broad[world * s.broadStride + 3]; ++j)
+            storeContact(s.contacts[s.overflowIndex[world * s.nc + j]]);
+}
+__global__ void storeContacts(Scene s) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < s.worlds * s.nc && s.contacts[i].ids.z != 23)
+        storeContact(s.contacts[i]);
 }
 
 enum Mode { Warm, Solve, Relax, Restitution };

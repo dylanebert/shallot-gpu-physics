@@ -326,7 +326,7 @@ struct Step {
     unsigned subStepCount;
     StepTiming timing;
     Buffer rows[4], backup[4], initial[4], drives, targets;
-    Buffer shapes, hulls, colors, order, offsets, contactIndex, mask, states, mismatch;
+    Buffer shapes, hulls, colors, order, offsets, contactIndex, overflowIndex, mask, states, mismatch;
     Buffer forces, motors, motorGroups, actions;
     unsigned worlds, nb, nj, forceBody = 0, kinds = 0, variant = 0;
     PlanarReset planar{};
@@ -446,9 +446,17 @@ void advanceStep(Step &s, unsigned substep, unsigned stage, StepEvents *profile)
                        scene.bodies, nb, s.gravity, s.forces.as<float>(), s.nb, s.forceBody, s.timing.h);
         if (i == substep && stage == 0)
             return;
+        if (scene.nc)
+            PROFILE_LAUNCH(solveOverflow<Warm>, blocks(s.worlds), scene);
         PROFILE_LAUNCH(coloredKinds<Warm>[s.variant], s.worlds, scene);
         if (i == substep && stage == 1)
             return;
+        if (scene.nc) {
+            if constexpr (fixed)
+                PROFILE_LAUNCH(solveOverflow<Solve>, blocks(s.worlds), scene);
+            else
+                PROFILE_LAUNCH(timed::solveOverflow<Solve>, blocks(s.worlds), scene, s.timing);
+        }
         if (i == substep && stage == 2) {
             // Keep ordinary solve kernels separate from snapshot instrumentation.
             if constexpr (fixed)
@@ -464,6 +472,12 @@ void advanceStep(Step &s, unsigned substep, unsigned stage, StepEvents *profile)
         PROFILE_LAUNCH(positions<fixed>, blocks(nb), scene.bodies, nb, s.timing.h);
         if (i == substep && stage == 3)
             return;
+        if (scene.nc) {
+            if constexpr (fixed)
+                PROFILE_LAUNCH(solveOverflow<Relax>, blocks(s.worlds), scene);
+            else
+                PROFILE_LAUNCH(timed::solveOverflow<Relax>, blocks(s.worlds), scene, s.timing);
+        }
         if constexpr (fixed)
             PROFILE_LAUNCH(coloredKinds<Relax>[s.variant], s.worlds, scene);
         else
@@ -472,7 +486,9 @@ void advanceStep(Step &s, unsigned substep, unsigned stage, StepEvents *profile)
             return;
     }
     if (scene.nc) {
+        PROFILE_LAUNCH(solveOverflow<Restitution>, blocks(s.worlds), scene);
         PROFILE_LAUNCH(colored<Restitution>, s.worlds, scene);
+        PROFILE_LAUNCH(storeOverflowContacts, blocks(s.worlds), scene);
         PROFILE_LAUNCH(storeContacts, blocks(s.worlds * scene.nc), scene);
     }
     PROFILE_LAUNCH(finalize, blocks(nb), scene.bodies, nb);
@@ -652,8 +668,10 @@ napi_value create(napi_env env, napi_callback_info info) {
     upload(s->colors, colors);
     upload(s->order, order);
     upload(s->offsets, offsets);
-    if (nc)
+    if (nc) {
         s->contactIndex.allocate(size_t(s->worlds) * 23 * (bound + 1) * 4);
+        s->overflowIndex.allocate(size_t(s->worlds) * nc * sizeof(unsigned));
+    }
     const auto motors = view(env, args[15], napi_uint32_array);
     const auto groups = view(env, args[16], napi_uint32_array);
     if (motors.bytes % sizeof(Motor) || groups.bytes % sizeof(MotorGroup) ||
@@ -707,7 +725,8 @@ napi_value create(napi_env env, napi_callback_info info) {
                 s->colors.as<unsigned>(),
                 s->order.as<unsigned>(),
                 s->offsets.as<unsigned>(),
-                s->hulls.as<hullSat::HullRow>()};
+                s->hulls.as<hullSat::HullRow>(),
+                s->overflowIndex.as<unsigned>()};
     if (s->subStepCount == 4 && float(jointHertz) >= defaultJointHertz) {
         s->timing = {defaultH, defaultJointHertz, defaultContactHertz, float(contactSpeed)};
     } else {
@@ -727,8 +746,8 @@ napi_value create(napi_env env, napi_callback_info info) {
     return handle;
 }
 napi_value command(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value args[4];
+    size_t argc = 5;
+    napi_value args[5];
     check(napi_get_cb_info(env, info, &argc, args, nullptr, nullptr));
     if (argc < 2)
         throw std::runtime_error("Expected CUDA handle and operation");
@@ -770,32 +789,32 @@ napi_value command(napi_env env, napi_callback_info info) {
         break;
     }
     case 5: {
-        if (argc != 4)
-            throw std::runtime_error("Expected row index and destination");
+        if (argc != 4 && argc != 5)
+            throw std::runtime_error("Expected row index, destination and optional first world");
         unsigned i = integer(env, args[2]);
         auto host = view(env, args[3], napi_uint32_array);
-        if (i >= 4 || host.bytes > s.rows[i].bytes)
+        const unsigned first = argc == 5 ? integer(env, args[4]) : 0;
+        if (i >= 4 || first > s.worlds)
+            throw std::runtime_error("Invalid readback range");
+        const size_t offset = first * (s.rows[i].bytes / s.worlds);
+        if (host.bytes > s.rows[i].bytes - offset)
             throw std::runtime_error("Invalid readback size");
         if (host.bytes)
-            check(cudaMemcpy(host.data, s.rows[i].data, host.bytes, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(host.data, s.rows[i].as<unsigned>() + offset / 4,
+                             host.bytes, cudaMemcpyDeviceToHost));
         break;
     }
     case 6: {
         check(cudaDeviceSynchronize());
         if (s.scene.nc) {
-            const auto flags = std::make_unique<uint2[]>(s.worlds);
-            check(cudaMemcpy2D(flags.get(), sizeof(uint2), s.scene.broad + 2,
-                               s.scene.broadStride * sizeof(unsigned), sizeof(uint2), s.worlds,
+            const auto flags = std::make_unique<unsigned[]>(s.worlds);
+            check(cudaMemcpy2D(flags.get(), sizeof(unsigned), s.scene.broad + 2,
+                               s.scene.broadStride * sizeof(unsigned), sizeof(unsigned), s.worlds,
                                cudaMemcpyDeviceToHost));
-            for (unsigned world = 0; world < s.worlds; ++world) {
-                const auto flag = flags[world];
-                if (flag.x == 1)
-                    throw std::runtime_error("CUDA contact has no graph color: world " + std::to_string(world) +
-                                             ", contact " + std::to_string(flag.y));
-                if (flag.x == 2)
+            for (unsigned world = 0; world < s.worlds; ++world)
+                if (flags[world])
                     throw std::runtime_error("CUDA contact color list is full: world " + std::to_string(world) +
-                                             ", color " + std::to_string(flag.y));
-            }
+                                             ", color " + std::to_string(flags[world] - 1));
         }
         break;
     }

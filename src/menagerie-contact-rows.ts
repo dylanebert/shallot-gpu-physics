@@ -17,6 +17,7 @@ export function menagerieContactRows(
     groundHalfExtents: readonly number[],
     floorFriction: number,
     selfFriction = floorFriction,
+    selfContacts = true,
 ) {
     const geometries = model.flatMap(({ geometries }, i) =>
         geometries.map((g) => ({ g, body: i + 1 })),
@@ -88,6 +89,7 @@ export function menagerieContactRows(
     const pairs: [number, number][] = [];
     for (let i = 0; i <= geometries.length; i++) {
         const a = i * SHAPE_FLOATS;
+        if (i && !selfContacts) break;
         for (let j = i + 1; j <= geometries.length; j++) {
             const b = j * SHAPE_FLOATS;
             if (ids[a] === ids[b] || excluded.has(`${ids[a]}/${ids[b]}`)) continue;

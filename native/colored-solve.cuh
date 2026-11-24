@@ -76,6 +76,24 @@ __device__ void solveContact(Body *bodies, Contact &c, bool useBias STEP_PARAMS)
     saveVelocity(b, vb, wb);
 }
 
+// Box3D solver.c runs the serial overflow stage before the graph colors.
+template <Mode mode>
+__global__ void solveOverflow(Scene s STEP_PARAMS) {
+    const unsigned world = blockIdx.x * blockDim.x + threadIdx.x;
+    if (world >= s.worlds)
+        return;
+    const auto list = s.overflowIndex + world * s.nc;
+    for (unsigned j = 0, count = s.broad[world * s.broadStride + 3]; j < count; ++j) {
+        auto &c = s.contacts[list[j]];
+        if constexpr (mode == Restitution)
+            restituteContact(s.bodies, c);
+        else if constexpr (mode == Warm)
+            warmContact(s.bodies, c);
+        else
+            solveContact(s.bodies, c, mode == Solve STEP_ARGS);
+    }
+}
+
 template <Mode mode, unsigned kinds = 0, bool captureLimitMargins = false>
 __global__ void colored(Scene s STEP_PARAMS) {
     const unsigned world = blockIdx.x, lane = threadIdx.x;

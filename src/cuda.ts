@@ -212,18 +212,18 @@ class CudaStep {
     restore() {
         this.addon.command(this.handle, 4);
     }
-    rows(worlds = this.worldCount): BatchRows {
+    rows(worlds = this.worldCount, firstWorld = 0): BatchRows {
         const [bodies, joints, contacts, broad] = this.#sizes.map((_, i) =>
-            this.readRows(i, worlds),
+            this.readRows(i, worlds, firstWorld),
         );
         return { bodies, joints, contacts, broad };
     }
     bodyRows(worlds = this.worldCount): Uint32Array {
         return this.readRows(0, worlds);
     }
-    protected readRows(i: number, worlds = this.worldCount) {
+    protected readRows(i: number, worlds = this.worldCount, firstWorld = 0) {
         const out = new Uint32Array(this.#sizes[i] * worlds);
-        this.addon.command(this.handle, 5, i, out);
+        this.addon.command(this.handle, 5, i, out, firstWorld);
         return out;
     }
     shared(step: number, stage: string): BatchRows {
@@ -317,8 +317,8 @@ export class CudaPositionBatch extends CudaStep {
 }
 
 export class CudaOp3Batch extends CudaStep {
-    constructor(worldCount: number, scale = 1, groundHalfExtent?: number) {
-        const scene = op3Rows(scale, groundHalfExtent);
+    constructor(worldCount: number, scale = 1, groundHalfExtent?: number, selfContacts = true) {
+        const scene = op3Rows(scale, groundHalfExtent, selfContacts);
         const drive = Float32Array.from(
             op3Joints(scale).flatMap((j) => [
                 ...j.frame,

@@ -150,7 +150,11 @@ export function op3Torques(rotations: readonly Q4[], targets: ArrayLike<number>,
     return torques;
 }
 
-export function op3Rows(scale = 1, groundHalfExtent = OP3_GROUND_HALF_EXTENT * scale): SceneRows {
+export function op3Rows(
+    scale = 1,
+    groundHalfExtent = OP3_GROUND_HALF_EXTENT * scale,
+    selfContacts = true,
+): SceneRows {
     const model = op3Model(scale);
     const defs = op3Joints(scale, model);
     const bodyCount = model.length + 1;
@@ -206,6 +210,8 @@ export function op3Rows(scale = 1, groundHalfExtent = OP3_GROUND_HALF_EXTENT * s
             race ? 1 : scale,
             [groundHalfExtent, scale, groundHalfExtent],
             OP3_FRICTION,
+            OP3_FRICTION,
+            selfContacts,
         ),
     };
 }
