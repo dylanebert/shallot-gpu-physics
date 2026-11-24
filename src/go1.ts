@@ -28,6 +28,8 @@ import {
     go1Torques,
 } from "./go1-rows";
 
+import { addLimpContact } from "./limp-contact";
+
 export * from "./go1-rows";
 
 type Q4 = [number, number, number, number];
@@ -145,6 +147,24 @@ export function releaseGo1Armature(world: World, entities: readonly number[]): v
             mass: body.mass,
             center: vec(body.center),
             inertia: { cx, cy, cz },
+        });
+    }
+}
+
+/** Give a limp Go1 ground-only contacts along its trunk and legs. */
+export function enableGo1LimpContacts(world: World, entities: readonly number[]): void {
+    const model = go1Model();
+    addLimpContact(world, entities[1], GO1_FOOT.friction, {
+        name: "Go1 torso",
+        halfExtents: [0.19, 0.065, 0.055],
+        center: [0, 0, 0],
+    });
+    for (const [i, link] of model.entries()) {
+        if (i === 0) continue;
+        const end = link.foot ? ([0, 0, -0.18] as const) : model[i + 1].offset;
+        addLimpContact(world, entities[i + 1], GO1_FOOT.friction, {
+            end: [...end],
+            radius: i % 3 === 1 ? 0.038 : i % 3 === 2 ? 0.024 : 0.017,
         });
     }
 }

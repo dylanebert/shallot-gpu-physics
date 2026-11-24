@@ -18,6 +18,7 @@ import {
     SyncPhysicsSystem,
     setMassData,
 } from "@dylanebert/shallot/standard/physics";
+import { addLimpContact } from "./limp-contact";
 import {
     OP3_FRICTION,
     OP3_GROUND_HALF_EXTENT,
@@ -158,6 +159,24 @@ export function releaseOp3Armature(world: World, entities: readonly number[], sc
             mass: body.mass,
             center: vec(body.center),
             inertia: { cx, cy, cz },
+        });
+    }
+}
+
+/** Give a limp OP3 ground-only contacts along its trunk and limbs. */
+export function enableOp3LimpContacts(world: World, entities: readonly number[], scale = 1): void {
+    const model = op3Model(scale);
+    addLimpContact(world, entities[1], OP3_FRICTION, {
+        name: "OP3 torso",
+        halfExtents: [0.0405 * scale, 0.0545 * scale, 0.068 * scale],
+        center: [-0.011 * scale, 0, 0.064 * scale],
+    });
+    for (const [i, link] of model.entries()) {
+        if (i === 0) continue;
+        const end = model.find((child) => child.parent === i)?.offset ?? link.center;
+        addLimpContact(world, entities[i + 1], OP3_FRICTION, {
+            end,
+            radius: (/hip|knee/.test(link.name) ? 0.022 : 0.019) * scale,
         });
     }
 }

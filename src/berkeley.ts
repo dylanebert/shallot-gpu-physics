@@ -30,6 +30,8 @@ import {
     berkeleyTorques,
 } from "./berkeley-rows";
 
+import { addLimpContact } from "./limp-contact";
+
 export * from "./berkeley-rows";
 
 type Q4 = [number, number, number, number];
@@ -156,6 +158,27 @@ export function releaseBerkeleyHumanoidArmature(world: World, entities: readonly
             mass: body.mass,
             center: vec(body.center),
             inertia: { cx, cy, cz },
+        });
+    }
+}
+
+/** Give a limp Berkeley ground-only contacts on the links not covered by its feet. */
+export function enableBerkeleyHumanoidLimpContacts(
+    world: World,
+    entities: readonly number[],
+): void {
+    const model = berkeleyModel();
+    addLimpContact(world, entities[1], 0, {
+        name: "Berkeley torso",
+        halfExtents: [0.105, 0.11, 0.145],
+        center: [0.01, 0, 0.11],
+    });
+    for (const [i, link] of model.entries()) {
+        if (i === 0 || link.foot) continue;
+        const end = model.find((child) => child.parent === i)?.offset ?? link.center;
+        addLimpContact(world, entities[i + 1], 0, {
+            end,
+            radius: Math.hypot(...end) > 0.1 ? 0.028 : 0.021,
         });
     }
 }
