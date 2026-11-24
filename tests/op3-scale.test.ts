@@ -1,7 +1,51 @@
 import { expect, test } from "bun:test";
+import { CONTACT_FLOATS, SHAPE_FLOATS } from "../src/contacts";
 import { MIN_PRINCIPAL_MOMENT } from "../src/humanoid-rows";
 import data from "../src/op3-model.json";
-import { op3Joints, op3Model, op3Rows, op3Scale } from "../src/op3-rows";
+import { OP3_CONTACT_EXCLUDES, op3Joints, op3Model, op3Rows, op3Scale } from "../src/op3-rows";
+
+for (const scale of [1, 1.83]) {
+    test(`OP3 ${scale}x admits exactly the full-geometry Box3D contact pairs`, () => {
+        const model = op3Model(scale);
+        const rows = op3Rows(scale);
+        const owners = [0, ...model.flatMap((b, i) => b.geometries.map(() => i + 1))];
+        const shapes = new Uint32Array(rows.shapes.buffer);
+        expect(
+            Array.from(
+                { length: shapes.length / SHAPE_FLOATS },
+                (_, i) => shapes[i * SHAPE_FLOATS],
+            ),
+        ).toEqual(owners);
+        const exclude = new Set(OP3_CONTACT_EXCLUDES.map(([a, b]) => [a, b].sort().join("/")));
+        const expected: string[] = [];
+        for (let a = 0; a < owners.length; a++) {
+            for (let b = a + 1; b < owners.length; b++) {
+                const ia = owners[a],
+                    ib = owners[b];
+                if (ia === ib) continue;
+                if (ia !== 0) {
+                    const A = model[ia - 1],
+                        B = model[ib - 1];
+                    if (
+                        A.parent === ib - 1 ||
+                        B.parent === ia - 1 ||
+                        exclude.has([A.name, B.name].sort().join("/"))
+                    )
+                        continue;
+                }
+                expected.push(`${a}/${b}`);
+            }
+        }
+        const actual: string[] = [];
+        for (let i = 0; i < rows.contacts.length; i += CONTACT_FLOATS) {
+            const a = rows.contacts[i + 4],
+                b = rows.contacts[i + 5];
+            expect([rows.contacts[i], rows.contacts[i + 1]]).toEqual([owners[a], owners[b]]);
+            actual.push(`${Math.min(a, b)}/${Math.max(a, b)}`);
+        }
+        expect(actual.sort()).toEqual(expected.sort());
+    });
+}
 
 const s = 1.83;
 
