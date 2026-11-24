@@ -36,12 +36,10 @@ function productionContacts(fixture: string) {
     for (const [kind, x, y, z, qx, qy, qz, qw, count, nx, ny, nz, ...points] of cases) {
         const shapes = new Float32Array(2 * SHAPE_FLOATS);
         const shapeIds = new Uint32Array(shapes.buffer);
-        shapeIds.set([0, SHAPE_KIND.box]);
-        shapes.set([0.65, 0.31, 0.52], 8);
+        shapeIds.set([0, kind === 2 ? SHAPE_KIND.hull : SHAPE_KIND.box]);
+        shapes.set(kind === 2 ? [0.42, 0.41, 0.42] : [0.65, 0.31, 0.52], 8);
         shapeIds.set([1, kind ? SHAPE_KIND.hull : SHAPE_KIND.box, 0], SHAPE_FLOATS);
-        if (kind)
-            shapes[SHAPE_FLOATS + 7] = 0.6; // conservative sphere about the cylinder origin
-        else shapes.set([0.41, 0.52, 0.28], SHAPE_FLOATS + 8);
+        shapes.set(kind ? [0.42, 0.41, 0.42] : [0.41, 0.52, 0.28], SHAPE_FLOATS + 8);
         shapes[SHAPE_FLOATS + 11] = 0.05;
         const bodies = new Float32Array(2 * BODY_FLOATS);
         bodies[7] = bodies[23] = 1;

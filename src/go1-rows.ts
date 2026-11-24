@@ -1,5 +1,3 @@
-import { NO_ID } from "./broadphase";
-import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "./contacts";
 import collisionGeometry from "./go1-collision-meshes.json";
 import {
     axisAngle,
@@ -11,6 +9,7 @@ import {
     twistAngle,
     UP,
 } from "./humanoid-rows";
+import { menagerieContactRows } from "./menagerie-contact-rows";
 import { menagerieGeometry } from "./menagerie-geometry";
 import { BODY_FLOATS, colorJoints, JOINT_FLOATS, type SceneRows } from "./scene";
 
@@ -328,38 +327,20 @@ export function go1Rows(groundHalfExtent = GO1_GROUND_HALF_EXTENT): SceneRows {
         joints.set([joint.hertz, joint.dampingRatio, joint.maxMotorTorque, 1], o + 56);
         joints.set([joint.lower, joint.upper, 0, 0], o + 60);
     });
-    const feet = model.flatMap((body, i) => (body.foot ? [i + 1] : []));
-    const shapes = new Float32Array((feet.length + 1) * SHAPE_FLOATS);
-    const shapeIds = new Uint32Array(shapes.buffer);
-    shapeIds.set([0, SHAPE_KIND.box]);
-    shapes.set([groundHalfExtent, 1, groundHalfExtent], 8);
-    const contacts = new Uint32Array(feet.length * CONTACT_FLOATS);
-    const materials = new Float32Array(contacts.buffer);
-    feet.forEach((body, i) => {
-        const s = (i + 1) * SHAPE_FLOATS;
-        shapeIds.set([body, SHAPE_KIND.sphere], s);
-        // Box3D 3362633 src/shape.c:27–75: sphere margin is 1/8 radius, capped at 0.05 m.
-        const margin = Math.min(0.05, 0.125 * GO1_FOOT.radius);
-        shapes.set([...GO1_FOOT.center, GO1_FOOT.radius, ...GO1_FOOT.center, margin], s + 4);
-        const c = i * CONTACT_FLOATS;
-        contacts.set([0, body, NO_ID, 0, 0, i + 1, 0, 0], c);
-        materials[c + 8] = GO1_FOOT.friction;
-    });
-    // Box3D tries color 22 first for static contacts. Each foot is on a
-    // different dynamic body and no joint occupies that color, so no foot
-    // can fall back to a lower color, even as contacts end and restart.
-    const contactColors = [22];
-    if (colors.includes(22)) throw new Error("Go1 joints must leave color 22 free");
+
     return {
         gravity: [0, -9.81, 0],
         bodyCount,
         jointCount,
         bodies,
         joints,
-        contacts,
-        shapes,
-        colors: [...new Set([...colors, ...contactColors])].sort((a, b) => a - b),
-        contactColors,
-        dynamicContacts: true,
+        ...menagerieContactRows(
+            model,
+            definitions.map(({ a, b }) => [a, b]),
+            "go1",
+            1,
+            [groundHalfExtent, 1, groundHalfExtent],
+            GO1_FOOT.friction,
+        ),
     };
 }

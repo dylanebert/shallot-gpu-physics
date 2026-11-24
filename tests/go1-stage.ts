@@ -1,5 +1,6 @@
 import { test as bunTest, expect } from "bun:test";
 import { SOLVER_STAGES, type SolverStage } from "box3d-oracle/bin/step.ts";
+import { SHAPE_FLOATS, SHAPE_KIND } from "../src/contacts";
 import { go1Joints, go1Model, go1Rows, go1Torques } from "../src/go1";
 import { conjugate, qmul, rotate, twistAngle } from "../src/humanoid";
 import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
@@ -51,6 +52,7 @@ export function registerGo1Stages(count: number) {
                     lane?: number;
                     scaled: number;
                 }[] = [];
+                const shapeIds = new Uint32Array(rows.shapes.buffer);
                 const steps = GO1_STEPS;
                 for (let step = 0; step < steps; step++) {
                     const targets = Float32Array.from({ length: count * 12 }, (_, i) =>
@@ -155,8 +157,12 @@ export function registerGo1Stages(count: number) {
                     if (step === 0) {
                         // The 50 m hull's first shallow contact has a native float32
                         // witness normal measurably off the analytic top-face normal.
-                        const native = previous.contacts[0].manifold!.normal;
-                        const actual = port.contacts[0].manifold!.normal;
+                        const isFloorSphere = (c: (typeof port.contacts)[number]) =>
+                            c.shapeA === 0 &&
+                            shapeIds[c.shapeB * SHAPE_FLOATS + 1] === SHAPE_KIND.sphere &&
+                            c.touching;
+                        const native = previous.contacts.find(isFloorSphere)!.manifold!.normal;
+                        const actual = port.contacts.find(isFloorSphere)!.manifold!.normal;
                         expect(Math.hypot(native[0], native[2])).toBeGreaterThan(4e-4);
                         expect(distance(actual, native)).toBeLessThan(1e-4);
                     }
@@ -190,10 +196,13 @@ export function registerGo1Stages(count: number) {
                         if (d.kind === "revolute-lower") lows.add(d.id);
                         if (d.kind === "revolute-upper") highs.add(d.id);
                     }
-                    for (const c of previous.contacts) {
-                        expect(c.shapeA).toBe(0);
-                        if (c.touching) feet.add(c.shapeB);
-                    }
+                    for (const c of previous.contacts)
+                        if (
+                            c.touching &&
+                            c.shapeA === 0 &&
+                            shapeIds[c.shapeB * SHAPE_FLOATS + 1] === SHAPE_KIND.sphere
+                        )
+                            feet.add(c.shapeB);
                     lowestUp = Math.min(
                         lowestUp,
                         Math.max(

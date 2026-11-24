@@ -496,6 +496,14 @@ napi_value guarded(napi_env env, napi_callback_info info) {
         return nullptr;
     }
 }
+napi_value availableMemory(napi_env env, napi_callback_info) {
+    size_t freeBytes, totalBytes;
+    check(cudaMemGetInfo(&freeBytes, &totalBytes));
+    napi_value result;
+    check(napi_create_double(env, double(freeBytes), &result));
+    return result;
+}
+
 napi_value create(napi_env env, napi_callback_info info) {
     size_t argc = 22;
     napi_value args[22];
@@ -627,7 +635,10 @@ napi_value create(napi_env env, napi_callback_info info) {
         static_cast<const unsigned *>(view(env, args[6], napi_uint32_array).data);
     for (unsigned i = 0; i < nc; ++i) {
         const unsigned a = hostContacts[contactFloats * i + 4], b = hostContacts[contactFloats * i + 5];
-        if (a >= ns || b >= ns || kind(a) == 3 || (kind(b) >= 2 && kind(a) != 2) || (kind(a) == 1 && kind(b) != 1))
+        if (a >= ns || b >= ns)
+            throw std::runtime_error("Invalid CUDA contact shape index");
+        const unsigned ka = kind(a), kb = kind(b);
+        if ((kb == 2 && ka != 2) || (kb == 3 && ka < 2) || (ka == 1 && kb != 1))
             throw std::runtime_error("Unsupported CUDA contact pair order");
     }
     unsigned bound = 0;
@@ -769,9 +780,25 @@ napi_value command(napi_env env, napi_callback_info info) {
             check(cudaMemcpy(host.data, s.rows[i].data, host.bytes, cudaMemcpyDeviceToHost));
         break;
     }
-    case 6:
+    case 6: {
         check(cudaDeviceSynchronize());
+        if (s.scene.nc) {
+            const auto flags = std::make_unique<uint2[]>(s.worlds);
+            check(cudaMemcpy2D(flags.get(), sizeof(uint2), s.scene.broad + 2,
+                               s.scene.broadStride * sizeof(unsigned), sizeof(uint2), s.worlds,
+                               cudaMemcpyDeviceToHost));
+            for (unsigned world = 0; world < s.worlds; ++world) {
+                const auto flag = flags[world];
+                if (flag.x == 1)
+                    throw std::runtime_error("CUDA contact has no graph color: world " + std::to_string(world) +
+                                             ", contact " + std::to_string(flag.y));
+                if (flag.x == 2)
+                    throw std::runtime_error("CUDA contact color list is full: world " + std::to_string(world) +
+                                             ", color " + std::to_string(flag.y));
+            }
+        }
         break;
+    }
     case 7: {
         if (argc != 4)
             throw std::runtime_error("Expected mask and states");
@@ -893,9 +920,10 @@ napi_value command(napi_env env, napi_callback_info info) {
 
 NAPI_MODULE_INIT() {
     napi_property_descriptor methods[] = {
+        {"availableMemory", nullptr, guarded<availableMemory>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"create", nullptr, guarded<create>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"command", nullptr, guarded<command>, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
-    napi_define_properties(env, exports, 2, methods);
+    napi_define_properties(env, exports, sizeof(methods) / sizeof(*methods), methods);
     return exports;
 }

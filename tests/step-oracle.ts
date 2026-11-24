@@ -22,6 +22,7 @@ import { GO1_FOOT, GO1_GROUND_HALF_EXTENT, go1Joints, go1Model } from "../src/go
 import { humanoidModel, parts } from "../src/humanoid";
 import { bones, normalized, radians } from "../src/ragdoll";
 import { BODY_FLOATS, JOINT_FLOATS, type SceneRows } from "../src/scene";
+import { menagerieSceneShapes } from "./menagerie-scene";
 
 /** The Box3D Shallot's kernel equals and the port follows. */
 export const BOX3D_SHA = "336263320469e5e9febfe18697ab562488f7e97a";
@@ -172,21 +173,7 @@ export function go1Scene(): StepScene {
                 categoryBits: 1n,
                 maskBits: 2n,
             },
-            ...model.flatMap((b, i) =>
-                b.foot
-                    ? [
-                          {
-                              body: i + 1,
-                              kind: "sphere" as const,
-                              center: [...GO1_FOOT.center] as [number, number, number],
-                              radius: GO1_FOOT.radius,
-                              friction: GO1_FOOT.friction,
-                              categoryBits: 2n,
-                              maskBits: 1n,
-                          },
-                      ]
-                    : [],
-            ),
+            ...menagerieSceneShapes(model, GO1_FOOT.friction),
         ],
         joints: go1Joints(model).map((j) => ({
             kind: "revolute",
@@ -291,28 +278,31 @@ export function humanoidScene(): StepScene {
 
 const NONE = 0xffffffff;
 
-function boxConvexCache(scene: SceneRows, words: Uint32Array, floats: Float32Array, o: number) {
+function convexCache(scene: SceneRows, words: Uint32Array, floats: Float32Array, o: number) {
     const shapes = new Uint32Array(
         scene.shapes.buffer,
         scene.shapes.byteOffset,
         scene.shapes.length,
     );
-    if (shapes[words[o + 4] * SHAPE_FLOATS + 1] !== SHAPE_KIND.box) return undefined;
+    const kindA = shapes[words[o + 4] * SHAPE_FLOATS + 1];
+    if (kindA < SHAPE_KIND.box) return undefined;
     const kind = shapes[words[o + 5] * SHAPE_FLOATS + 1];
-    const packed = floats[o + 11];
-    if (kind === SHAPE_KIND.box || kind === SHAPE_KIND.hull)
+    const mesh = kindA === SHAPE_KIND.hull && kind < SHAPE_KIND.box;
+    const packed = mesh ? words[o + 11] : floats[o + 11];
+    if (kind >= SHAPE_KIND.box)
         return [
             words[o + 15],
             (packed & 7) | (((packed >>> 3) & 255) << 8) | (((packed >>> 11) & 255) << 16),
             0,
             0,
         ];
-    // CUDA tags its four-bit capsule vertex lanes.
-    const segment = kind === SHAPE_KIND.capsule && (packed & (1 << 19)) !== 0;
-    if (!segment && kind !== SHAPE_KIND.sphere) return undefined;
+    const segment = kind === SHAPE_KIND.capsule;
+    const hullBits = mesh ? 6 : 3;
+    const laneBits = hullBits + Number(segment);
     // b3ContactCache starts with metric, uint16 count, then the two arrays of uint8 indices.
-    const index = (i: number) => (packed >>> (3 + (segment ? 4 : 3) * i)) & 7;
-    const endpoint = (i: number) => (segment ? (packed >>> (6 + 4 * i)) & 1 : 0);
+    const lane = (i: number) => packed >>> (3 + i * laneBits);
+    const index = (i: number) => lane(i) & ((1 << hullBits) - 1);
+    const endpoint = (i: number) => (segment ? (lane(i) >>> hullBits) & 1 : 0);
     return [
         words[o + 15],
         (packed & 7) | (index(0) << 16) | (index(1) << 24),
@@ -327,7 +317,7 @@ function portFeatureId(scene: SceneRows, shapeA: number, shapeB: number, feature
         scene.shapes.length,
     );
     if (
-        shapes[shapeA * SHAPE_FLOATS + 1] !== SHAPE_KIND.box ||
+        shapes[shapeA * SHAPE_FLOATS + 1] < SHAPE_KIND.box ||
         shapes[shapeB * SHAPE_FLOATS + 1] < SHAPE_KIND.box
     )
         return feature;
@@ -442,9 +432,7 @@ export function portState(
             );
             return {
                 cache:
-                    boxConvexCache(scene, w, x, o) ??
-                    prior?.cache ??
-                    new Array(CACHE_WORDS).fill(0),
+                    convexCache(scene, w, x, o) ?? prior?.cache ?? new Array(CACHE_WORDS).fill(0),
                 id: w[o + 7],
                 shapeA: w[o + 4],
                 shapeB: w[o + 5],

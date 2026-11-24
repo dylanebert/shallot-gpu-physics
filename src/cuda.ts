@@ -37,6 +37,7 @@ export interface HumanoidDevicePointers extends Omit<ResetDevicePointers, "reset
 }
 
 interface Addon {
+    availableMemory(): number;
     create(
         worlds: number,
         bodies: number,
@@ -156,6 +157,14 @@ class CudaStep {
         }
         offsets[23] = count;
         this.addon = loadCudaStep();
+        // Native create keeps live and backup rows. Reject an impossible batch
+        // before constructing and touching its replicated host buffers.
+        const rowBytes = 8 * worldCount * this.#sizes.reduce((a, b) => a + b, 0);
+        const available = this.addon.availableMemory();
+        if (rowBytes > available)
+            throw new Error(
+                `CUDA batch of ${worldCount} worlds needs at least ${rowBytes} row bytes; ${available} device bytes free`,
+            );
         this.handle = this.addon.create(
             worldCount,
             scene.bodyCount,
@@ -208,6 +217,9 @@ class CudaStep {
             this.readRows(i, worlds),
         );
         return { bodies, joints, contacts, broad };
+    }
+    bodyRows(worlds = this.worldCount): Uint32Array {
+        return this.readRows(0, worlds);
     }
     protected readRows(i: number, worlds = this.worldCount) {
         const out = new Uint32Array(this.#sizes[i] * worlds);

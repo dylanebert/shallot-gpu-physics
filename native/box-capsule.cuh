@@ -1,14 +1,6 @@
 // Specialized from Box3D convex_manifold.c, hull.c and math_functions.c at 3362633.
 // Copyright (c) 2026 Erin Catto. MIT: ../LICENSE-BOX3D.
-struct BoxPlane {
-    V normal;
-    float offset;
-};
-struct BoxHalfEdge {
-    unsigned next, origin, face;
-};
-
-__device__ float boxPlaneDistance(BoxPlane plane, V p) {
+__device__ float boxPlaneDistance(hullSat::Plane plane, V p) {
     return gjkDot(plane.normal, p) - plane.offset;
 }
 __device__ V boxNormalize(V v) {
@@ -23,28 +15,18 @@ __device__ V boxTransform(Matrix rotation, V translation, V p) {
                                             roundedScale(p.y, rotation.y)),
                                  roundedScale(p.z, rotation.z)), translation);
 }
-// GJK support uses Box3D's matrix transform. Keep its simplex decisions and metric
-// rounded independently of the solver's FMAD mode.
-__device__ Matrix boxSupportRotation(Q q) {
-    const float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z, xy = q.x * q.y, xz = q.x * q.z,
-                xw = q.x * q.w;
-    const float yz = q.y * q.z, yw = q.y * q.w, zw = q.z * q.w;
-    return {{1 - 2 * __fadd_rn(yy, zz), 2 * __fadd_rn(xy, zw), 2 * __fadd_rn(xz, -yw)},
-            {2 * __fadd_rn(xy, -zw), 1 - 2 * __fadd_rn(xx, zz), 2 * __fadd_rn(yz, xw)},
-            {2 * __fadd_rn(xz, yw), 2 * __fadd_rn(yz, -xw), 1 - 2 * __fadd_rn(xx, yy)}};
-}
-__device__ Manifold boxCapsuleFace(V ext, const BoxHalfEdge *edges, unsigned face,
-                                  BoxPlane plane, V p, V q, float r, float limit) {
+__device__ Manifold hullCapsuleFace(hullSat::Hull hull, unsigned face, V p, V q, float r, float limit) {
     // Face and half-edge order affect both clipping order and feature ids.
-    constexpr unsigned first[] = {0, 8, 16, 20, 19, 21};
+    const auto plane = hull.planes[face];
     Q vertices[] = {pack(p), pack(q, 65537)};
-    unsigned edge = first[face];
+    const unsigned first = hull.faceEdges[face];
+    unsigned edge = first;
     do {
-        const V a = boxPoint(ext, edges[edge].origin);
-        edge = edges[edge].next;
-        const V b = boxPoint(ext, edges[edge].origin);
+        const V a = hull.vertices[hull.edges[edge].origin];
+        edge = hull.edges[edge].next;
+        const V b = hull.vertices[hull.edges[edge].origin];
         const V side = gjkCross(boxNormalize(b - a), plane.normal);
-        const BoxPlane clip{side, gjkDot(side, a)};
+        const hullSat::Plane clip{side, gjkDot(side, a)};
         const Q v1 = vertices[0], v2 = vertices[1];
         const float d1 = boxPlaneDistance(clip, xyz(v1)), d2 = boxPlaneDistance(clip, xyz(v2));
         unsigned count = 0;
@@ -56,7 +38,7 @@ __device__ Manifold boxCapsuleFace(V ext, const BoxHalfEdge *edges, unsigned fac
             vertices[count++] = pack(boxLerp(xyz(v1), xyz(v2), d1 / (d1 - d2)), d1 > 0 ? v1.w : v2.w);
         if (count != 2)
             return {};
-    } while (edge != first[face]);
+    } while (edge != first);
 
     const float d1 = boxPlaneDistance(plane, xyz(vertices[0]));
     const float d2 = boxPlaneDistance(plane, xyz(vertices[1]));
@@ -82,33 +64,28 @@ __device__ Manifold boxCapsuleEdge(V ph, V qh, V pc, V qc, V normal, float r, un
     const V point = roundedScale(0.5f, roundedAdd(a - roundedScale(r, normal), b));
     return {normal, 1, {{point, gjkDot(normal, b - a) - r, float(256 + edge)}}};
 }
-__device__ Manifold boxCapsule(V ext, V localP, V localQ, V translation, Q rotation, float r, P &cache) {
+template<bool Mesh>
+__device__ Manifold convexCapsule(hullSat::Hull hull, V ext, V localP, V localQ,
+                                  V translation, Q rotation, float r, P &cache) {
     constexpr float linearSlop = 0.005f;
-    ext = {fmaxf(ext.x, 0.2f * linearSlop), fmaxf(ext.y, 0.2f * linearSlop),
-           fmaxf(ext.z, 0.2f * linearSlop)};
     const Matrix matrix = boxSupportRotation(rotation);
-    const auto witness = boxDistance<true>(ext, boxTransform(matrix, translation, localP),
-                                          boxTransform(matrix, translation, localQ),
-                                          localQ - localP, matrix, cache);
+    const auto witness = boxDistance<true, Mesh>(ext, boxTransform(matrix, translation, localP),
+                                                boxTransform(matrix, translation, localQ),
+                                                localQ - localP, matrix, cache,
+                                                hull.vertices, hull.vertexCount);
     cache = witness.cache;
     if (witness.distance > r + speculative) {
         cache = {};
         return {};
     }
-    const BoxPlane planes[] = {{{-1, 0, 0}, ext.x}, {{1, 0, 0}, ext.x}, {{0, -1, 0}, ext.y},
-                               {{0, 1, 0}, ext.y}, {{0, 0, -1}, ext.z}, {{0, 0, 1}, ext.z}};
-    constexpr BoxHalfEdge edges[] = {
-        {2, 2, 0}, {17, 1, 5}, {4, 1, 0}, {20, 5, 3}, {6, 5, 0}, {23, 6, 4},
-        {0, 6, 0}, {18, 2, 2}, {10, 0, 1}, {21, 3, 5}, {12, 3, 1}, {16, 7, 2},
-        {14, 7, 1}, {19, 4, 4}, {8, 4, 1}, {22, 0, 3}, {7, 3, 2}, {9, 2, 5},
-        {11, 6, 2}, {5, 7, 4}, {15, 1, 3}, {1, 0, 5}, {3, 4, 3}, {13, 5, 4},
-    };
-    const V p = rotate(rotation, localP) + translation;
-    const V q = rotate(rotation, localQ) + translation;
+    const auto planes = hull.planes;
+    const auto edges = hull.edges;
+    const V p = (Mesh ? collisionRotate(rotation, localP) : rotate(rotation, localP)) + translation;
+    const V q = (Mesh ? collisionRotate(rotation, localQ) : rotate(rotation, localQ)) + translation;
     unsigned face = 0;
     float faceSeparation = -FLT_MAX;
     if (witness.distance > 100 * FLT_EPSILON) {
-        for (unsigned i = 0; i < 6; ++i) {
+        for (int i = 0; i < hull.faceCount; ++i) {
             const float alignment = gjkDot(planes[i].normal, witness.normal);
             if (alignment > faceSeparation) {
                 faceSeparation = alignment;
@@ -116,7 +93,7 @@ __device__ Manifold boxCapsule(V ext, V localP, V localQ, V translation, Q rotat
             }
         }
         if (fabsf(faceSeparation) > 0.998f) {
-            const auto m = boxCapsuleFace(ext, edges, face, planes[face], p, q, r, r + speculative);
+            const auto m = hullCapsuleFace(hull, face, p, q, r, r + speculative);
             if (m.count)
                 return m;
         }
@@ -126,7 +103,7 @@ __device__ Manifold boxCapsule(V ext, V localP, V localQ, V translation, Q rotat
 
     // Deep overlap: face axes and the edge axes whose Gauss-map arcs intersect.
     const V e = q - p;
-    for (unsigned i = 0; i < 6; ++i) {
+    for (int i = 0; i < hull.faceCount; ++i) {
         const V support = gjkDot(-planes[i].normal, e) > 0 ? q : p;
         const float separation = boxPlaneDistance(planes[i], support);
         if (separation > faceSeparation) {
@@ -137,16 +114,16 @@ __device__ Manifold boxCapsule(V ext, V localP, V localQ, V translation, Q rotat
     if (faceSeparation > r)
         return {};
     float edgeSeparation = -FLT_MAX;
-    unsigned bestEdge = 24;
+    int bestEdge = hull.edgeCount;
     V edgeNormal{};
     constexpr float parallelTol = 0.005f;
-    for (unsigned i = 0; i < 24; i += 2) {
+    for (int i = 0; i < hull.edgeCount; i += 2) {
         const V u = planes[edges[i].face].normal, v = planes[edges[i + 1].face].normal;
         const float c = gjkDot(u, e), d = gjkDot(v, e);
         if (c * d >= 0 || fmaxf(c * c, d * d) < (parallelTol * parallelTol) * gjkDot(e, e))
             continue;
         const V normal = boxNormalize(boxLerp(u, v, c / (c - d)));
-        const float separation = gjkDot(normal, q - boxPoint(ext, edges[i + 1].origin));
+        const float separation = gjkDot(normal, q - hull.vertices[edges[i + 1].origin]);
         if (separation > edgeSeparation) {
             edgeSeparation = separation;
             bestEdge = i;
@@ -155,14 +132,20 @@ __device__ Manifold boxCapsule(V ext, V localP, V localQ, V translation, Q rotat
     }
     if (edgeSeparation > r)
         return {};
-    const auto faceContact = boxCapsuleFace(ext, edges, face, planes[face], p, q, r, speculative);
+    const auto faceContact = hullCapsuleFace(hull, face, p, q, r, speculative);
     if (faceContact.count)
         faceSeparation = fminf(faceContact.points[0].separation, faceContact.points[1].separation);
-    if (bestEdge < 24 && (!faceContact.count || edgeSeparation - r > faceSeparation + linearSlop)) {
-        const auto m = boxCapsuleEdge(boxPoint(ext, edges[bestEdge].origin),
-                                      boxPoint(ext, edges[bestEdge + 1].origin), p, q, edgeNormal, r, bestEdge);
+    if (bestEdge < hull.edgeCount && (!faceContact.count || edgeSeparation - r > faceSeparation + linearSlop)) {
+        const auto m = boxCapsuleEdge(hull.vertices[edges[bestEdge].origin],
+                                      hull.vertices[edges[bestEdge + 1].origin], p, q, edgeNormal, r, bestEdge);
         if (m.count)
             return m;
     }
     return faceContact;
+}
+__device__ Manifold boxCapsule(V ext, V p, V q, V translation, Q rotation, float r, P &cache) {
+    constexpr float minExtent = 0.001f;
+    ext = {fmaxf(ext.x, minExtent), fmaxf(ext.y, minExtent), fmaxf(ext.z, minExtent)};
+    const hullSat::Box box(ext);
+    return convexCapsule<false>(box.view(), ext, p, q, translation, rotation, r, cache);
 }

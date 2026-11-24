@@ -37,6 +37,9 @@ export function initialBroad(scene: SceneRows, words: number): Uint32Array {
         const [a, b, , color] = jointIds.subarray(j * JOINT_FLOATS, j * JOINT_FLOATS + 4);
         for (const body of [a, b]) if (dynamic(body)) state[4 + color] |= 1 << body;
     }
+    for (const [a, b, color] of scene.filterColors ?? []) {
+        for (const body of [a, b]) if (dynamic(body)) state[4 + color] |= 1 << body;
+    }
     const speculative = 0.02;
     for (let s = 0; s < shapeCount; s++) {
         const o = s * SHAPE_FLOATS;
@@ -46,8 +49,8 @@ export function initialBroad(scene: SceneRows, words: number): Uint32Array {
         const center = rotate(q, scene.bodies.subarray(body + 52, body + 55));
         const origin = [0, 1, 2].map((k) => p[k] - center[k]);
         let lower: number[], upper: number[];
-        if (shapeIds[o + 1] === SHAPE_KIND.box) {
-            // A box uses rotated half-extents rather than capsule endpoints.
+        if (shapeIds[o + 1] >= SHAPE_KIND.box) {
+            // A hull uses its local AABB's center and half-extents.
             const ext = scene.shapes.subarray(o + 8, o + 11);
             const axes = [rotate(q, [1, 0, 0]), rotate(q, [0, 1, 0]), rotate(q, [0, 0, 1])];
             const half = [0, 1, 2].map((k) =>

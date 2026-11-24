@@ -20,7 +20,7 @@ for (const backend of GO1_BACKENDS) {
                 }
                 batch.setTargets(targets);
                 batch.step();
-                const rows = new Float32Array((await batch.rows()).bodies.buffer);
+                const rows = new Float32Array((await batch.bodyRows()).buffer);
                 for (let o = 0; o < rows.length; o += BODY_FLOATS) {
                     if (rows[o + 24] === 0) continue; // Static ground.
                     peak = Math.max(peak, Math.hypot(rows[o + 12], rows[o + 13], rows[o + 14]));

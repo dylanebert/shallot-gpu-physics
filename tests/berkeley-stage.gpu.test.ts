@@ -266,9 +266,6 @@ for (const worlds of [1, 8192]) {
                         ref.joints.map((j) => j.color),
                     );
                     for (const [i, contact] of actual.contacts.entries()) {
-                        expect(["0/1", "0/2", "1/2"]).toContain(
-                            `${contact.shapeA}/${contact.shapeB}`,
-                        );
                         if (!contact.touching) continue;
                         const a = contact.manifold!,
                             b = ref.contacts[i].manifold!;
@@ -301,7 +298,7 @@ for (const worlds of [1, 8192]) {
                     if (limits !== undefined) expect(limited.size).toBe(12);
                     if (first && "foot" in setup) {
                         const contact = actual.contacts.find(
-                            (c) => c.shapeB === (setup.foot === 6 ? 1 : 2),
+                            (c) => c.shapeA === 0 && c.shapeB === (setup.foot === 6 ? 6 : 12),
                         );
                         expect(contact?.touching).toBe(true);
                         const loaded = contact!.manifold!.points.filter((p) => p.separation < 0);
@@ -318,11 +315,10 @@ for (const worlds of [1, 8192]) {
                         }
                     }
                     if (first && "crossFoot" in setup) {
-                        const touching = actual.contacts.filter((c) => c.touching);
-                        expect(touching.map((c) => [c.shapeA, c.shapeB])).toEqual([[1, 2]]);
-                        expect(touching[0].manifold!.points.some((p) => p.separation < 0)).toBe(
-                            true,
+                        const cross = actual.contacts.find(
+                            (c) => c.touching && c.shapeA === 6 && c.shapeB === 12,
                         );
+                        expect(cross?.manifold?.points.some((p) => p.separation < 0)).toBe(true);
                     }
                     if (first && "inverted" in setup) {
                         expect(rotate(state.bodies[1].rotation, [0, 0, 1])[2]).toBeGreaterThan(0);

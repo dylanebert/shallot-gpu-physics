@@ -5,10 +5,10 @@ import {
     BERKELEY_GROUND_HALF_EXTENT,
     BERKELEY_JOINT_HERTZ,
     BERKELEY_SUB_STEP_COUNT,
-    berkeleyFootHalfExtents,
     berkeleyJoints,
     berkeleyModel,
 } from "../src/berkeley-rows";
+import { menagerieSceneShapes } from "./menagerie-scene";
 
 export function berkeleyScene(): StepScene {
     const model = berkeleyModel();
@@ -49,20 +49,7 @@ export function berkeleyScene(): StepScene {
                 categoryBits: 1n,
                 maskBits: 2n,
             },
-            ...model.flatMap((b, i) =>
-                b.foot
-                    ? [
-                          {
-                              body: i + 1,
-                              kind: "box" as const,
-                              halfExtents: berkeleyFootHalfExtents,
-                              friction: 0,
-                              categoryBits: 2n,
-                              maskBits: 3n,
-                          },
-                      ]
-                    : [],
-            ),
+            ...menagerieSceneShapes(model, 0),
         ],
         joints: berkeleyJoints(model).map((j) => ({
             kind: "revolute",

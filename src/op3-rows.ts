@@ -1,5 +1,3 @@
-import { NO_ID } from "./broadphase";
-import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "./contacts";
 import {
     axisAngle,
     conjugate,
@@ -10,6 +8,7 @@ import {
     twistAngle,
     UP,
 } from "./humanoid-rows";
+import { menagerieContactRows } from "./menagerie-contact-rows";
 import { menagerieGeometry } from "./menagerie-geometry";
 import collisionGeometry from "./op3-collision-meshes.json";
 import data from "./op3-model.json";
@@ -174,10 +173,10 @@ export function op3Rows(scale = 1, groundHalfExtent = OP3_GROUND_HALF_EXTENT * s
         bodies.set(body.center, o + 52);
         bodies.set(body.position, o + 60);
     }
-    const colors = colorJoints(
-        defs.map(({ a, b }) => [a, b]),
-        new Set(model.map((_, i) => i + 1)),
-    );
+    const bodyId = (name: string) => model.findIndex((body) => body.name === name) + 1;
+    const excludes = OP3_CONTACT_EXCLUDES.map(([a, b]) => [bodyId(a), bodyId(b)] as const);
+    const jointed = [...defs.map(({ a, b }) => [a, b] as const), ...excludes];
+    const colors = colorJoints(jointed, new Set(model.map((_, i) => i + 1)));
     const joints = new Float32Array(defs.length * JOINT_FLOATS);
     const jointIds = new Uint32Array(joints.buffer);
     for (const [i, j] of defs.entries()) {
@@ -189,47 +188,7 @@ export function op3Rows(scale = 1, groundHalfExtent = OP3_GROUND_HALF_EXTENT * s
         joints.set([j.hertz, j.dampingRatio, j.frictionLoss, 1], o + 56);
         joints[o + 63] = 1; // Unlimited: keep spring and friction, omit angular stops.
     }
-    const feet = model.flatMap((body, i) => body.feet.map((foot) => ({ ...foot, body: i + 1 })));
-    const shapes = new Float32Array((feet.length + 1) * SHAPE_FLOATS);
-    const shapeIds = new Uint32Array(shapes.buffer);
-    shapeIds.set([0, SHAPE_KIND.box]);
-    shapes.set([groundHalfExtent, scale, groundHalfExtent], 8);
-    const pairs = feet.map((_, i) => [0, i + 1]);
-    for (const [i, a] of feet.entries())
-        for (let j = i + 1; j < feet.length; j++)
-            if (a.body !== feet[j].body) pairs.push([i + 1, j + 1]);
-    const contacts = new Uint32Array(pairs.length * CONTACT_FLOATS);
-    const materials = new Float32Array(contacts.buffer);
-    for (const [i, foot] of feet.entries()) {
-        const o = (i + 1) * SHAPE_FLOATS;
-        shapeIds.set([foot.body, SHAPE_KIND.box], o);
-        shapes.set(foot.center, o + 4);
-        shapes.set(
-            [...foot.halfExtents, Math.min(0.05, Math.hypot(...foot.halfExtents) / 8)],
-            o + 8,
-        );
-    }
-    for (const [i, [a, b]] of pairs.entries()) {
-        const o = i * CONTACT_FLOATS;
-        contacts.set(
-            [shapeIds[a * SHAPE_FLOATS], shapeIds[b * SHAPE_FLOATS], NO_ID, 0, a, b, 0, 0],
-            o,
-        );
-        materials[o + 8] = OP3_FRICTION;
-    }
-    // The four dynamic pairs share the same two ankles; they use the first
-    // four colors unused by those ankles' joints. Static pairs take 22 and 21.
-    const footBodies = new Set(feet.map((foot) => foot.body));
-    const ankleColors = new Set(
-        defs.flatMap(({ a, b }, i) => (footBodies.has(a) || footBodies.has(b) ? [colors[i]] : [])),
-    );
-    const contactColors = [
-        ...Array.from({ length: 20 }, (_, i) => i)
-            .filter((i) => !ankleColors.has(i))
-            .slice(0, pairs.length - feet.length),
-        21,
-        22,
-    ];
+    const race = scale === 1.83;
     return {
         gravity: [0, -9.81, 0],
         subStepCount: OP3_SUB_STEP_COUNT,
@@ -239,10 +198,14 @@ export function op3Rows(scale = 1, groundHalfExtent = OP3_GROUND_HALF_EXTENT * s
         jointCount: defs.length,
         bodies,
         joints,
-        contacts,
-        shapes,
-        colors: [...new Set([...colors, ...contactColors])].sort((a, b) => a - b),
-        contactColors,
-        dynamicContacts: true,
+        filterColors: excludes.map(([a, b], i) => [a, b, colors[defs.length + i]]),
+        ...menagerieContactRows(
+            model,
+            jointed,
+            race ? "op3-race" : "op3",
+            race ? 1 : scale,
+            [groundHalfExtent, scale, groundHalfExtent],
+            OP3_FRICTION,
+        ),
     };
 }

@@ -9,6 +9,7 @@ import { SHAPE_FLOATS } from "../src/contacts";
 import { CudaOp3Batch, cudaAvailable } from "../src/cuda";
 import { axisAngle, conjugate, qmul, rotate, twistAngle, UP } from "../src/humanoid-rows";
 import {
+    OP3_CONTACT_EXCLUDES,
     OP3_CONTROL,
     OP3_FRICTION,
     OP3_GROUND_HALF_EXTENT,
@@ -22,10 +23,12 @@ import {
     op3Torques,
 } from "../src/op3-rows";
 import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
+import { menagerieSceneShapes } from "./menagerie-scene";
 import { BOX3D_SHA, portResult, portState } from "./step-oracle";
 
 function op3Scene(scale: number): StepScene {
     const model = op3Model(scale);
+    const bodyId = (name: string) => model.findIndex((body) => body.name === name) + 1;
     return {
         world: {
             gravity: [0, -9.81, 0],
@@ -66,32 +69,29 @@ function op3Scene(scale: number): StepScene {
                 categoryBits: 1n,
                 maskBits: 2n,
             },
-            ...model.flatMap((b, i) =>
-                b.feet.map((foot) => ({
-                    body: i + 1,
-                    kind: "box" as const,
-                    center: foot.center,
-                    halfExtents: foot.halfExtents,
-                    friction: OP3_FRICTION,
-                    categoryBits: 2n,
-                    maskBits: 3n,
-                })),
-            ),
+            ...menagerieSceneShapes(model, OP3_FRICTION),
         ],
-        joints: op3Joints(scale, model).map((j) => ({
-            kind: "revolute",
-            bodyA: j.a,
-            bodyB: j.b,
-            localFrameA: { p: j.anchor, q: j.frame },
-            localFrameB: { p: [0, 0, 0], q: j.frame },
-            enableLimit: false,
-            enableSpring: true,
-            hertz: j.hertz,
-            dampingRatio: j.dampingRatio,
-            enableMotor: true,
-            maxMotorTorque: j.frictionLoss,
-            constraintHertz: OP3_JOINT_HERTZ,
-        })),
+        joints: [
+            ...op3Joints(scale, model).map((j): StepScene["joints"][number] => ({
+                kind: "revolute",
+                bodyA: j.a,
+                bodyB: j.b,
+                localFrameA: { p: j.anchor, q: j.frame },
+                localFrameB: { p: [0, 0, 0], q: j.frame },
+                enableLimit: false,
+                enableSpring: true,
+                hertz: j.hertz,
+                dampingRatio: j.dampingRatio,
+                enableMotor: true,
+                maxMotorTorque: j.frictionLoss,
+                constraintHertz: OP3_JOINT_HERTZ,
+            })),
+            ...OP3_CONTACT_EXCLUDES.map(([a, b]): StepScene["joints"][number] => ({
+                kind: "filter",
+                bodyA: bodyId(a),
+                bodyB: bodyId(b),
+            })),
+        ],
     };
 }
 
@@ -257,6 +257,7 @@ export function registerOp3Stages(count: number) {
                         batch.applyTargets();
                         batch.capture();
                         const state = portState(rows, batch.shared(step, "input"), 0, 0, previous);
+                        for (const _ of OP3_CONTACT_EXCLUDES) state.joints.push([]);
                         const dynamic = state.bodies.slice(1);
                         const torques = op3Torques(
                             dynamic.map((b) => b.rotation),
@@ -317,7 +318,9 @@ export function registerOp3Stages(count: number) {
                                             );
                                     }
                                 }
-                            for (const [i, want] of reference.joints.entries()) {
+                            for (const [i, want] of reference.joints
+                                .slice(0, joints.length)
+                                .entries()) {
                                 const actual = impulses.map(
                                     (lane) => joint[i * JOINT_FLOATS + lane],
                                 );
@@ -400,15 +403,16 @@ export function registerOp3Stages(count: number) {
                         for (const c of previous.contacts) {
                             const a = shapeIds[c.shapeA * SHAPE_FLOATS];
                             const b = shapeIds[c.shapeB * SHAPE_FLOATS];
-                            expect(
-                                a === 0 || (a === 15 && b === 21) || (a === 21 && b === 15),
-                            ).toBe(true);
                             if (!c.touching || !c.manifold?.points.some((p) => p.separation < 0))
                                 continue;
                             if (a !== 0) {
-                                crossFeet.add([c.shapeA, c.shapeB].sort((x, y) => x - y).join(":"));
+                                if ((a === 15 && b === 21) || (a === 21 && b === 15))
+                                    crossFeet.add(
+                                        [c.shapeA, c.shapeB].sort((x, y) => x - y).join(":"),
+                                    );
                                 continue;
                             }
+                            if (b !== 15 && b !== 21) continue;
                             const foot = shapeIds[c.shapeB * SHAPE_FLOATS];
                             const up = Math.abs(
                                 rotate(previous.bodies[foot].rotation, [0, 0, 1])[1],
@@ -448,7 +452,7 @@ export function registerOp3Stages(count: number) {
                     expect([...edgeFeet].sort((a, b) => a - b)).toEqual([15, 21]);
                     expect(lowestUp).toBeLessThan(-0.999);
                     expect(pastInverted).toBe(true);
-                    expect([...crossFeet].sort()).toEqual(["1:3", "1:4", "2:3", "2:4"]);
+                    expect([...crossFeet].sort()).toEqual(["21:28", "21:29", "22:28", "22:29"]);
                 } finally {
                     oracle.close();
                     batch.dispose();

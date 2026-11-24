@@ -110,8 +110,10 @@ __device__ void assignColor(unsigned *base, Contact &c, const Scene &s) {
                 break;
             }
     }
-    if (color == 23)
+    if (color == 23 && base[2] == 0) {
         base[2] = 1;
+        base[3] = c.shapes.w;
+    }
     c.ids.z = color;
 }
 __global__ void updateGraph(Scene s) {
@@ -151,7 +153,10 @@ __global__ void updateGraph(Scene s) {
             continue;
         auto list = index(s, world, ids.z);
         if (list[0] >= s.colorBound) {
-            base[2] = 1;
+            if (base[2] == 0) {
+                base[2] = 2;
+                base[3] = ids.z;
+            }
             continue;
         }
         list[++list[0]] = i;
@@ -172,7 +177,7 @@ __global__ void finalizeShapes(Scene s, const unsigned *resetMask = nullptr) {
     const V q = xyz(b.origin) + rotate(b.q, xyz(shape.b));
     const V r = splat(shape.a.w), extra = splat(speculative);
     V lower = min(p, q) - r, upper = max(p, q) + r;
-    if (shape.info.y == 2) {
+    if (shape.info.y >= 2) {
         const auto ext = xyz(shape.b);
         lower = upper = p + rotate(b.q, boxPoint(ext, 0));
         for (unsigned j = 1; j < 8; ++j) {
@@ -197,8 +202,11 @@ struct Manifold {
     struct { V position; float separation, feature; } points[maxManifoldPoints];
 };
 #include "capsule.cuh"
-__device__ Manifold boxSphere(V ext, V c, float radius, P &cache) {
-    const auto witness = boxPointDistance(ext, c, cache);
+#include "hull-hull.cuh"
+template<bool Mesh = false>
+__device__ Manifold boxSphere(V ext, V c, float radius, P &cache, hullSat::Hull hull = {}) {
+    const auto witness = Mesh ? boxDistance<false, true>({}, c, c, {}, {}, cache, hull.vertices, hull.vertexCount)
+                              : boxPointDistance(ext, c, cache);
     cache = witness.cache;
     const float distance = witness.distance;
     if (distance > radius + speculative) {
@@ -214,8 +222,10 @@ __device__ Manifold boxSphere(V ext, V c, float radius, P &cache) {
     } else {
         const V faces[] = {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
         float best = -FLT_MAX;
-        for (V face : faces) {
-            const float s = dot(face, c) - dot({fabsf(face.x), fabsf(face.y), fabsf(face.z)}, ext);
+        for (int i = 0; i < (Mesh ? hull.faceCount : 6); ++i) {
+            const V face = Mesh ? hull.planes[i].normal : faces[i];
+            const float s = Mesh ? gjkDot(face, c) - hull.planes[i].offset
+                                 : dot(face, c) - dot({fabsf(face.x), fabsf(face.y), fabsf(face.z)}, ext);
             if (s > best) {
                 best = s;
                 m.normal = face;
@@ -244,7 +254,6 @@ __device__ Matrix matrixFromQuat(Q q) {
             {2 * (xz + yw), 2 * (yz - xw), 1 - 2 * (xx + yy)}};
 }
 #include "box-capsule.cuh"
-#include "hull-hull.cuh"
 __device__ V perpendicular(V n) {
     return fabsf(n.x) > 0.5f ? unit({n.y, -n.x, 0}) : unit({0, n.z, -n.y});
 }
@@ -272,7 +281,19 @@ __global__ void prepareContacts(Scene s) {
     P cache = {c.material.w, c.normal.w};
     const V end = rotate(relativeQ, xyz(sb.b)) + relativeP;
     Manifold m;
-    if (sa.info.y == 2) {
+    if (sa.info.y == 3 && sb.info.y == 3) {
+        const unsigned packed = static_cast<unsigned>(cache.x);
+        hullSat::Cache sat{cache.y, static_cast<hullSat::AxisType>(packed & 7),
+                           static_cast<unsigned char>(packed >> 3), static_cast<unsigned char>(packed >> 11), 0};
+        m = hullSat::collide(s.hulls[sa.info.z].view(), s.hulls[sb.info.z].view(), relativeP, relativeQ, speculative, sat);
+        cache = {float(unsigned(sat.type) | (unsigned(sat.indexA) << 3) | (unsigned(sat.indexB) << 11)), sat.separation};
+    } else if (sa.info.y == 3) {
+        const auto hull = s.hulls[sa.info.z].view();
+        if (sb.info.y == 0)
+            m = convexCapsule<true>(hull, {}, xyz(sb.a), xyz(sb.b), relativeP, relativeQ, sb.a.w, cache);
+        else
+            m = boxSphere<true>({}, collisionRotate(relativeQ, xyz(sb.a)) + relativeP, sb.a.w, cache, hull);
+    } else if (sa.info.y == 2) {
         if (sb.info.y >= 2) {
             const unsigned packed = static_cast<unsigned>(cache.x);
             hullSat::Cache sat{cache.y, static_cast<hullSat::AxisType>(packed & 7),

@@ -1,6 +1,4 @@
 import collisionGeometry from "./berkeley-collision-meshes.json";
-import { NO_ID } from "./broadphase";
-import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "./contacts";
 import {
     axisAngle,
     conjugate,
@@ -11,6 +9,7 @@ import {
     twistAngle,
     UP,
 } from "./humanoid-rows";
+import { menagerieContactRows } from "./menagerie-contact-rows";
 import { menagerieGeometry } from "./menagerie-geometry";
 import { BODY_FLOATS, colorJoints, JOINT_FLOATS, type SceneRows } from "./scene";
 
@@ -391,35 +390,7 @@ export function berkeleyRows(groundHalfExtent = BERKELEY_GROUND_HALF_EXTENT): Sc
         joints.set([joint.hertz, joint.dampingRatio, joint.maxMotorTorque, 1], o + 56);
         joints.set([joint.lower, joint.upper, 0, 0], o + 60);
     });
-    const feet = model.flatMap((body, i) => (body.foot ? [i + 1] : []));
-    const shapes = new Float32Array((feet.length + 1) * SHAPE_FLOATS);
-    const shapeIds = new Uint32Array(shapes.buffer);
-    shapeIds.set([0, SHAPE_KIND.box]);
-    shapes.set([groundHalfExtent, 1, groundHalfExtent], 8);
-    const contacts = new Uint32Array((feet.length + 1) * CONTACT_FLOATS);
-    const materials = new Float32Array(contacts.buffer);
-    feet.forEach((body, i) => {
-        const s = (i + 1) * SHAPE_FLOATS;
-        shapeIds.set([body, SHAPE_KIND.box], s);
-        shapes.set(berkeleyFootHalfExtents, s + 8);
-        shapes[s + 11] = Math.min(0.05, 0.125 * Math.hypot(...berkeleyFootHalfExtents));
-        const c = i * CONTACT_FLOATS;
-        contacts.set([0, body, NO_ID, 0, 0, i + 1, 0, 0], c);
-        materials[c + 8] = BERKELEY_FRICTION;
-    });
-    // The two foot boxes share the MJCF collision mask. Their condim=1
-    // contact has no friction; only the priority floor gives condim=3.
-    contacts.set([feet[0], feet[1], NO_ID, 0, 1, 2, 0, 0], feet.length * CONTACT_FLOATS);
-    const ankleColors = new Set(
-        definitions.flatMap(({ a, b }, i) =>
-            feet.includes(a) || feet.includes(b) ? [colors[i]] : [],
-        ),
-    );
-    let crossFootColor = 0;
-    while (ankleColors.has(crossFootColor)) crossFootColor++;
-    // Box3D tries color 22 first for static contacts; feet are on different bodies.
-    const contactColors = [crossFootColor, 22];
-    if (colors.includes(22)) throw new Error("Berkeley joints must leave color 22 free");
+
     return {
         gravity: [0, -9.81, 0],
         subStepCount: BERKELEY_SUB_STEP_COUNT,
@@ -428,10 +399,14 @@ export function berkeleyRows(groundHalfExtent = BERKELEY_GROUND_HALF_EXTENT): Sc
         jointCount,
         bodies,
         joints,
-        contacts,
-        shapes,
-        colors: [...new Set([...colors, ...contactColors])].sort((a, b) => a - b),
-        contactColors,
-        dynamicContacts: true,
+        ...menagerieContactRows(
+            model,
+            definitions.map(({ a, b }) => [a, b]),
+            "berkeley",
+            1,
+            [groundHalfExtent, 1, groundHalfExtent],
+            BERKELEY_FRICTION,
+            0,
+        ),
     };
 }

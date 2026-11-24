@@ -15,6 +15,19 @@ __device__ V gjkCross(V a, V b) {
             __fadd_rn(__fmul_rn(a.z, b.x), -__fmul_rn(a.x, b.z)),
             __fadd_rn(__fmul_rn(a.x, b.y), -__fmul_rn(a.y, b.x))};
 }
+__device__ V collisionRotate(Q q, V p) {
+    const V v = xyz(q);
+    return roundedAdd(p, roundedScale(2, gjkCross(v, roundedAdd(gjkCross(v, p), roundedScale(q.w, p)))));
+}
+// GJK and SAT use Box3D's matrix transform, independently of solver FMAD.
+__device__ Matrix boxSupportRotation(Q q) {
+    const float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z, xy = q.x * q.y, xz = q.x * q.z,
+                xw = q.x * q.w;
+    const float yz = q.y * q.z, yw = q.y * q.w, zw = q.z * q.w;
+    return {{1 - 2 * __fadd_rn(yy, zz), 2 * __fadd_rn(xy, zw), 2 * __fadd_rn(xz, -yw)},
+            {2 * __fadd_rn(xy, -zw), 1 - 2 * __fadd_rn(xx, zz), 2 * __fadd_rn(yz, xw)},
+            {2 * __fadd_rn(xz, yw), 2 * __fadd_rn(yz, -xw), 1 - 2 * __fadd_rn(xx, yy)}};
+}
 struct BoxSimplex {
     unsigned ids[4];
     V w[4];
@@ -170,17 +183,22 @@ __device__ V gjkBlend(const BoxSimplex &s, const V *v) {
         return roundedAdd(ab, c);
     return roundedAdd(ab, roundedAdd(c, roundedScale(w.w, v[3])));
 }
-template<bool Segment>
-__device__ BoxWitness boxDistance(V half, V p, V q, V localEdge, Matrix rotation, P cache) {
-    // Each cached vertex uses three bits for the hull index and (for a segment) one for its endpoint.
-    constexpr unsigned bits = Segment ? 4 : 3;
+template<bool Segment, bool Hull = false>
+__device__ BoxWitness boxDistance(V half, V p, V q, V localEdge, Matrix rotation, P cache,
+                                   const V *vertices = nullptr, unsigned vertexCount = 8) {
+    // The hull row caps vertices at 64. A full capsule simplex needs 31 bits,
+    // stored as raw bits rather than a numeric float as in the old box row.
+    constexpr unsigned vertexBits = Hull ? 6 : 3;
+    constexpr unsigned bits = vertexBits + (Segment ? 1 : 0);
+    constexpr unsigned vertexMask = (1u << vertexBits) - 1;
+    const auto point = [&](unsigned i) { return Hull ? vertices[i] : boxPoint(half, i); };
     const V endpoints[] = {p, q};
     BoxSimplex s{};
-    const unsigned packed = static_cast<unsigned>(cache.x);
+    const unsigned packed = Hull ? __float_as_uint(cache.x) : static_cast<unsigned>(cache.x);
     s.count = packed & 7;
     for (unsigned i = 0; i < s.count; ++i) {
         s.ids[i] = (packed >> (3 + bits * i)) & ((1u << bits) - 1);
-        s.w[i] = endpoints[s.ids[i] >> 3] - boxPoint(half, s.ids[i] & 7);
+        s.w[i] = endpoints[s.ids[i] >> vertexBits] - point(s.ids[i] & vertexMask);
     }
     const float metric = gjkMetric(s);
     if (metric < FLT_EPSILON || metric < 0.5f * cache.y || 2 * cache.y < metric)
@@ -188,7 +206,7 @@ __device__ BoxWitness boxDistance(V half, V p, V q, V localEdge, Matrix rotation
     if (s.count == 0) {
         s.count = 1;
         s.ids[0] = 0;
-        s.w[0] = p - boxPoint(half, 0);
+        s.w[0] = p - point(0);
     }
     auto backup = s;
     float previous = FLT_MAX;
@@ -223,11 +241,11 @@ __device__ BoxWitness boxDistance(V half, V p, V q, V localEdge, Matrix rotation
             overlap = true;
             break;
         }
-        const V origin = boxPoint(half, 0);
+        const V origin = point(0);
         unsigned id = 0;
         float best = 0;
-        for (unsigned j = 1; j < 8; ++j) {
-            const float value = gjkDot(-dir, boxPoint(half, j) - origin);
+        for (unsigned j = 1; j < vertexCount; ++j) {
+            const float value = gjkDot(-dir, point(j) - origin);
             if (value > best) {
                 best = value;
                 id = j;
@@ -238,7 +256,7 @@ __device__ BoxWitness boxDistance(V half, V p, V q, V localEdge, Matrix rotation
             const V localDirection = {gjkDot(rotation.x, dir), gjkDot(rotation.y, dir),
                                       gjkDot(rotation.z, dir)};
             if (gjkDot(localEdge, localDirection) > 0)
-                id |= 8;
+                id |= 1u << vertexBits;
         }
         backup = s;
         bool duplicate = false;
@@ -247,7 +265,7 @@ __device__ BoxWitness boxDistance(V half, V p, V q, V localEdge, Matrix rotation
         if (duplicate)
             break;
         s.ids[s.count] = id;
-        s.w[s.count] = endpoints[id >> 3] - boxPoint(half, id & 7);
+        s.w[s.count] = endpoints[id >> vertexBits] - point(id & vertexMask);
         ++s.count;
     }
     V wa[4]{}, wb[4]{};
@@ -258,8 +276,8 @@ __device__ BoxWitness boxDistance(V half, V p, V q, V localEdge, Matrix rotation
         next |= packed & ~mask;
     }
     for (unsigned i = 0; i < s.count; ++i) {
-        wa[i] = boxPoint(half, s.ids[i] & 7);
-        wb[i] = endpoints[s.ids[i] >> 3];
+        wa[i] = point(s.ids[i] & vertexMask);
+        wb[i] = endpoints[s.ids[i] >> vertexBits];
         next |= s.ids[i] << (3 + bits * i);
     }
     const V a = gjkBlend(s, wa), b = s.count == 4 ? a : gjkBlend(s, wb), d = b - a;
@@ -269,7 +287,7 @@ __device__ BoxWitness boxDistance(V half, V p, V q, V localEdge, Matrix rotation
         overlap = overlap || fabsf(gjkDot(normal, normal) - 1) >= 100 * FLT_EPSILON;
     }
     return {a, b, normal, overlap ? 0.0f : sqrtf(gjkDot(d, d)),
-            overlap ? cache : P{float(next), gjkMetric(s)}};
+            overlap ? cache : P{Hull ? __uint_as_float(next) : float(next), gjkMetric(s)}};
 }
 __device__ BoxWitness boxPointDistance(V half, V c, P cache) {
     return boxDistance<false>(half, c, c, {}, {}, cache);

@@ -1,0 +1,107 @@
+--- a/adapter/step.c
++++ b/adapter/step.c
+@@ -44,6 +44,7 @@
+ 	b3Capsule capsules[MAX_ITEMS];
+ 	b3Sphere spheres[MAX_ITEMS];
+ 	b3BoxHull boxes[MAX_ITEMS];
++	b3HullData* hulls[MAX_ITEMS];
+ 	int jointKind[MAX_ITEMS];
+ 	b3RevoluteJointDef revolute[MAX_ITEMS];
+ 	b3SphericalJointDef spherical[MAX_ITEMS];
+@@ -54,7 +55,7 @@
+ } Scene;
+ 
+ enum { JOINT_REVOLUTE, JOINT_SPHERICAL, JOINT_PRISMATIC, JOINT_FILTER };
+-enum { SHAPE_CAPSULE, SHAPE_SPHERE, SHAPE_BOX, SHAPE_OFFSET_BOX };
++enum { SHAPE_CAPSULE, SHAPE_SPHERE, SHAPE_BOX, SHAPE_OFFSET_BOX, SHAPE_HULL, SHAPE_TRANSFORMED_BOX };
+ 
+ static Scene scene;
+ static FILE* out;
+@@ -200,7 +201,9 @@
+ 
+ // shape body kind geometry... density friction restitution rollingResistance groupIndex categoryBits maskBits
+ //   userMaterialId
+-//   capsule: c1(3) c2(3) radius; sphere: center(3) radius; box: halfExtents(3); offset box: halfExtents(3) center(3)
++//   capsule: c1(3) c2(3) radius; sphere: center(3) radius; box: halfExtents(3);
++//   offset box: halfExtents(3) center(3); hull: count points(3*count);
++//   transformed box: halfExtents(3) center(3) quaternion(4)
+ static void readShape(int i)
+ {
+ 	expect("shape");
+@@ -223,6 +226,25 @@
+ 		{
+ 			b3Vec3 h = readVec3();
+ 			scene.boxes[i] = scene.shapeKind[i] == SHAPE_BOX ? b3MakeBoxHull(h.x, h.y, h.z) : b3MakeOffsetBoxHull(h.x, h.y, h.z, readVec3());
++			break;
++		}
++		case SHAPE_TRANSFORMED_BOX:
++		{
++			b3Vec3 h = readVec3();
++			b3Transform transform;
++			transform.p = readVec3();
++			transform.q = readQuat();
++			scene.boxes[i] = b3MakeTransformedBoxHull(h.x, h.y, h.z, transform);
++			break;
++		}
++		case SHAPE_HULL:
++		{
++			int count = readInt();
++			b3Vec3 points[64];
++			if (count < 4 || count > 64) fail("hull point count outside [4, 64]");
++			for (int j = 0; j < count; ++j) points[j] = readVec3();
++			scene.hulls[i] = b3CreateHull(points, count, 64);
++			if (!scene.hulls[i]) fail("invalid hull points");
+ 			break;
+ 		}
+ 		default: fail("unknown shape kind");
+@@ -598,7 +620,7 @@
+ 		const b3ShapeDef* d = &scene.shapeDefs[i];
+ 		if (scene.shapeKind[i] == SHAPE_CAPSULE) b3CreateCapsuleShape(body, d, &scene.capsules[i]);
+ 		else if (scene.shapeKind[i] == SHAPE_SPHERE) b3CreateSphereShape(body, d, &scene.spheres[i]);
+-		else b3CreateHullShape(body, d, &scene.boxes[i].base);
++		else b3CreateHullShape(body, d, scene.hulls[i] ? scene.hulls[i] : &scene.boxes[i].base);
+ 	}
+ 	for (int i = 0; i < scene.bodyCount; ++i)
+ 		if (scene.explicitMass[i]) b3Body_SetMassData(bodyIds[i], scene.massData[i]);
+@@ -1310,5 +1332,7 @@
+ 		else if (strcmp(token, "sqrtf") == 0) sqrtfCommand();
+ 		else fail("seeded, step, rollout, segment, decide or sqrtf expected");
+ 	}
++	for (int i = 0; i < scene.shapeCount; ++i)
++		if (scene.hulls[i]) b3DestroyHull(scene.hulls[i]);
+ 	return 0;
+ }
+--- a/bin/step.ts
++++ b/bin/step.ts
+@@ -49,7 +49,7 @@
+   categoryBits?: bigint;
+   maskBits?: bigint;
+   userMaterialId?: bigint;
+-} & ({ kind: "capsule"; center1: Vec3; center2: Vec3; radius: number } | { kind: "sphere"; center: Vec3; radius: number } | { kind: "box"; halfExtents: Vec3; center?: Vec3 });
++} & ({ kind: "capsule"; center1: Vec3; center2: Vec3; radius: number } | { kind: "sphere"; center: Vec3; radius: number } | { kind: "box"; halfExtents: Vec3; center?: Vec3; rotation?: Quat } | { kind: "hull"; points: Vec3[] });
+ type JointBase = { bodyA: number; bodyB: number; localFrameA?: Frame; localFrameB?: Frame; collideConnected?: boolean; constraintHertz?: number; constraintDampingRatio?: number };
+ export type StepJointDef = JointBase & (
+   | { kind: "revolute"; enableSpring?: boolean; hertz?: number; dampingRatio?: number; targetAngle?: number; enableLimit?: boolean; lowerAngle?: number; upperAngle?: number; enableMotor?: boolean; maxMotorTorque?: number; motorSpeed?: number }
+@@ -184,7 +184,7 @@
+ const vec = (values: readonly number[]) => values.map(f).join(" ");
+ const IDENTITY: Frame = { p: [0, 0, 0], q: [0, 0, 0, 1] };
+ const BODY_TYPES = { static: 0, kinematic: 1, dynamic: 2 } as const;
+-const SHAPE_KINDS = { capsule: 0, sphere: 1, box: 2 } as const;
++const SHAPE_KINDS = { capsule: 0, sphere: 1, box: 2, hull: 4 } as const;
+ const JOINT_KINDS = { revolute: 0, spherical: 1, prismatic: 2, filter: 3 } as const;
+ 
+ export function encodeScene(scene: StepScene): string {
+@@ -195,9 +195,11 @@
+   ];
+   for (const b of scene.bodies) lines.push(`body ${BODY_TYPES[b.type]} ${vec(b.position)} ${vec(b.rotation)} ${opt(b.linearDamping)} ${opt(b.angularDamping)} ${opt(b.gravityScale)} ${optBool(b.allowFastRotation)} ${b.massData ? `1 ${f(b.massData.mass)} ${vec(b.massData.center)} ${vec(b.massData.inertia)}` : "0"}`);
+   for (const s of scene.shapes) {
+-    const geometry = s.kind === "capsule" ? `${vec(s.center1)} ${vec(s.center2)} ${f(s.radius)}` : s.kind === "sphere" ? `${vec(s.center)} ${f(s.radius)}` : vec(s.halfExtents);
++    const geometry = s.kind === "capsule" ? `${vec(s.center1)} ${vec(s.center2)} ${f(s.radius)}` : s.kind === "sphere" ? `${vec(s.center)} ${f(s.radius)}` : s.kind === "hull" ? `${s.points.length} ${s.points.map(vec).join(" ")}` : vec(s.halfExtents);
+     const offset = s.kind === "box" && s.center;
+-    lines.push(`shape ${s.body} ${offset ? 3 : SHAPE_KINDS[s.kind]} ${geometry}${offset ? ` ${vec(offset)}` : ""} ${opt(s.density)} ${opt(s.friction)} ${opt(s.restitution)} ${opt(s.rollingResistance)} ${optInt(s.groupIndex)} ${optU64(s.categoryBits)} ${optU64(s.maskBits)} ${optU64(s.userMaterialId)}`);
++    const rotation = s.kind === "box" && s.rotation;
++    const placement = rotation ? ` ${vec(offset || IDENTITY.p)} ${vec(rotation)}` : offset ? ` ${vec(offset)}` : "";
++    lines.push(`shape ${s.body} ${rotation ? 5 : offset ? 3 : SHAPE_KINDS[s.kind]} ${geometry}${placement} ${opt(s.density)} ${opt(s.friction)} ${opt(s.restitution)} ${opt(s.rollingResistance)} ${optInt(s.groupIndex)} ${optU64(s.categoryBits)} ${optU64(s.maskBits)} ${optU64(s.userMaterialId)}`);
+   }
+   for (const j of scene.joints) {
+     const a = j.localFrameA ?? IDENTITY, b = j.localFrameB ?? IDENTITY;

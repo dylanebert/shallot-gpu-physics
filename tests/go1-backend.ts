@@ -12,6 +12,7 @@ export interface Go1Backend {
     /** Apply targets, then advance the solver. */
     step(stop?: StageStop): void;
     rows(): Promise<BatchRows>;
+    bodyRows(): Promise<Uint32Array>;
     writeBodies(wordOffset: number, data: Float32Array): void;
     writeJoints(wordOffset: number, data: Float32Array): void;
     /** Snapshot bodies, joints, contacts and broad-phase rows on device. */
@@ -44,6 +45,7 @@ async function openCuda(worldCount: number): Promise<Go1Backend> {
         applyTargets: batch.applyTargets.bind(batch),
         step: batch.step.bind(batch),
         rows: async () => batch.rows(),
+        bodyRows: async () => batch.bodyRows(),
         writeBodies: batch.writeBodies.bind(batch),
         writeJoints: batch.writeJoints.bind(batch),
         capture: batch.capture.bind(batch),

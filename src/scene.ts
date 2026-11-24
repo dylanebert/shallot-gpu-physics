@@ -28,6 +28,8 @@ export interface SceneRows {
     /** Packed convex hull geometry for CUDA shape rows of kind hull. */
     hulls?: Uint32Array;
     contactColors: number[];
+    /** Filter joints occupy graph colors but do not enter CUDA's joint solver. */
+    filterColors?: readonly (readonly [bodyA: number, bodyB: number, color: number])[];
     /** Contacts enter colors as they touch, as Box3D's constraint graph adds them;
      * otherwise each row keeps the color it was built with. */
     dynamicContacts?: boolean;

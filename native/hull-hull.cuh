@@ -92,6 +92,30 @@ struct Query {
     Axis faceA, faceB, edge;
     AxisType separated;
 };
+struct HullBounds { V center, extent; };
+__device__ HullBounds hullBounds(Hull h) {
+    V lo = h.vertices[0], hi = lo;
+    for (int i = 1; i < h.vertexCount; ++i) {
+        lo = min(lo, h.vertices[i]);
+        hi = max(hi, h.vertices[i]);
+    }
+    return {0.5f * (lo + hi), 0.5f * (hi - lo)};
+}
+// Box3D's wide SAT support embeds a seven-bit vertex index in the biased dot.
+// Near ties must keep that ranking: the chosen vertex seeds the incident face.
+__device__ int satSupport(Hull h, HullBounds bounds, V d) {
+    constexpr unsigned mask = 127;
+    const V absD{fabsf(d.x), fabsf(d.y), fabsf(d.z)};
+    const float bias = __fadd_rn(gjkDot(d, bounds.center), __fmul_rn(1.0625f, gjkDot(absD, bounds.extent)));
+    unsigned best = __float_as_uint(INFINITY);
+    for (int i = 0; i < h.vertexCount; ++i) {
+        const unsigned value = __float_as_uint(bias - gjkDot(d, h.vertices[i]));
+        const unsigned keyed = (value & ~mask) | unsigned(i);
+        if (keyed < best)
+            best = keyed;
+    }
+    return best & mask;
+}
 
 __device__ bool edgeCandidate(Hull h, int i, V center, float bound) {
     const Plane a = h.planes[h.edges[i].face], b = h.planes[h.edges[i + 1].face];
@@ -105,6 +129,7 @@ __device__ Query coldAxes(Hull a, Hull b, V p, Q q, float limit, bool earlyRetur
     Query out{{{}, -INFINITY, -1, -1, FaceA}, {{}, -INFINITY, -1, -1, FaceB},
               {{}, -INFINITY, -1, -1, EdgePair}, Invalid};
     const Matrix r = boxSupportRotation(q);
+    const auto boundsA = hullBounds(a), boundsB = hullBounds(b);
     const V centerB = mul(r, b.center) + p, centerA = mul(transpose(r), a.center - p);
     const V delta = centerB - a.center, reverseDelta = mul(transpose(r), -delta);
     constexpr float slop = 0.005f, parallelTolerance = 0.005f;
@@ -113,14 +138,14 @@ __device__ Query coldAxes(Hull a, Hull b, V p, Q q, float limit, bool earlyRetur
     auto faceA = [&](int i) -> Axis {
         const Plane plane = a.planes[i];
         const V direction{-gjkDot(r.x, plane.normal), -gjkDot(r.y, plane.normal), -gjkDot(r.z, plane.normal)};
-        const int j = support(b, direction);
+        const int j = satSupport(b, boundsB, direction);
         const float separation = (gjkDot(plane.normal, p) - plane.offset) - gjkDot(direction, b.vertices[j]);
         return {plane.normal, separation, i, j, FaceA};
     };
     auto faceB = [&](int j) -> Axis {
         const Plane plane = b.planes[j];
         const V direction = -mul(r, plane.normal);
-        const int i = support(a, direction);
+        const int i = satSupport(a, boundsA, direction);
         const float separation = (gjkDot(direction, p) - plane.offset) - gjkDot(direction, a.vertices[i]);
         return {direction, separation, i, j, FaceB};
     };
