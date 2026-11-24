@@ -1,4 +1,4 @@
-import { test as bunTest, expect } from "bun:test";
+import { expect } from "bun:test";
 import { SOLVER_STAGES, type SolverStage } from "box3d-oracle/bin/step.ts";
 import { SHAPE_FLOATS, SHAPE_KIND } from "../src/contacts";
 import { go1Joints, go1Model, go1Rows, go1Torques } from "../src/go1";
@@ -6,6 +6,7 @@ import { conjugate, qmul, rotate, twistAngle } from "../src/humanoid";
 import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
 import { GO1_BACKENDS } from "./go1-backend";
 import { GO1_STEPS, go1Target } from "./go1-schedule";
+import { registerStageReplay } from "./stage-replay";
 
 import { BOX3D_SHA, go1Scene, openStepOracle, portResult, portState } from "./step-oracle";
 
@@ -27,8 +28,7 @@ const stops = Array.from({ length: 4 }, (_, substep) =>
 // long-axis spin, Box3D velocity integration amplified input spread ~29x.
 export function registerGo1Stages(count: number) {
     for (const backend of GO1_BACKENDS) {
-        const test = bunTest.skipIf(backend.skip ?? false);
-        test(`${backend.name}: ${count} Go1: Box3D stages from the same rows`, async () => {
+        async function* replay() {
             const batch = await backend.open(count);
             const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
             try {
@@ -214,6 +214,7 @@ export function registerGo1Stages(count: number) {
                             rotate(port.bodies[1].rotation, [0, 0, 1])[1],
                         ),
                     );
+                    yield step;
                 }
                 const validation = await batch.validationError();
                 if (validation) throw new Error(validation);
@@ -246,6 +247,13 @@ export function registerGo1Stages(count: number) {
                 oracle.close();
                 batch.dispose();
             }
-        }, 120_000);
+        }
+        registerStageReplay(
+            `${backend.name}: ${count} Go1: Box3D stages from the same rows`,
+            backend.skip ?? false,
+            GO1_STEPS,
+            replay,
+            count === 1 ? GO1_STEPS : 55,
+        );
     }
 }

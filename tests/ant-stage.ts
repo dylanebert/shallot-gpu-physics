@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
 import {
     type Decision,
     SOLVER_STAGES,
@@ -18,6 +18,7 @@ import {
 import { CudaAntBatch, cudaAvailable } from "../src/cuda";
 import { rotate } from "../src/humanoid-rows";
 import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
+import { registerStageReplay } from "./stage-replay";
 import { BOX3D_SHA, openStepOracle, portResult, portState } from "./step-oracle";
 
 const distance = (actual: ArrayLike<number>, ref: readonly number[]) =>
@@ -134,9 +135,12 @@ function sceneAt(scale: number): StepScene {
 
 export function registerAntStages(count: number, prefix?: number) {
     for (const scale of [1, 0.585]) {
-        test.skipIf(!cudaAvailable())(
+        const steps = prefix ?? (scale === 1 ? 480 : 420);
+        registerStageReplay(
             `CUDA Ant stages: ${count} worlds at ${scale}${prefix === undefined ? "" : ` (first ${prefix} steps)`}`,
-            async () => {
+            !cudaAvailable(),
+            steps,
+            async function* () {
                 const stops = stopsAt(
                     count === 1
                         ? Array.from({ length: ANT_SUB_STEP_COUNT }, (_, i) => i)
@@ -190,7 +194,7 @@ export function registerAntStages(count: number, prefix?: number) {
                         scale === 1
                             ? { amplitude: 0.25, hold: 90, masks: [144, 19, 43, 190, 200, 254] }
                             : { amplitude: 0.035, hold: 70, masks: [51, 220, 89, 24, 172, 116] };
-                    for (let step = 0; step < (prefix ?? 480 - (scale === 1 ? 0 : 60)); step++) {
+                    for (let step = 0; step < steps; step++) {
                         const mask = masks[Math.floor(step / hold)];
                         const actions = Float32Array.from({ length: count * 8 }, (_, i) =>
                             mask & (1 << (i % 8)) ? amplitude : -amplitude,
@@ -415,6 +419,7 @@ export function registerAntStages(count: number, prefix?: number) {
                                 rotate(previous.bodies[1].rotation, [0, 0, 1])[1],
                             ),
                         );
+                        yield step;
                     }
                     console.log({
                         scale,
@@ -450,7 +455,7 @@ export function registerAntStages(count: number, prefix?: number) {
                     batch.dispose();
                 }
             },
-            120_000,
+            120,
         );
     }
 }
