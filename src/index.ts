@@ -7,7 +7,6 @@ export {
     BERKELEY_HOME,
     BerkeleyHumanoidPlugin,
     berkeleyModel,
-    enableBerkeleyHumanoidLimpContacts,
     releaseBerkeleyHumanoidArmature,
     spawnBerkeleyHumanoid,
 } from "./berkeley";
@@ -19,7 +18,6 @@ export {
     GO1_HOME,
     GO1_KP,
     Go1Plugin,
-    enableGo1LimpContacts,
     go1Model,
     releaseGo1Armature,
     spawnGo1,

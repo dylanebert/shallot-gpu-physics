@@ -24,13 +24,12 @@ import {
     BERKELEY_GROUND_HALF_EXTENT,
     BERKELEY_JOINT_HERTZ,
     BERKELEY_SUB_STEP_COUNT,
-    berkeleyFootHalfExtents,
     berkeleyJoints,
     berkeleyModel,
     berkeleyTorques,
 } from "./berkeley-rows";
 
-import { addLimpContact } from "./limp-contact";
+import { addMenagerieShapes } from "./menagerie-shapes";
 
 export * from "./berkeley-rows";
 
@@ -73,7 +72,7 @@ export const BerkeleyHumanoidPlugin: Plugin = {
     ],
 };
 
-/** Spawn the feet-only collision model; returns ground, trunk, and limbs in MJCF order. */
+/** Spawn the collision model; returns ground, trunk, and limbs in MJCF order. */
 export function spawnBerkeleyHumanoid(
     world: World,
     groundHalfExtent = BERKELEY_GROUND_HALF_EXTENT,
@@ -109,18 +108,7 @@ export function spawnBerkeleyHumanoid(
             const entity = world.create();
             world.add(entity, Transform, { translation: body.position, rotation: body.rotation });
             world.add(entity, Body, { type: BodyType.Dynamic, enableSleep: 0 });
-            if (body.foot)
-                world.add(entity, Shape, {
-                    geometry: world.resource(Hulls).add({
-                        name: "berkeley foot",
-                        halfExtents: berkeleyFootHalfExtents,
-                    }),
-                    friction: 0,
-                    filterCategoryLow: 2,
-                    filterCategoryHigh: 0,
-                    filterMaskLow: 3,
-                    filterMaskHigh: 0,
-                });
+            addMenagerieShapes(world, entity, body.geometries, 0);
             state.pending.push({ entity, body });
             return entity;
         }),
@@ -158,27 +146,6 @@ export function releaseBerkeleyHumanoidArmature(world: World, entities: readonly
             mass: body.mass,
             center: vec(body.center),
             inertia: { cx, cy, cz },
-        });
-    }
-}
-
-/** Give a limp Berkeley ground-only contacts on the links not covered by its feet. */
-export function enableBerkeleyHumanoidLimpContacts(
-    world: World,
-    entities: readonly number[],
-): void {
-    const model = berkeleyModel();
-    addLimpContact(world, entities[1], 0, {
-        name: "Berkeley torso",
-        halfExtents: [0.105, 0.11, 0.145],
-        center: [0.01, 0, 0.11],
-    });
-    for (const [i, link] of model.entries()) {
-        if (i === 0 || link.foot) continue;
-        const end = model.find((child) => child.parent === i)?.offset ?? link.center;
-        addLimpContact(world, entities[i + 1], 0, {
-            end,
-            radius: Math.hypot(...end) > 0.1 ? 0.028 : 0.021,
         });
     }
 }

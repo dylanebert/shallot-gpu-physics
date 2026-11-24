@@ -5,6 +5,7 @@ import {
     applyBerkeleyHumanoidTargets,
     BERKELEY_HOME,
     BerkeleyHumanoidPlugin,
+    berkeleyModel,
     berkeleyRows,
     spawnBerkeleyHumanoid,
 } from "../src/berkeley";
@@ -57,23 +58,20 @@ test("spawned Berkeley Humanoid installs MJCF mass and armature; CUDA agrees whe
         }
         const batchValidation = batch?.validationError();
         if (batchValidation) throw new Error(batchValidation);
-        expect([...app.world.query([Shape])].sort((a, b) => a - b)).toEqual([
-            entities[0],
-            entities[7],
-            entities[13],
-        ]);
         const shapes = app.world.storage(Shape);
-        const eligible = (a: number, b: number) =>
-            Boolean(
-                shapes.filterCategoryLow.get(a) & shapes.filterMaskLow.get(b) &&
-                    shapes.filterCategoryLow.get(b) & shapes.filterMaskLow.get(a),
-            );
-        for (const [a, b] of [
-            [0, 7],
-            [0, 13],
-            [7, 13],
-        ])
-            expect(eligible(entities[a], entities[b])).toBe(true);
+        const counts = new Map<number, number>();
+        for (const shape of app.world.query([Shape])) {
+            const body = shapes.body.get(shape) || shape;
+            const ground = body === entities[0];
+            expect(entities).toContain(body);
+            expect(shapes.filterCategoryLow.get(shape)).toBe(ground ? 1 : 2);
+            expect(shapes.filterMaskLow.get(shape)).toBe(ground ? 2 : 3);
+            counts.set(body, (counts.get(body) ?? 0) + 1);
+        }
+        expect(counts.get(entities[0])).toBe(1);
+        expect(entities.slice(1).map((body) => counts.get(body) ?? 0)).toEqual(
+            berkeleyModel().map((body) => body.geometries.length),
+        );
         const { joints } = berkeleyRows();
         const storage = app.world.storage(RevoluteJoint);
         const seen = new Set<number>();

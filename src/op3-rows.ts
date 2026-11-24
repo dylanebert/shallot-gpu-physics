@@ -10,6 +10,8 @@ import {
     twistAngle,
     UP,
 } from "./humanoid-rows";
+import { menagerieGeometry } from "./menagerie-geometry";
+import collisionGeometry from "./op3-collision-meshes.json";
 import data from "./op3-model.json";
 import { BODY_FLOATS, colorJoints, JOINT_FLOATS, type SceneRows } from "./scene";
 
@@ -27,6 +29,12 @@ export const OP3_GROUND_HALF_EXTENT = 50;
 export const OP3_FRICTION = 0.8;
 export const OP3_SUB_STEP_COUNT = 16;
 export const OP3_JOINT_HERTZ = 240;
+
+// Menagerie robotis_op3/op3.xml contact excludes, named by MJCF body.
+export const OP3_CONTACT_EXCLUDES = [
+    ["l_hip_yaw_link", "l_hip_pitch_link"],
+    ["r_hip_yaw_link", "r_hip_pitch_link"],
+] as const;
 
 /** Dynamic similarity factors. Angles, gravity and the port's fixed step are unchanged. */
 export function op3Scale(s: number) {
@@ -70,6 +78,7 @@ export function op3Model(scale = 1, includeArmature = true) {
             );
             return {
                 name,
+                geometries: menagerieGeometry(collisionGeometry, name, scale),
                 parent,
                 offset,
                 axis,

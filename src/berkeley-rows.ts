@@ -1,3 +1,4 @@
+import collisionGeometry from "./berkeley-collision-meshes.json";
 import { NO_ID } from "./broadphase";
 import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "./contacts";
 import {
@@ -10,6 +11,7 @@ import {
     twistAngle,
     UP,
 } from "./humanoid-rows";
+import { menagerieGeometry } from "./menagerie-geometry";
 import { BODY_FLOATS, colorJoints, JOINT_FLOATS, type SceneRows } from "./scene";
 
 type V3 = [number, number, number];
@@ -219,7 +221,14 @@ const mjcfQuaternion = ([w, x, y, z]: Q4): Q4 => {
     return [x / n, y / n, z / n, w / n];
 };
 const footFrame = mjcfQuaternion([0.45452, -0.541675, -0.541675, -0.45452]);
-const berkeleyFootCenter = rotate(conjugate(footFrame), [0, -0.043, 0.0133277]);
+const invFootFrame = conjugate(footFrame);
+const berkeleyFootCenter = rotate(invFootFrame, [0, -0.043, 0.0133277]);
+const footAnchor = berkeleyFootCenter.map((x) => -x) as V3;
+const linkGeometries = data.map(([name, , , , , , , , kind]) =>
+    kind === "faa"
+        ? menagerieGeometry(collisionGeometry, name, 1, invFootFrame, footAnchor)
+        : menagerieGeometry(collisionGeometry, name),
+);
 const Z: V3 = [0, 0, 1];
 
 /** Feet use their collision box axes; other frames stay MJCF-local. */
@@ -236,7 +245,7 @@ export function berkeleyModel(
             const foot = kind === "faa";
             // MJCF supplies aggregate inertial data, including the collision-free cylinder.
             const localFrame = foot ? footFrame : identity;
-            const invFrame = conjugate(localFrame);
+            const invFrame = foot ? invFootFrame : identity;
             const rest = mjcfQuaternion(restFrame);
             const p = poses[parent];
             const displacement = p ? rotate(p.rotation, offset) : origin;
@@ -245,6 +254,7 @@ export function berkeleyModel(
                 ? qmul(qmul(qmul(p.rotation, rest), axisAngle(Z, angles[i - 1])), localFrame)
                 : root;
             const shift = foot ? berkeleyFootCenter : [0, 0, 0];
+            const anchor: V3 = foot ? footAnchor : [0, 0, 0];
             const worldShift = rotate(rotation, shift);
             const position = jointOrigin.map((x, k) => x + worldShift[k]) as V3;
             poses.push({ position, rotation });
@@ -259,12 +269,13 @@ export function berkeleyModel(
             );
             return {
                 name,
+                geometries: linkGeometries[i],
                 parent,
                 offset,
                 rest,
                 localFrame,
                 center: rotate(invFrame, com).map((x, k) => x - shift[k]) as V3,
-                anchor: shift.map((x) => -x) as V3,
+                anchor,
                 mass,
                 inertia,
                 position,

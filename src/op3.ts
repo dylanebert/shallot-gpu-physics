@@ -2,12 +2,12 @@ import {
     applyTorque,
     Body,
     BodyType,
+    FilterJoint,
     Hulls,
     type Plugin,
     RevoluteJoint,
     recoverResource,
     Shape,
-    ShapeKind,
     Transform,
     type World,
 } from "@dylanebert/shallot";
@@ -18,8 +18,9 @@ import {
     SyncPhysicsSystem,
     setMassData,
 } from "@dylanebert/shallot/standard/physics";
-import { addLimpContact } from "./limp-contact";
+import { addMenagerieShapes } from "./menagerie-shapes";
 import {
+    OP3_CONTACT_EXCLUDES,
     OP3_FRICTION,
     OP3_GROUND_HALF_EXTENT,
     OP3_JOINT_HERTZ,
@@ -71,7 +72,7 @@ export const Op3Plugin: Plugin = {
     ],
 };
 
-/** Spawn the feet-only collision model; returns ground, trunk, and limbs in MJCF order. */
+/** Spawn the collision model; returns ground, trunk, and limbs in MJCF order. */
 export function spawnOp3(
     world: World,
     scale = 1,
@@ -106,24 +107,7 @@ export function spawnOp3(
             const entity = world.create();
             world.add(entity, Transform, { translation: body.position, rotation: body.rotation });
             world.add(entity, Body, { type: BodyType.Dynamic, enableSleep: 0 });
-            for (const [i, foot] of body.feet.entries()) {
-                world.add(world.create(), Shape, {
-                    body: entity,
-                    kind: ShapeKind.Hull,
-                    geometry: world.resource(Hulls).add({
-                        name: `${body.name} sole ${i + 1}`,
-                        halfExtents: foot.halfExtents,
-                        transform: { position: foot.center, rotation: [0, 0, 0, 1] },
-                    }),
-                    density: 0,
-                    updateBodyMass: 0,
-                    friction: OP3_FRICTION,
-                    filterCategoryLow: 2,
-                    filterCategoryHigh: 0,
-                    filterMaskLow: 3,
-                    filterMaskHigh: 0,
-                });
-            }
+            addMenagerieShapes(world, entity, body.geometries, OP3_FRICTION);
             state.pending.push({ entity, body });
             return entity;
         }),
@@ -146,6 +130,12 @@ export function spawnOp3(
             motorSpeed: 0,
         });
     }
+    for (const [a, b] of OP3_CONTACT_EXCLUDES) {
+        world.add(world.create(), FilterJoint, {
+            a: entities[model.findIndex((body) => body.name === a) + 1],
+            b: entities[model.findIndex((body) => body.name === b) + 1],
+        });
+    }
     return entities;
 }
 
@@ -159,24 +149,6 @@ export function releaseOp3Armature(world: World, entities: readonly number[], sc
             mass: body.mass,
             center: vec(body.center),
             inertia: { cx, cy, cz },
-        });
-    }
-}
-
-/** Give a limp OP3 ground-only contacts along its trunk and limbs. */
-export function enableOp3LimpContacts(world: World, entities: readonly number[], scale = 1): void {
-    const model = op3Model(scale);
-    addLimpContact(world, entities[1], OP3_FRICTION, {
-        name: "OP3 torso",
-        halfExtents: [0.0405 * scale, 0.0545 * scale, 0.068 * scale],
-        center: [-0.011 * scale, 0, 0.064 * scale],
-    });
-    for (const [i, link] of model.entries()) {
-        if (i === 0) continue;
-        const end = model.find((child) => child.parent === i)?.offset ?? link.center;
-        addLimpContact(world, entities[i + 1], OP3_FRICTION, {
-            end,
-            radius: (/hip|knee/.test(link.name) ? 0.022 : 0.019) * scale,
         });
     }
 }

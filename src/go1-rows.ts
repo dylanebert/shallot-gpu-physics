@@ -1,5 +1,6 @@
 import { NO_ID } from "./broadphase";
 import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "./contacts";
+import collisionGeometry from "./go1-collision-meshes.json";
 import {
     axisAngle,
     conjugate,
@@ -10,6 +11,7 @@ import {
     twistAngle,
     UP,
 } from "./humanoid-rows";
+import { menagerieGeometry } from "./menagerie-geometry";
 import { BODY_FLOATS, colorJoints, JOINT_FLOATS, type SceneRows } from "./scene";
 
 type V3 = [number, number, number];
@@ -171,6 +173,8 @@ export const GO1_KD = 0.5;
 export const GO1_FOOT = { center: [0, 0, -0.213], radius: 0.023, friction: 0.6 } as const;
 
 /** Body frames stay MJCF-local; only the root transform changes from z-up to y-up. */
+const linkGeometries = data.map(([name]) => menagerieGeometry(collisionGeometry, name));
+
 export function go1Model() {
     return buildGo1Model(true);
 }
@@ -208,6 +212,7 @@ function buildGo1Model(includeArmature: boolean) {
         const midpoint = hinge ? (hinge.range[0] + hinge.range[1]) / 2 : 0;
         return {
             name,
+            geometries: linkGeometries[i],
             parent,
             offset,
             center,
