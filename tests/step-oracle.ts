@@ -6,6 +6,7 @@ import {
     type Bounds,
     CACHE_WORDS,
     JOINT_IMPULSES,
+    OVERFLOW_COLOR,
     openStepOracle,
     rotationAngle,
     type StepOracle,
@@ -438,6 +439,7 @@ export function portState(
                 shapeB: w[o + 5],
                 touching,
                 color: w[o + 2] === NONE ? -1 : w[o + 2],
+                ...(w[o + 2] === OVERFLOW_COLOR ? { overflowIndex: w[o + 19] } : {}),
                 points: touching
                     ? Array.from({ length: w[o + 3] }, (_, k) => ({
                           featureId: portFeatureId(
@@ -581,6 +583,7 @@ export function portResult(
             shapeB: w[o + 5],
             touching,
             color: w[o + 2] === NONE ? -1 : w[o + 2],
+            ...(w[o + 2] === OVERFLOW_COLOR ? { overflowIndex: w[o + 19] } : {}),
             cache: [],
             manifold: {
                 normal: v3(x, o + 12),

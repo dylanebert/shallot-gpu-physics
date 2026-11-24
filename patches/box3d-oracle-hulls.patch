@@ -63,7 +63,67 @@
  	}
  	for (int i = 0; i < scene.bodyCount; ++i)
  		if (scene.explicitMass[i]) b3Body_SetMassData(bodyIds[i], scene.massData[i]);
-@@ -1310,5 +1332,7 @@
+@@ -734,7 +756,9 @@
+ 		b3Contact* contact = world->contacts.data + i;
+ 		if (contact->contactId != i) continue;
+ 		int touching = (contact->flags & b3_contactTouchingFlag) != 0;
+-		fprintf(out, "contact %d %d %d %d %d", i, contact->shapeIdA, contact->shapeIdB, touching, contact->colorIndex);
++		int color = contact->colorIndex;
++		if (color == B3_OVERFLOW_INDEX) color += 1 + contact->localIndex;
++		fprintf(out, "contact %d %d %d %d %d", i, contact->shapeIdA, contact->shapeIdB, touching, color);
+ 		putCache(&contact->convexContact.cache);
+ 		fprintf(out, " %d", contact->manifoldCount);
+ 		for (int m = 0; m < contact->manifoldCount; ++m)
+@@ -983,10 +1007,20 @@
+ 	expect("contacts");
+ 	int contactCount = readInt();
+ 	if (contactCount + freeCount != nextIndex) fail("live and free contact ids do not cover the pool");
+-	int previous = -1;
++	int previous = -1, rankedCount = 0;
++	b3ContactSpec ranked[MAX_ITEMS];
++	bool rankedSlot[MAX_ITEMS] = {0};
++	b3GraphColor* overflow = world->constraintGraph.colors + B3_OVERFLOW_INDEX;
+ 	for (int k = 0; k < contactCount; ++k)
+ 	{
+ 		int id = readInt(), shapeA = readInt(), shapeB = readInt(), touching = readInt(), color = readInt(), pointCount = readInt();
++		int overflowIndex = B3_NULL_INDEX;
++		if (color > B3_OVERFLOW_INDEX)
++		{
++			overflowIndex = color - B3_OVERFLOW_INDEX - 1;
++			if (!touching || overflowIndex >= MAX_ITEMS || rankedSlot[overflowIndex]) fail("invalid overflow contact index");
++			color = B3_OVERFLOW_INDEX;
++		}
+ 		if (id <= previous || id >= nextIndex) fail("contact ids must ascend within the pool");
+ 		if (shapeA < 0 || shapeA >= scene.shapeCount || shapeB < 0 || shapeB >= scene.shapeCount) fail("contact shape out of range");
+ 		if ((touching != 0) != (pointCount > 0) || pointCount > B3_MAX_MANIFOLD_POINTS) fail("a contact touches exactly when it has points");
+@@ -1032,8 +1066,26 @@
+ 		b3LinkContact(world, contact);
+ 		int nonTouchingIndex = contact->localIndex;
+ 		addToColor(world, contact, color);
++		if (overflowIndex != B3_NULL_INDEX)
++		{
++			ranked[overflowIndex] = overflow->contacts.data[contact->localIndex];
++			rankedSlot[overflowIndex] = true;
++			++rankedCount;
++		}
+ 		b3OracleRemoveNonTouchingContact(world, b3_awakeSet, nonTouchingIndex);
+ 	}
++	// IDs must load in ascending order, but Box3D solves the overflow array in
++	// local-index order (append on insertion, swap-remove on deletion).
++	if (rankedCount != 0)
++	{
++		if (rankedCount != overflow->contacts.count) fail("partially ranked overflow contacts");
++		for (int i = 0; i < rankedCount; ++i)
++		{
++			if (!rankedSlot[i]) fail("missing overflow contact index");
++			overflow->contacts.data[i] = ranked[i];
++			b3Array_Get(world->contacts, ranked[i].contactId)->localIndex = i;
++		}
++	}
+ 	while (world->contacts.count < nextIndex) b3Array_Push(world->contacts, emptySlot());
+ 	world->contactIdPool.nextIndex = nextIndex;
+ 	for (int k = 0; k < freeCount; ++k)
+@@ -1310,5 +1362,7 @@
  		else if (strcmp(token, "sqrtf") == 0) sqrtfCommand();
  		else fail("seeded, step, rollout, segment, decide or sqrtf expected");
  	}
@@ -82,7 +142,23 @@
  type JointBase = { bodyA: number; bodyB: number; localFrameA?: Frame; localFrameB?: Frame; collideConnected?: boolean; constraintHertz?: number; constraintDampingRatio?: number };
  export type StepJointDef = JointBase & (
    | { kind: "revolute"; enableSpring?: boolean; hertz?: number; dampingRatio?: number; targetAngle?: number; enableLimit?: boolean; lowerAngle?: number; upperAngle?: number; enableMotor?: boolean; maxMotorTorque?: number; motorSpeed?: number }
-@@ -184,7 +184,7 @@
+@@ -82,6 +82,7 @@
+   shapeB: number;
+   touching: boolean;
+   color: number;
++  overflowIndex?: number;
+   points: { featureId: number; normalImpulse: number }[];
+   frictionImpulse: Vec3;
+   twistImpulse: number;
+@@ -147,6 +148,7 @@
+   shapeB: number;
+   touching: boolean;
+   color: number;
++  overflowIndex?: number;
+   cache: number[];
+   /** With the contact's mixed materials, which upstream refreshes with every manifold. */
+   manifold?: { normal: Vec3; points: StepManifoldPoint[]; frictionImpulse: Vec3; twistImpulse: number; rollingImpulse: Vec3; friction: number; restitution: number; rollingResistance: number };
+@@ -184,7 +186,7 @@
  const vec = (values: readonly number[]) => values.map(f).join(" ");
  const IDENTITY: Frame = { p: [0, 0, 0], q: [0, 0, 0, 1] };
  const BODY_TYPES = { static: 0, kinematic: 1, dynamic: 2 } as const;
@@ -91,7 +167,7 @@
  const JOINT_KINDS = { revolute: 0, spherical: 1, prismatic: 2, filter: 3 } as const;
  
  export function encodeScene(scene: StepScene): string {
-@@ -195,9 +195,11 @@
+@@ -195,9 +197,11 @@
    ];
    for (const b of scene.bodies) lines.push(`body ${BODY_TYPES[b.type]} ${vec(b.position)} ${vec(b.rotation)} ${opt(b.linearDamping)} ${opt(b.angularDamping)} ${opt(b.gravityScale)} ${optBool(b.allowFastRotation)} ${b.massData ? `1 ${f(b.massData.mass)} ${vec(b.massData.center)} ${vec(b.massData.inertia)}` : "0"}`);
    for (const s of scene.shapes) {
@@ -105,3 +181,42 @@
    }
    for (const j of scene.joints) {
      const a = j.localFrameA ?? IDENTITY, b = j.localFrameB ?? IDENTITY;
+@@ -227,7 +231,9 @@
+     const points = c.points.map((p) => `${p.featureId >>> 0} ${f(p.normalImpulse)}`).join(" ");
+     if (c.cache.length !== CACHE_WORDS) throw new Error(`contact ${c.id} cache carries ${c.cache.length} words, not ${CACHE_WORDS}`);
+     const cache = c.cache.map((word) => (word >>> 0).toString(16).padStart(8, "0")).join(" ");
+-    lines.push(`${c.id} ${c.shapeA} ${c.shapeB} ${c.touching ? 1 : 0} ${c.color} ${c.points.length} ${points} ${vec(c.frictionImpulse)} ${f(c.twistImpulse)} ${vec(c.rollingImpulse)} ${cache}`.replace(/ +/g, " "));
++    // Preserve the old token for ordinary colors and unranked legacy inputs.
++    const color = c.overflowIndex === undefined ? c.color : OVERFLOW_COLOR + 1 + c.overflowIndex;
++    lines.push(`${c.id} ${c.shapeA} ${c.shapeB} ${c.touching ? 1 : 0} ${color} ${c.points.length} ${points} ${vec(c.frictionImpulse)} ${f(c.twistImpulse)} ${vec(c.rollingImpulse)} ${cache}`.replace(/ +/g, " "));
+   }
+   const flip = state.flip ?? [];
+   lines.push(`flip ${flip.length} ${flip.map((e) => `${e.entity} ${e.id} ${f(e.window ?? 0)}`).join(" ")}`.trimEnd());
+@@ -268,7 +274,9 @@
+     } else if (tag === "fat") result.fatAabbs.push({ lower: v3(), upper: v3() });
+     else if (tag === "pool") { const next = int(); const count = int(); result.pool = { next, free: words.slice(2, 2 + count).map(Number) }; }
+     else if (tag === "contact") {
+-      const id = int(), shapeA = int(), shapeB = int(), touching = int() === 1, color = int();
++      const id = int(), shapeA = int(), shapeB = int(), touching = int() === 1, wireColor = int();
++      const overflowIndex = wireColor > OVERFLOW_COLOR ? wireColor - OVERFLOW_COLOR - 1 : undefined;
++      const color = overflowIndex === undefined ? wireColor : OVERFLOW_COLOR;
+       const cache = Array.from({ length: CACHE_WORDS }, () => Number.parseInt(words[i++], 16));
+       const manifoldCount = int();
+       if (manifoldCount > 1) throw new Error("the step lane carries convex contacts, one manifold each");
+@@ -278,7 +286,7 @@
+         const points = Array.from({ length: int() }, () => ({ featureId: Number(words[i++]), anchorA: v3(), anchorB: v3(), separation: num(), normalImpulse: num(), totalNormalImpulse: num() }));
+         manifold = { normal, points, frictionImpulse: v3(), twistImpulse: num(), rollingImpulse: v3(), friction: num(), restitution: num(), rollingResistance: num() };
+       }
+-      result.contacts.push({ id, shapeA, shapeB, touching, color, cache, manifold });
++      result.contacts.push({ id, shapeA, shapeB, touching, color, ...(overflowIndex === undefined ? {} : { overflowIndex }), cache, manifold });
+     } else throw new Error(`unexpected step oracle line: ${line}`);
+   }
+   // Upstream visits a color's constraints in an order a rebuilt world need not share.
+@@ -304,6 +312,7 @@
+       shapeB: c.shapeB,
+       touching: c.touching,
+       color: c.color,
++      ...(c.overflowIndex === undefined ? {} : { overflowIndex: c.overflowIndex }),
+       points: c.manifold?.points.map((p) => ({ featureId: p.featureId, normalImpulse: p.normalImpulse })) ?? [],
+       frictionImpulse: c.manifold?.frictionImpulse ?? [0, 0, 0],
+       twistImpulse: c.manifold?.twistImpulse ?? 0,
