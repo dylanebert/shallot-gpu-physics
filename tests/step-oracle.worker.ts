@@ -33,6 +33,13 @@ self.onmessage = async (event: MessageEvent) => {
                     ...(cache ? { cache: `${cache}/spreads` } : {}),
                 }).then((opened) => {
                     opened.independentRuns = runs.wrap(opened, scene);
+                    const spreadOf = opened.stepWithSpread.bind(opened);
+                    opened.stepWithSpread = async (state, k) => {
+                        const spread = await spreadOf(state, k);
+                        // Every candidate scored against this spread uses the same all-runs bounds.
+                        let all: ReturnType<typeof spread.all> | undefined;
+                        return { ...spread, all: () => (all ??= spread.all()) };
+                    };
                     return opened;
                 })),
             );
