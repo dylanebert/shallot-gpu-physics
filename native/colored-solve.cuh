@@ -6,7 +6,7 @@ __device__ V wideInvRotateNormal(Q q, V n) {
 }
 
 // Instantiated with compile-time defaults or with launch-local step settings.
-template <bool overflow>
+template <bool overflow, bool captureSeparation = false>
 __device__ void solveContact(Body *bodies, Contact &c, bool useBias STEP_PARAMS) {
     if (!c.ids.w)
         return;
@@ -35,6 +35,8 @@ __device__ void solveContact(Body *bodies, Contact &c, bool useBias STEP_PARAMS)
             const float anchorSeparation = __fsub_rn(gjkDot(normalB, rb), gjkDot(normalA, ra));
             s = __fadd_rn(__fadd_rn(normalSeparation, anchorSeparation), cp.ra.w);
         }
+        if constexpr (captureSeparation)
+            cp.stored.w = s;
         float bias = 0, ms = 1, isc = 0;
         if (s > 0)
             bias = s / STEP_INTERVAL;
@@ -138,7 +140,7 @@ __global__ void colored(Scene s STEP_PARAMS) {
             else if constexpr (mode == Warm)
                 warmContact(s.bodies, c);
             else
-                solveContact<false>(s.bodies, c, mode == Solve STEP_ARGS);
+                solveContact<false, captureLimitMargins>(s.bodies, c, mode == Solve STEP_ARGS);
         }
         __syncthreads();
     }

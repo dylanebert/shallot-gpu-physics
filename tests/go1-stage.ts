@@ -1,14 +1,21 @@
 import { expect } from "bun:test";
 import { SOLVER_STAGES, type SolverStage } from "box3d-oracle/bin/step.ts";
-import { SHAPE_FLOATS, SHAPE_KIND } from "../src/contacts";
+import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "../src/contacts";
 import { go1Joints, go1Model, go1Rows, go1Torques } from "../src/go1";
 import { conjugate, qmul, rotate, twistAngle } from "../src/humanoid";
 import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
 import { GO1_BACKENDS } from "./go1-backend";
 import { GO1_STEPS, go1Target } from "./go1-schedule";
+import { SwitchReport } from "./speculative-switches";
 import { registerStageReplay } from "./stage-replay";
-
-import { BOX3D_SHA, go1Scene, openStepOracle, portResult, portState } from "./step-oracle";
+import {
+    BOX3D_SHA,
+    go1Scene,
+    openStepOracle,
+    portFeatureId,
+    portResult,
+    portState,
+} from "./step-oracle";
 
 const model = go1Model();
 const rows = go1Rows();
@@ -54,6 +61,7 @@ export function registerGo1Stages(count: number) {
                 }[] = [];
                 const shapeIds = new Uint32Array(rows.shapes.buffer);
                 const steps = GO1_STEPS;
+                const switchReport = new SwitchReport();
                 for (let step = 0; step < steps; step++) {
                     const targets = Float32Array.from({ length: count * 12 }, (_, i) =>
                         go1Target(step, i % 12),
@@ -81,6 +89,7 @@ export function registerGo1Stages(count: number) {
                     );
                     for (const [i, t] of torques.entries())
                         expect(distance(dynamic[i].torque!, t)).toBeLessThan(1e-3);
+                    const switches = switchReport.step(oracle, state);
                     for (const stop of stops) {
                         const stage = `${stop.substep}/${stop.stage}`;
                         batch.restore();
@@ -89,9 +98,50 @@ export function registerGo1Stages(count: number) {
                             oracle.step({ ...state, stop }),
                             batch.shared(step, stage),
                         ]);
-                        const result = reference.stage!;
                         const f = new Float32Array(r.bodies.buffer);
                         const jointFloats = new Float32Array(r.joints.buffer);
+                        if (stop.stage === "solve") {
+                            const words = r.contacts;
+                            const floats = new Float32Array(
+                                words.buffer,
+                                words.byteOffset,
+                                words.length,
+                            );
+                            const margins = new Map<string, number>();
+                            for (let o = 0; o < rows.contacts.length; o += CONTACT_FLOATS) {
+                                if (!(words[o + 6] & 2) || words[o + 2] === 23) continue;
+                                for (let p = 0; p < words[o + 3]; p++) {
+                                    const offset = o + 52 + 16 * p;
+                                    const feature = portFeatureId(
+                                        rows,
+                                        words[o + 4],
+                                        words[o + 5],
+                                        floats[offset + 13],
+                                    );
+                                    margins.set(`${words[o + 7]}:${feature}`, floats[offset + 15]);
+                                }
+                            }
+                            for (const d of reference.decisions) {
+                                if (d.stage !== 1 || d.substep !== stop.substep + 1) continue;
+                                const margin =
+                                    d.kind === "separation"
+                                        ? margins.get(`${d.id}:${d.point}`)
+                                        : d.kind === "revolute-lower"
+                                          ? jointFloats[d.id * JOINT_FLOATS + 74]
+                                          : d.kind === "revolute-upper"
+                                            ? jointFloats[d.id * JOINT_FLOATS + 75]
+                                            : undefined;
+                                if (margin === undefined) {
+                                    if (d.kind === "separation")
+                                        throw new Error(
+                                            `${step}/${stage}: missing separation operand for contact ${d.id} point ${d.point}`,
+                                        );
+                                    continue;
+                                }
+                                await switches.check(reference, d, margin, `${step}/${stage}`);
+                            }
+                        }
+                        const result = (await switches.reference(reference, stop)).stage!;
                         for (const [i, expected] of result.joints.entries()) {
                             const actual = revoluteImpulses.map(
                                 (lane) => jointFloats[i * JOINT_FLOATS + lane],
@@ -154,9 +204,10 @@ export function registerGo1Stages(count: number) {
                             c.manifold?.points.map((p) => p.featureId) ?? [],
                         ]);
                     expect(contacts(port)).toEqual(contacts(previous));
-                    if (step === 184) {
-                        const overflow = port.contacts.find((c) => c.id === 139);
-                        expect(overflow?.color).toBe(23);
+                    if (step === 189) {
+                        expect(
+                            port.contacts.filter((c) => c.color === 23).map((c) => c.id),
+                        ).toEqual([198, 203]);
                     }
                     if (step === 0) {
                         // The 50 m hull's first shallow contact has a native float32
@@ -177,8 +228,9 @@ export function registerGo1Stages(count: number) {
                         if (j.impulses[7] > 0) gpuLows.add(i);
                         if (j.impulses[8] > 0) gpuHighs.add(i);
                     }
+                    const poseReference = await switches.reference(previous);
                     for (const [i, b] of port.bodies.entries()) {
-                        const ref = previous.bodies[i];
+                        const ref = poseReference.bodies[i];
                         const sign =
                             b.rotation.reduce((s, x, k) => s + x * ref.rotation[k], 0) < 0 ? -1 : 1;
                         const position = distance(b.center, ref.center);
@@ -235,6 +287,7 @@ export function registerGo1Stages(count: number) {
                             stageCrossings.map(({ step, stage }) => `${step}/${stage}`),
                         ).size,
                         stageCrossings,
+                        ...switchReport,
                         maxPosition,
                         maxRotation,
                         lowestUp,

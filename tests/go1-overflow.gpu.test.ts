@@ -19,7 +19,7 @@ test.skipIf(!cudaAvailable())(
         const oracle = await openStepOracle(BOX3D_SHA, go1Scene(), undefined, { lanes: 0 });
         try {
             let previous = oracle.initial;
-            for (let step = 0; step <= 188; step++) {
+            for (let step = 0; step <= 171; step++) {
                 // A small, fixed target offset makes two contacts survive a swap-removal.
                 batch.setTargets(
                     Float32Array.from(
@@ -31,15 +31,15 @@ test.skipIf(!cudaAvailable())(
                 );
                 batch.applyTargets();
                 const input =
-                    step >= 180 ? portState(rows, batch.rows(), 0, 0, previous) : undefined;
+                    step >= 160 ? portState(rows, batch.rows(), 0, 0, previous) : undefined;
                 batch.step();
                 if (!input) continue;
                 previous = await oracle.step(input);
                 const port = portResult(rows, batch.rows(), 0).result;
-                if (step === 181) expect(order(port)).toEqual([168, 182, 186, 201]);
-                if (step === 182) expect(order(port)).toEqual([201, 186, 196, 204]);
-                if (step === 184) expect(order(port)).toEqual([201, 196]);
-                if (step === 188) expect(order(port)).toEqual([]);
+                if (step === 161) expect(order(port)).toEqual([3, 60, 137, 141]);
+                if (step === 162) expect(order(port)).toEqual([141, 60, 137]);
+                if (step === 163) expect(order(port)).toEqual([141, 60]);
+                if (step === 171) expect(order(port)).toEqual([]);
                 expect(order(previous), `frame ${step}`).toEqual(order(port));
                 // Replay the output-to-input path, too: it must retain the oracle's local indices.
                 expect(

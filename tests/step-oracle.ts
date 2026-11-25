@@ -311,7 +311,7 @@ function convexCache(scene: SceneRows, words: Uint32Array, floats: Float32Array,
         endpoint(2) | (endpoint(3) << 8),
     ];
 }
-function portFeatureId(scene: SceneRows, shapeA: number, shapeB: number, feature: number) {
+export function portFeatureId(scene: SceneRows, shapeA: number, shapeB: number, feature: number) {
     const shapes = new Uint32Array(
         scene.shapes.buffer,
         scene.shapes.byteOffset,

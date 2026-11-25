@@ -1,12 +1,5 @@
 import { expect } from "bun:test";
-import {
-    type Decision,
-    SOLVER_STAGES,
-    type SolverStage,
-    type StepOracle,
-    type StepScene,
-    type StepState,
-} from "box3d-oracle/bin/step.ts";
+import { SOLVER_STAGES, type SolverStage, type StepScene } from "box3d-oracle/bin/step.ts";
 import {
     ANT_FRICTION,
     ANT_GROUND_HALF_EXTENT,
@@ -18,6 +11,7 @@ import {
 import { CudaAntBatch, cudaAvailable } from "../src/cuda";
 import { rotate } from "../src/humanoid-rows";
 import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
+import { SwitchReport } from "./speculative-switches";
 import { registerStageReplay } from "./stage-replay";
 import { BOX3D_SHA, openStepOracle, portResult, portState } from "./step-oracle";
 
@@ -27,39 +21,6 @@ const stopsAt = (substeps: number[]) =>
     substeps.flatMap((substep) =>
         (Object.keys(SOLVER_STAGES) as SolverStage[]).map((stage) => ({ substep, stage })),
     );
-
-async function nudgedDecisions(oracle: StepOracle, state: StepState): Promise<Decision[][]> {
-    const float = new Float32Array(1);
-    const bits = new Uint32Array(float.buffer);
-    let seed = 1;
-    const nudge = (value: number) => {
-        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-        if (value === 0) return value;
-        float[0] = value;
-        bits[0] += (seed >>> 31 ? 1 : -1) * (value > 0 ? 1 : -1);
-        return float[0];
-    };
-    const replays = [];
-    for (let i = 0; i < 128; i++) {
-        const input = structuredClone(state);
-        for (const body of input.bodies.slice(1))
-            for (const key of [
-                "origin",
-                "center",
-                "rotation",
-                "linearVelocity",
-                "angularVelocity",
-                "force",
-                "torque",
-            ] as const) {
-                const vector = body[key];
-                if (vector) for (let j = 0; j < vector.length; j++) vector[j] = nudge(vector[j]);
-            }
-        input.joints = input.joints.map((joint) => joint.map(nudge));
-        replays.push((await oracle.step(input)).decisions);
-    }
-    return replays;
-}
 
 function sceneAt(scale: number): StepScene {
     const { bodies, joints, radius, units } = antModel(scale);
@@ -169,11 +130,7 @@ export function registerAntStages(count: number, prefix?: number) {
                     // 0.585x, 4096: 289/15/relax, joint 4 lower, 2.493e-5 vs 0 (53/128).
                     // Flip rates are from one-ULP oracle replays; the impulse guard still applies.
                     let activationMismatches = 0;
-                    const branchMismatches = { illConditioned: 0, near: 0, nudged: 0 };
-                    let firstBranchMismatch: string | undefined;
-                    let largestBranchMismatch:
-                        | { marginOverBound: number; detail: string }
-                        | undefined;
+                    const switchReport = new SwitchReport();
                     type ActivationMismatch = {
                         stop: string;
                         joint: number;
@@ -217,7 +174,7 @@ export function registerAntStages(count: number, prefix?: number) {
                             expect(distance(state.bodies[i].torque!, torques[i])).toBeLessThan(
                                 1e-3,
                             );
-                        let replays: Decision[][] | undefined;
+                        const switches = switchReport.step(oracle, state);
                         for (const stop of stops) {
                             batch.restore();
                             batch.step(stop);
@@ -242,52 +199,12 @@ export function registerAntStages(count: number, prefix?: number) {
                                     seen.add(key);
                                     // CUDA's solve-stop snapshot contains the actual branch operands.
                                     const cuda = jf[d.id * JOINT_FLOATS + 74 + side];
-                                    const margin = d.quantity - d.threshold;
-                                    if (!Number.isFinite(cuda))
-                                        throw new Error("Nonfinite CUDA limit margin");
-                                    if (cuda > 0 === margin > 0) continue;
-                                    const mismatch = `${step}/${stop.substep}/solve: joint ${d.id} ${d.kind}, CUDA c ${cuda}, oracle margin ${margin}, bound ${d.bound}`;
-                                    // The local bound does not include spread accumulated in
-                                    // earlier substeps. Require evidence for this occurrence.
-                                    const flagged = (flag: (typeof result.near)[number]) =>
-                                        flag.kind === d.kind &&
-                                        flag.id === d.id &&
-                                        flag.quantity === d.quantity &&
-                                        flag.bound === d.bound;
-                                    let evidence: keyof typeof branchMismatches;
-                                    if (result.illConditioned.some(flagged))
-                                        evidence = "illConditioned";
-                                    else if (result.near.some(flagged)) evidence = "near";
-                                    else {
-                                        replays ??= await nudgedDecisions(oracle, state);
-                                        if (
-                                            !replays.some((decisions) =>
-                                                decisions.some(
-                                                    (other) =>
-                                                        other.kind === d.kind &&
-                                                        other.id === d.id &&
-                                                        other.substep === d.substep &&
-                                                        other.stage === d.stage &&
-                                                        other.point === d.point &&
-                                                        other.quantity > other.threshold ===
-                                                            cuda > 0,
-                                                ),
-                                            )
-                                        )
-                                            throw new Error(
-                                                `${mismatch}; no one-ULP replay took CUDA's side`,
-                                            );
-                                        evidence = "nudged";
-                                    }
-                                    branchMismatches[evidence]++;
-                                    const detail = `${mismatch} (${evidence})`;
-                                    firstBranchMismatch ??= detail;
-                                    const marginOverBound = Math.abs(margin) / d.bound;
-                                    if (
-                                        !largestBranchMismatch ||
-                                        marginOverBound > largestBranchMismatch.marginOverBound
-                                    )
-                                        largestBranchMismatch = { marginOverBound, detail };
+                                    await switches.check(
+                                        result,
+                                        d,
+                                        cuda,
+                                        `${step}/${stop.substep}/solve`,
+                                    );
                                 }
                                 expect(seen.size).toBe(2 * rows.jointCount);
                             }
@@ -434,9 +351,7 @@ export function registerAntStages(count: number, prefix?: number) {
                         activationMismatches,
                         firstActivationMismatch,
                         largestActivationMismatch,
-                        branchMismatches,
-                        firstBranchMismatch,
-                        largestBranchMismatch,
+                        ...switchReport,
                         up,
                         feet: [...feet],
                         low: [...low],
