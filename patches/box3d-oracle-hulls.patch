@@ -1,37 +1,16 @@
 --- a/adapter/step.c
 +++ b/adapter/step.c
-@@ -44,6 +44,7 @@
- 	b3Capsule capsules[MAX_ITEMS];
- 	b3Sphere spheres[MAX_ITEMS];
- 	b3BoxHull boxes[MAX_ITEMS];
+@@ -46,0 +47 @@ typedef struct Scene
 +	b3HullData* hulls[MAX_ITEMS];
- 	int jointKind[MAX_ITEMS];
- 	b3RevoluteJointDef revolute[MAX_ITEMS];
- 	b3SphericalJointDef spherical[MAX_ITEMS];
-@@ -54,7 +55,7 @@
- } Scene;
- 
- enum { JOINT_REVOLUTE, JOINT_SPHERICAL, JOINT_PRISMATIC, JOINT_FILTER };
+@@ -57 +58 @@ enum { JOINT_REVOLUTE, JOINT_SPHERICAL, JOINT_PRISMATIC, JOINT_FILTER };
 -enum { SHAPE_CAPSULE, SHAPE_SPHERE, SHAPE_BOX, SHAPE_OFFSET_BOX };
 +enum { SHAPE_CAPSULE, SHAPE_SPHERE, SHAPE_BOX, SHAPE_OFFSET_BOX, SHAPE_HULL, SHAPE_TRANSFORMED_BOX };
- 
- static Scene scene;
- static FILE* out;
-@@ -200,7 +201,9 @@
- 
- // shape body kind geometry... density friction restitution rollingResistance groupIndex categoryBits maskBits
- //   userMaterialId
+@@ -203 +204,3 @@ static void readBody(int i)
 -//   capsule: c1(3) c2(3) radius; sphere: center(3) radius; box: halfExtents(3); offset box: halfExtents(3) center(3)
 +//   capsule: c1(3) c2(3) radius; sphere: center(3) radius; box: halfExtents(3);
 +//   offset box: halfExtents(3) center(3); hull: count points(3*count);
 +//   transformed box: halfExtents(3) center(3) quaternion(4)
- static void readShape(int i)
- {
- 	expect("shape");
-@@ -225,6 +228,25 @@
- 			scene.boxes[i] = scene.shapeKind[i] == SHAPE_BOX ? b3MakeBoxHull(h.x, h.y, h.z) : b3MakeOffsetBoxHull(h.x, h.y, h.z, readVec3());
- 			break;
- 		}
+@@ -227,0 +231,19 @@ static void readShape(int i)
 +		case SHAPE_TRANSFORMED_BOX:
 +		{
 +			b3Vec3 h = readVec3();
@@ -51,77 +30,46 @@
 +			if (!scene.hulls[i]) fail("invalid hull points");
 +			break;
 +		}
- 		default: fail("unknown shape kind");
- 	}
- 	b3ShapeDef* d = &scene.shapeDefs[i];
-@@ -419,12 +441,16 @@
- }
- 
- // Contact push's s = (dot(n, dpB - dpA) + (dot(nB, rB) - dot(nA, rA))) + baseSeparation, nX = b3InvRotateVector(dqX, n).
+@@ -421,0 +444,5 @@ static V rotateError(b3Quat q, b3Vec3 v)
 +static int stopSubstep = -1, stopType, stopColor;
++static int forcedRelaxContact = -1, forcedRelaxSubstep;
++static unsigned forcedRelaxFeature;
++static float forcedRelaxMargin;
 +
- static void separationDecision(b3Contact* const* contacts, int width, const void* s, void* separated, const void* normal,
- 							   const void* dpA, const void* dpB, const void* dqA, const void* dqB, const void* rA,
- 							   const void* rB, const void* normalA, const void* normalB, const void* normalSeparation,
- 							   const void* baseSeparation, const void* normalMass, int pointIndex)
- {
+@@ -427 +454,3 @@ static void separationDecision(b3Contact* const* contacts, int width, const void
 -	occurrenceStage = 1;
 +	// Relax observations are opt-in, so the whole-step stochastic inventory is unchanged.
-+	if (separated == NULL && (stopSubstep < 0 || stopType != 7)) return;
++	if (separated == NULL && forcedRelaxContact < 0 && (stopSubstep < 0 || stopType != 7)) return;
 +	occurrenceStage = separated == NULL ? 2 : 1;
- 	const float* M = normalMass;
- 	const float* S = s;
- 	float* mask = separated;
-@@ -447,7 +473,7 @@
- 		double bound = errNormal + errA + errB + gam(3) * (fabs(NS[lane]) + dA + dB + fabs(BS[lane]));
- 		int id = contacts[lane]->contactId;
- 		occurrencePoint = contacts[lane]->manifolds[0].points[pointIndex].featureId;
+@@ -429 +458 @@ static void separationDecision(b3Contact* const* contacts, int width, const void
+-	const float* S = s;
++	float* S = (float*)s;
+@@ -450 +479,6 @@ static void separationDecision(b3Contact* const* contacts, int width, const void
 -		if (decide(KIND_SEPARATION, id, S[lane], 0.0, bound, windowOf(flipContacts, flipContactWindows, flipContactCount, id)))
++		if (mask == NULL && forcedRelaxContact >= 0)
++		{
++			if (id != forcedRelaxContact || substep != forcedRelaxSubstep || occurrencePoint != forcedRelaxFeature) continue;
++			S[lane] = forcedRelaxMargin;
++		}
 +		if (decide(KIND_SEPARATION, id, S[lane], 0.0, bound, windowOf(flipContacts, flipContactWindows, flipContactCount, id)) && mask != NULL)
- 			mask[lane] = mask[lane] != 0.0f ? 0.0f : 1.0f;
- 	}
- }
-@@ -598,7 +624,7 @@
- 		const b3ShapeDef* d = &scene.shapeDefs[i];
- 		if (scene.shapeKind[i] == SHAPE_CAPSULE) b3CreateCapsuleShape(body, d, &scene.capsules[i]);
- 		else if (scene.shapeKind[i] == SHAPE_SPHERE) b3CreateSphereShape(body, d, &scene.spheres[i]);
+@@ -601 +635 @@ static b3WorldId buildWorld(void)
 -		else b3CreateHullShape(body, d, &scene.boxes[i].base);
 +		else b3CreateHullShape(body, d, scene.hulls[i] ? scene.hulls[i] : &scene.boxes[i].base);
- 	}
- 	for (int i = 0; i < scene.bodyCount; ++i)
- 		if (scene.explicitMass[i]) b3Body_SetMassData(bodyIds[i], scene.massData[i]);
-@@ -734,7 +760,9 @@
- 		b3Contact* contact = world->contacts.data + i;
- 		if (contact->contactId != i) continue;
- 		int touching = (contact->flags & b3_contactTouchingFlag) != 0;
+@@ -737 +771,3 @@ static void writeResult(b3World* world)
 -		fprintf(out, "contact %d %d %d %d %d", i, contact->shapeIdA, contact->shapeIdB, touching, contact->colorIndex);
 +		int color = contact->colorIndex;
 +		if (color == B3_OVERFLOW_INDEX) color += 1 + contact->localIndex;
 +		fprintf(out, "contact %d %d %d %d %d", i, contact->shapeIdA, contact->shapeIdB, touching, color);
- 		putCache(&contact->convexContact.cache);
- 		fprintf(out, " %d", contact->manifoldCount);
- 		for (int m = 0; m < contact->manifoldCount; ++m)
-@@ -801,7 +829,7 @@
- // A stage hook to localize a red within a step: after stage `stopType` of color `stopColor` (-1 for
- // any) in substep `stopSubstep`, every body's velocities and substep deltas and every joint's
- // impulses are kept, and emitted with the step's result.
+@@ -804 +840 @@ static void addToColor(b3World* world, b3Contact* contact, int wanted)
 -static int stopSubstep = -1, stopType, stopColor;
 +
- static b3World* stageWorld;
- static char* stageLines;
- static size_t stageLength;
-@@ -983,10 +1011,20 @@
- 	expect("contacts");
- 	int contactCount = readInt();
- 	if (contactCount + freeCount != nextIndex) fail("live and free contact ids do not cover the pool");
+@@ -986 +1022,4 @@ static void loadAndStep(void)
 -	int previous = -1;
 +	int previous = -1, rankedCount = 0;
 +	b3ContactSpec ranked[MAX_ITEMS];
 +	bool rankedSlot[MAX_ITEMS] = {0};
 +	b3GraphColor* overflow = world->constraintGraph.colors + B3_OVERFLOW_INDEX;
- 	for (int k = 0; k < contactCount; ++k)
- 	{
- 		int id = readInt(), shapeA = readInt(), shapeB = readInt(), touching = readInt(), color = readInt(), pointCount = readInt();
+@@ -989,0 +1029,7 @@ static void loadAndStep(void)
 +		int overflowIndex = B3_NULL_INDEX;
 +		if (color > B3_OVERFLOW_INDEX)
 +		{
@@ -129,21 +77,14 @@
 +			if (!touching || overflowIndex >= MAX_ITEMS || rankedSlot[overflowIndex]) fail("invalid overflow contact index");
 +			color = B3_OVERFLOW_INDEX;
 +		}
- 		if (id <= previous || id >= nextIndex) fail("contact ids must ascend within the pool");
- 		if (shapeA < 0 || shapeA >= scene.shapeCount || shapeB < 0 || shapeB >= scene.shapeCount) fail("contact shape out of range");
- 		if ((touching != 0) != (pointCount > 0) || pointCount > B3_MAX_MANIFOLD_POINTS) fail("a contact touches exactly when it has points");
-@@ -1032,8 +1070,26 @@
- 		b3LinkContact(world, contact);
- 		int nonTouchingIndex = contact->localIndex;
- 		addToColor(world, contact, color);
+@@ -1034,0 +1081,6 @@ static void loadAndStep(void)
 +		if (overflowIndex != B3_NULL_INDEX)
 +		{
 +			ranked[overflowIndex] = overflow->contacts.data[contact->localIndex];
 +			rankedSlot[overflowIndex] = true;
 +			++rankedCount;
 +		}
- 		b3OracleRemoveNonTouchingContact(world, b3_awakeSet, nonTouchingIndex);
- 	}
+@@ -1036,0 +1089,12 @@ static void loadAndStep(void)
 +	// IDs must load in ascending order, but Box3D solves the overflow array in
 +	// local-index order (append on insertion, swap-remove on deletion).
 +	if (rankedCount != 0)
@@ -156,23 +97,70 @@
 +			b3Array_Get(world->contacts, ranked[i].contactId)->localIndex = i;
 +		}
 +	}
- 	while (world->contacts.count < nextIndex) b3Array_Push(world->contacts, emptySlot());
- 	world->contactIdPool.nextIndex = nextIndex;
- 	for (int k = 0; k < freeCount; ++k)
-@@ -1310,5 +1366,7 @@
- 		else if (strcmp(token, "sqrtf") == 0) sqrtfCommand();
- 		else fail("seeded, step, rollout, segment, decide or sqrtf expected");
- 	}
+@@ -1048,0 +1113 @@ static void loadAndStep(void)
++	forcedRelaxContact = -1;
+@@ -1051,0 +1117,8 @@ static void loadAndStep(void)
++		if (strcmp(token, "relax-separation") == 0)
++		{
++			forcedRelaxContact = readInt();
++			forcedRelaxSubstep = readInt();
++			forcedRelaxFeature = (unsigned)readInt();
++			forcedRelaxMargin = readFloat();
++			continue;
++		}
+@@ -1107,0 +1181 @@ static void loadAndStep(void)
++	forcedRelaxContact = -1;
+@@ -1312,0 +1387,2 @@ int main(int argc, char** argv)
 +	for (int i = 0; i < scene.shapeCount; ++i)
 +		if (scene.hulls[i]) b3DestroyHull(scene.hulls[i]);
- 	return 0;
- }
+--- a/bin/step.ts
++++ b/bin/step.ts
+@@ -52 +52 @@ export type StepShapeDef = {
+-} & ({ kind: "capsule"; center1: Vec3; center2: Vec3; radius: number } | { kind: "sphere"; center: Vec3; radius: number } | { kind: "box"; halfExtents: Vec3; center?: Vec3 });
++} & ({ kind: "capsule"; center1: Vec3; center2: Vec3; radius: number } | { kind: "sphere"; center: Vec3; radius: number } | { kind: "box"; halfExtents: Vec3; center?: Vec3; rotation?: Quat } | { kind: "hull"; points: Vec3[] });
+@@ -84,0 +85 @@ export interface StepContactState {
++  overflowIndex?: number;
+@@ -102,0 +104,2 @@ export interface StepState {
++  /** Replay one relax separation with the captured port operand. */
++  forceRelaxSeparation?: { id: number; substep: number; point: number; margin: number };
+@@ -149,0 +153 @@ export interface StepResultContact {
++  overflowIndex?: number;
+@@ -187 +191 @@ const BODY_TYPES = { static: 0, kinematic: 1, dynamic: 2 } as const;
+-const SHAPE_KINDS = { capsule: 0, sphere: 1, box: 2 } as const;
++const SHAPE_KINDS = { capsule: 0, sphere: 1, box: 2, hull: 4 } as const;
+@@ -198 +202 @@ export function encodeScene(scene: StepScene): string {
+-    const geometry = s.kind === "capsule" ? `${vec(s.center1)} ${vec(s.center2)} ${f(s.radius)}` : s.kind === "sphere" ? `${vec(s.center)} ${f(s.radius)}` : vec(s.halfExtents);
++    const geometry = s.kind === "capsule" ? `${vec(s.center1)} ${vec(s.center2)} ${f(s.radius)}` : s.kind === "sphere" ? `${vec(s.center)} ${f(s.radius)}` : s.kind === "hull" ? `${s.points.length} ${s.points.map(vec).join(" ")}` : vec(s.halfExtents);
+@@ -200 +204,3 @@ export function encodeScene(scene: StepScene): string {
+-    lines.push(`shape ${s.body} ${offset ? 3 : SHAPE_KINDS[s.kind]} ${geometry}${offset ? ` ${vec(offset)}` : ""} ${opt(s.density)} ${opt(s.friction)} ${opt(s.restitution)} ${opt(s.rollingResistance)} ${optInt(s.groupIndex)} ${optU64(s.categoryBits)} ${optU64(s.maskBits)} ${optU64(s.userMaterialId)}`);
++    const rotation = s.kind === "box" && s.rotation;
++    const placement = rotation ? ` ${vec(offset || IDENTITY.p)} ${vec(rotation)}` : offset ? ` ${vec(offset)}` : "";
++    lines.push(`shape ${s.body} ${rotation ? 5 : offset ? 3 : SHAPE_KINDS[s.kind]} ${geometry}${placement} ${opt(s.density)} ${opt(s.friction)} ${opt(s.restitution)} ${opt(s.rollingResistance)} ${optInt(s.groupIndex)} ${optU64(s.categoryBits)} ${optU64(s.maskBits)} ${optU64(s.userMaterialId)}`);
+@@ -230 +236,3 @@ export function encodeState(scene: StepScene, state: StepState): string {
+-    lines.push(`${c.id} ${c.shapeA} ${c.shapeB} ${c.touching ? 1 : 0} ${c.color} ${c.points.length} ${points} ${vec(c.frictionImpulse)} ${f(c.twistImpulse)} ${vec(c.rollingImpulse)} ${cache}`.replace(/ +/g, " "));
++    // Preserve the old token for ordinary colors and unranked legacy inputs.
++    const color = c.overflowIndex === undefined ? c.color : OVERFLOW_COLOR + 1 + c.overflowIndex;
++    lines.push(`${c.id} ${c.shapeA} ${c.shapeB} ${c.touching ? 1 : 0} ${color} ${c.points.length} ${points} ${vec(c.frictionImpulse)} ${f(c.twistImpulse)} ${vec(c.rollingImpulse)} ${cache}`.replace(/ +/g, " "));
+@@ -232,2 +240,4 @@ export function encodeState(scene: StepScene, state: StepState): string {
+-  const flip = state.flip ?? [];
+-  lines.push(`flip ${flip.length} ${flip.map((e) => `${e.entity} ${e.id} ${f(e.window ?? 0)}`).join(" ")}`.trimEnd());
++  const flip = (state.flip ?? []).map((e) => `${e.entity} ${e.id} ${f(e.window ?? 0)}`);
++  const forced = state.forceRelaxSeparation;
++  if (forced) flip.push(`relax-separation ${forced.id} ${forced.substep} ${forced.point} ${f(forced.margin)}`);
++  lines.push(`flip ${flip.length} ${flip.join(" ")}`.trimEnd());
+@@ -271 +281,3 @@ export function decodeResult(lines: string[]): StepResult {
+-      const id = int(), shapeA = int(), shapeB = int(), touching = int() === 1, color = int();
++      const id = int(), shapeA = int(), shapeB = int(), touching = int() === 1, wireColor = int();
++      const overflowIndex = wireColor > OVERFLOW_COLOR ? wireColor - OVERFLOW_COLOR - 1 : undefined;
++      const color = overflowIndex === undefined ? wireColor : OVERFLOW_COLOR;
+@@ -281 +293 @@ export function decodeResult(lines: string[]): StepResult {
+-      result.contacts.push({ id, shapeA, shapeB, touching, color, cache, manifold });
++      result.contacts.push({ id, shapeA, shapeB, touching, color, ...(overflowIndex === undefined ? {} : { overflowIndex }), cache, manifold });
+@@ -306,0 +319 @@ export function nextState(result: StepResult, applied: { force?: Vec3; torque?:
++      ...(c.overflowIndex === undefined ? {} : { overflowIndex: c.overflowIndex }),
 --- a/hooks/patches.ts
 +++ b/hooks/patches.ts
-@@ -137,6 +137,13 @@
-   },
-   {
-     file: "src/contact_solver_wide.inl",
+@@ -139,0 +140,7 @@ export const PATCHES: OraclePatch[] = [
 +    marker: "step.contact-relax.separation",
 +    optional: true,
 +    anchor: "\t\t\t\t// Speculative bias, positive if separated and zero if overlapped\n",
@@ -180,95 +168,3 @@
 +  },
 +  {
 +    file: "src/contact_solver_wide.inl",
-     marker: "step.contact-relax.rolling",
-     optional: true,
-     anchor: "\t\t\t\tb3FloatW mask = b3GreaterThanW( lengthSquared, b3MulAddW( epsilonW, maxImpulse, maxImpulse ) );\n",
---- a/bin/step.ts
-+++ b/bin/step.ts
-@@ -49,7 +49,7 @@
-   categoryBits?: bigint;
-   maskBits?: bigint;
-   userMaterialId?: bigint;
--} & ({ kind: "capsule"; center1: Vec3; center2: Vec3; radius: number } | { kind: "sphere"; center: Vec3; radius: number } | { kind: "box"; halfExtents: Vec3; center?: Vec3 });
-+} & ({ kind: "capsule"; center1: Vec3; center2: Vec3; radius: number } | { kind: "sphere"; center: Vec3; radius: number } | { kind: "box"; halfExtents: Vec3; center?: Vec3; rotation?: Quat } | { kind: "hull"; points: Vec3[] });
- type JointBase = { bodyA: number; bodyB: number; localFrameA?: Frame; localFrameB?: Frame; collideConnected?: boolean; constraintHertz?: number; constraintDampingRatio?: number };
- export type StepJointDef = JointBase & (
-   | { kind: "revolute"; enableSpring?: boolean; hertz?: number; dampingRatio?: number; targetAngle?: number; enableLimit?: boolean; lowerAngle?: number; upperAngle?: number; enableMotor?: boolean; maxMotorTorque?: number; motorSpeed?: number }
-@@ -82,6 +82,7 @@
-   shapeB: number;
-   touching: boolean;
-   color: number;
-+  overflowIndex?: number;
-   points: { featureId: number; normalImpulse: number }[];
-   frictionImpulse: Vec3;
-   twistImpulse: number;
-@@ -147,6 +148,7 @@
-   shapeB: number;
-   touching: boolean;
-   color: number;
-+  overflowIndex?: number;
-   cache: number[];
-   /** With the contact's mixed materials, which upstream refreshes with every manifold. */
-   manifold?: { normal: Vec3; points: StepManifoldPoint[]; frictionImpulse: Vec3; twistImpulse: number; rollingImpulse: Vec3; friction: number; restitution: number; rollingResistance: number };
-@@ -184,7 +186,7 @@
- const vec = (values: readonly number[]) => values.map(f).join(" ");
- const IDENTITY: Frame = { p: [0, 0, 0], q: [0, 0, 0, 1] };
- const BODY_TYPES = { static: 0, kinematic: 1, dynamic: 2 } as const;
--const SHAPE_KINDS = { capsule: 0, sphere: 1, box: 2 } as const;
-+const SHAPE_KINDS = { capsule: 0, sphere: 1, box: 2, hull: 4 } as const;
- const JOINT_KINDS = { revolute: 0, spherical: 1, prismatic: 2, filter: 3 } as const;
- 
- export function encodeScene(scene: StepScene): string {
-@@ -195,9 +197,11 @@
-   ];
-   for (const b of scene.bodies) lines.push(`body ${BODY_TYPES[b.type]} ${vec(b.position)} ${vec(b.rotation)} ${opt(b.linearDamping)} ${opt(b.angularDamping)} ${opt(b.gravityScale)} ${optBool(b.allowFastRotation)} ${b.massData ? `1 ${f(b.massData.mass)} ${vec(b.massData.center)} ${vec(b.massData.inertia)}` : "0"}`);
-   for (const s of scene.shapes) {
--    const geometry = s.kind === "capsule" ? `${vec(s.center1)} ${vec(s.center2)} ${f(s.radius)}` : s.kind === "sphere" ? `${vec(s.center)} ${f(s.radius)}` : vec(s.halfExtents);
-+    const geometry = s.kind === "capsule" ? `${vec(s.center1)} ${vec(s.center2)} ${f(s.radius)}` : s.kind === "sphere" ? `${vec(s.center)} ${f(s.radius)}` : s.kind === "hull" ? `${s.points.length} ${s.points.map(vec).join(" ")}` : vec(s.halfExtents);
-     const offset = s.kind === "box" && s.center;
--    lines.push(`shape ${s.body} ${offset ? 3 : SHAPE_KINDS[s.kind]} ${geometry}${offset ? ` ${vec(offset)}` : ""} ${opt(s.density)} ${opt(s.friction)} ${opt(s.restitution)} ${opt(s.rollingResistance)} ${optInt(s.groupIndex)} ${optU64(s.categoryBits)} ${optU64(s.maskBits)} ${optU64(s.userMaterialId)}`);
-+    const rotation = s.kind === "box" && s.rotation;
-+    const placement = rotation ? ` ${vec(offset || IDENTITY.p)} ${vec(rotation)}` : offset ? ` ${vec(offset)}` : "";
-+    lines.push(`shape ${s.body} ${rotation ? 5 : offset ? 3 : SHAPE_KINDS[s.kind]} ${geometry}${placement} ${opt(s.density)} ${opt(s.friction)} ${opt(s.restitution)} ${opt(s.rollingResistance)} ${optInt(s.groupIndex)} ${optU64(s.categoryBits)} ${optU64(s.maskBits)} ${optU64(s.userMaterialId)}`);
-   }
-   for (const j of scene.joints) {
-     const a = j.localFrameA ?? IDENTITY, b = j.localFrameB ?? IDENTITY;
-@@ -227,7 +231,9 @@
-     const points = c.points.map((p) => `${p.featureId >>> 0} ${f(p.normalImpulse)}`).join(" ");
-     if (c.cache.length !== CACHE_WORDS) throw new Error(`contact ${c.id} cache carries ${c.cache.length} words, not ${CACHE_WORDS}`);
-     const cache = c.cache.map((word) => (word >>> 0).toString(16).padStart(8, "0")).join(" ");
--    lines.push(`${c.id} ${c.shapeA} ${c.shapeB} ${c.touching ? 1 : 0} ${c.color} ${c.points.length} ${points} ${vec(c.frictionImpulse)} ${f(c.twistImpulse)} ${vec(c.rollingImpulse)} ${cache}`.replace(/ +/g, " "));
-+    // Preserve the old token for ordinary colors and unranked legacy inputs.
-+    const color = c.overflowIndex === undefined ? c.color : OVERFLOW_COLOR + 1 + c.overflowIndex;
-+    lines.push(`${c.id} ${c.shapeA} ${c.shapeB} ${c.touching ? 1 : 0} ${color} ${c.points.length} ${points} ${vec(c.frictionImpulse)} ${f(c.twistImpulse)} ${vec(c.rollingImpulse)} ${cache}`.replace(/ +/g, " "));
-   }
-   const flip = state.flip ?? [];
-   lines.push(`flip ${flip.length} ${flip.map((e) => `${e.entity} ${e.id} ${f(e.window ?? 0)}`).join(" ")}`.trimEnd());
-@@ -268,7 +274,9 @@
-     } else if (tag === "fat") result.fatAabbs.push({ lower: v3(), upper: v3() });
-     else if (tag === "pool") { const next = int(); const count = int(); result.pool = { next, free: words.slice(2, 2 + count).map(Number) }; }
-     else if (tag === "contact") {
--      const id = int(), shapeA = int(), shapeB = int(), touching = int() === 1, color = int();
-+      const id = int(), shapeA = int(), shapeB = int(), touching = int() === 1, wireColor = int();
-+      const overflowIndex = wireColor > OVERFLOW_COLOR ? wireColor - OVERFLOW_COLOR - 1 : undefined;
-+      const color = overflowIndex === undefined ? wireColor : OVERFLOW_COLOR;
-       const cache = Array.from({ length: CACHE_WORDS }, () => Number.parseInt(words[i++], 16));
-       const manifoldCount = int();
-       if (manifoldCount > 1) throw new Error("the step lane carries convex contacts, one manifold each");
-@@ -278,7 +286,7 @@
-         const points = Array.from({ length: int() }, () => ({ featureId: Number(words[i++]), anchorA: v3(), anchorB: v3(), separation: num(), normalImpulse: num(), totalNormalImpulse: num() }));
-         manifold = { normal, points, frictionImpulse: v3(), twistImpulse: num(), rollingImpulse: v3(), friction: num(), restitution: num(), rollingResistance: num() };
-       }
--      result.contacts.push({ id, shapeA, shapeB, touching, color, cache, manifold });
-+      result.contacts.push({ id, shapeA, shapeB, touching, color, ...(overflowIndex === undefined ? {} : { overflowIndex }), cache, manifold });
-     } else throw new Error(`unexpected step oracle line: ${line}`);
-   }
-   // Upstream visits a color's constraints in an order a rebuilt world need not share.
-@@ -304,6 +312,7 @@
-       shapeB: c.shapeB,
-       touching: c.touching,
-       color: c.color,
-+      ...(c.overflowIndex === undefined ? {} : { overflowIndex: c.overflowIndex }),
-       points: c.manifold?.points.map((p) => ({ featureId: p.featureId, normalImpulse: p.normalImpulse })) ?? [],
-       frictionImpulse: c.manifold?.frictionImpulse ?? [0, 0, 0],
-       twistImpulse: c.manifold?.twistImpulse ?? 0,
