@@ -1,6 +1,6 @@
 import type { Decision, StepOracle, StepResult, StepState } from "box3d-oracle/bin/step.ts";
 
-const occurrence = (d: Decision) => `${d.kind}:${d.id}:${d.substep}:${d.stage}:${d.point}`;
+export const occurrence = (d: Decision) => `${d.kind}:${d.id}:${d.substep}:${d.stage}:${d.point}`;
 const side = (d: Decision) => d.quantity > d.threshold;
 
 function switchEvidence(result: StepResult, d: Decision) {
@@ -14,7 +14,7 @@ function switchEvidence(result: StepResult, d: Decision) {
 }
 
 // Ant's one-ULP ensemble: perturb each nonzero body-state and joint warm-start float.
-async function nudgedSteps(oracle: Pick<StepOracle, "step">, state: StepState) {
+export async function nudgedSteps(oracle: Pick<StepOracle, "step">, state: StepState) {
     const float = new Float32Array(1);
     const bits = new Uint32Array(float.buffer);
     let seed = 1;
@@ -73,8 +73,21 @@ export class SwitchReport {
         const replays = () => (ensemble ??= nudgedSteps(oracle, state));
         const observed = new Map<string, boolean>();
         let mismatchCount = 0;
+        const snapshots = new Map<
+            string,
+            { stop: NonNullable<StepState["stop"]>; result: StepResult }
+        >();
+        const snapshot = (input: StepState, stop: NonNullable<StepState["stop"]>) =>
+            oracle.step({ ...input, stop });
         return {
-            check: async (result: StepResult, d: Decision, cuda: number, label: string) => {
+            check: async (
+                result: StepResult,
+                d: Decision,
+                cuda: number,
+                label: string,
+                stop?: StepState["stop"],
+            ) => {
+                if (stop) snapshots.set(`${stop.substep}/${stop.stage}`, { stop, result });
                 if (!Number.isFinite(cuda))
                     throw new Error(`${label}: nonfinite CUDA switch margin`);
                 observed.set(occurrence(d), cuda > 0);
@@ -86,7 +99,19 @@ export class SwitchReport {
                     switchEvidence(result, d) ??
                     requireReplay(
                         mismatch,
-                        (await replays()).map((r) => r.sides),
+                        stop?.stage === "relax"
+                            ? await Promise.all(
+                                  (await replays()).map(
+                                      async (r) =>
+                                          new Map(
+                                              (await snapshot(r.input, stop)).decisions.map((d) => [
+                                                  occurrence(d),
+                                                  side(d),
+                                              ]),
+                                          ),
+                                  ),
+                              )
+                            : (await replays()).map((r) => r.sides),
                         d,
                         cuda,
                     );
@@ -104,14 +129,53 @@ export class SwitchReport {
             // branch at every observed occurrence rather than widening any bound.
             reference: async (nearest: StepResult, stop?: StepState["stop"]) => {
                 if (!mismatchCount) return nearest;
-                const replay = (await replays()).find(({ sides }) =>
-                    [...observed].every(([key, expected]) => sides.get(key) === expected),
+                const discrete = (result: StepResult) =>
+                    JSON.stringify(
+                        result.contacts.map((c) => [
+                            c.id,
+                            c.shapeA,
+                            c.shapeB,
+                            c.touching,
+                            c.overflowIndex,
+                            c.manifold?.points.map((p) => p.featureId),
+                        ]),
+                    );
+                const nominal = stop ? await oracle.step(state) : nearest;
+                const matches = (base: StepResult, candidate: StepResult) => {
+                    const expected = new Map(
+                        base.decisions.map((d) => [
+                            occurrence(d),
+                            observed.get(occurrence(d)) ?? side(d),
+                        ]),
+                    );
+                    const actual = new Map(
+                        candidate.decisions.map((d) => [occurrence(d), side(d)]),
+                    );
+                    return (
+                        actual.size === expected.size &&
+                        discrete(candidate) === discrete(base) &&
+                        [...expected].every(([key, value]) => actual.get(key) === value)
+                    );
+                };
+                candidate: for (const replay of await replays()) {
+                    if (!matches(nominal, replay.result)) continue;
+                    let current: StepResult | undefined;
+                    for (const { stop: at, result } of snapshots.values()) {
+                        if (
+                            at.stage !== "relax" &&
+                            (at.substep !== stop?.substep || at.stage !== stop.stage)
+                        )
+                            continue;
+                        const actual = await snapshot(replay.input, at);
+                        if (!matches(result, actual)) continue candidate;
+                        if (at.substep === stop?.substep && at.stage === stop.stage)
+                            current = actual;
+                    }
+                    return stop ? (current ?? snapshot(replay.input, stop)) : replay.result;
+                }
+                throw new Error(
+                    "No CUDA-side replay preserved nominal contact structure and other decisions",
                 );
-                return replay
-                    ? stop
-                        ? oracle.step({ ...replay.input, stop })
-                        : replay.result
-                    : nearest;
             },
         };
     }

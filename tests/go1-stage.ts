@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { SOLVER_STAGES, type SolverStage } from "box3d-oracle/bin/step.ts";
-import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "../src/contacts";
+import { SHAPE_FLOATS, SHAPE_KIND } from "../src/contacts";
 import { go1Joints, go1Model, go1Rows, go1Torques } from "../src/go1";
 import { conjugate, qmul, rotate, twistAngle } from "../src/humanoid";
 import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
@@ -8,14 +8,8 @@ import { GO1_BACKENDS } from "./go1-backend";
 import { GO1_STEPS, go1Target } from "./go1-schedule";
 import { SwitchReport } from "./speculative-switches";
 import { registerStageReplay } from "./stage-replay";
-import {
-    BOX3D_SHA,
-    go1Scene,
-    openStepOracle,
-    portFeatureId,
-    portResult,
-    portState,
-} from "./step-oracle";
+import { BOX3D_SHA, go1Scene, openStepOracle, portResult, portState } from "./step-oracle";
+import { switchOperands } from "./switch-operands";
 
 const model = go1Model();
 const rows = go1Rows();
@@ -100,47 +94,14 @@ export function registerGo1Stages(count: number) {
                         ]);
                         const f = new Float32Array(r.bodies.buffer);
                         const jointFloats = new Float32Array(r.joints.buffer);
-                        if (stop.stage === "solve") {
-                            const words = r.contacts;
-                            const floats = new Float32Array(
-                                words.buffer,
-                                words.byteOffset,
-                                words.length,
-                            );
-                            const margins = new Map<string, number>();
-                            for (let o = 0; o < rows.contacts.length; o += CONTACT_FLOATS) {
-                                if (!(words[o + 6] & 2) || words[o + 2] === 23) continue;
-                                for (let p = 0; p < words[o + 3]; p++) {
-                                    const offset = o + 52 + 16 * p;
-                                    const feature = portFeatureId(
-                                        rows,
-                                        words[o + 4],
-                                        words[o + 5],
-                                        floats[offset + 13],
-                                    );
-                                    margins.set(`${words[o + 7]}:${feature}`, floats[offset + 15]);
-                                }
-                            }
-                            for (const d of reference.decisions) {
-                                if (d.stage !== 1 || d.substep !== stop.substep + 1) continue;
-                                const margin =
-                                    d.kind === "separation"
-                                        ? margins.get(`${d.id}:${d.point}`)
-                                        : d.kind === "revolute-lower"
-                                          ? jointFloats[d.id * JOINT_FLOATS + 74]
-                                          : d.kind === "revolute-upper"
-                                            ? jointFloats[d.id * JOINT_FLOATS + 75]
-                                            : undefined;
-                                if (margin === undefined) {
-                                    if (d.kind === "separation")
-                                        throw new Error(
-                                            `${step}/${stage}: missing separation operand for contact ${d.id} point ${d.point}`,
-                                        );
-                                    continue;
-                                }
-                                await switches.check(reference, d, margin, `${step}/${stage}`);
-                            }
-                        }
+                        for (const { d, margin } of switchOperands(
+                            rows,
+                            r,
+                            reference,
+                            stop,
+                            `${step}/${stage}`,
+                        ))
+                            await switches.check(reference, d, margin, `${step}/${stage}`, stop);
                         const result = (await switches.reference(reference, stop)).stage!;
                         for (const [i, expected] of result.joints.entries()) {
                             const actual = revoluteImpulses.map(

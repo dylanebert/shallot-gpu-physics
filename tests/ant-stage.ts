@@ -14,6 +14,7 @@ import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
 import { SwitchReport } from "./speculative-switches";
 import { registerStageReplay } from "./stage-replay";
 import { BOX3D_SHA, openStepOracle, portResult, portState } from "./step-oracle";
+import { switchOperands } from "./switch-operands";
 
 const distance = (actual: ArrayLike<number>, ref: readonly number[]) =>
     Math.hypot(...ref.map((x, i) => x - actual[i]));
@@ -183,31 +184,26 @@ export function registerAntStages(count: number, prefix?: number) {
                             const ref = result.stage!;
                             const f = new Float32Array(r.bodies.buffer);
                             const jf = new Float32Array(r.joints.buffer);
-                            if (stop.stage === "solve") {
-                                const seen = new Set<number>();
-                                for (const d of result.decisions) {
-                                    // Occurrences count the current velocity integration; stops are zero-based.
-                                    if (d.stage !== 1 || d.substep !== stop.substep + 1) continue;
-                                    if (d.kind !== "revolute-lower" && d.kind !== "revolute-upper")
-                                        continue;
-                                    const side = d.kind === "revolute-lower" ? 0 : 1;
-                                    const key = 2 * d.id + side;
+                            const seen = new Set<number>();
+                            const label = `${step}/${stop.substep}/${stop.stage}`;
+                            for (const { d, margin } of switchOperands(
+                                rows,
+                                r,
+                                result,
+                                stop,
+                                label,
+                            )) {
+                                if (d.kind === "revolute-lower" || d.kind === "revolute-upper") {
+                                    const key = 2 * d.id + (d.kind === "revolute-lower" ? 0 : 1);
                                     if (d.id < 0 || d.id >= rows.jointCount || seen.has(key))
                                         throw new Error(
                                             `Unexpected limit decision: ${JSON.stringify(d)}`,
                                         );
                                     seen.add(key);
-                                    // CUDA's solve-stop snapshot contains the actual branch operands.
-                                    const cuda = jf[d.id * JOINT_FLOATS + 74 + side];
-                                    await switches.check(
-                                        result,
-                                        d,
-                                        cuda,
-                                        `${step}/${stop.substep}/solve`,
-                                    );
                                 }
-                                expect(seen.size).toBe(2 * rows.jointCount);
+                                await switches.check(result, d, margin, label, stop);
                             }
+                            if (stop.stage === "solve") expect(seen.size).toBe(2 * rows.jointCount);
                             for (const [i, b] of ref.bodies.entries()) {
                                 if (!b) continue;
                                 for (const [offset, target] of [

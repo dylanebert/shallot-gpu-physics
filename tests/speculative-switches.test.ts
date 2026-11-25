@@ -54,3 +54,25 @@ test("an unflagged switch is not exempt when 0/128 replays take CUDA's side", as
         expect(runs).toBe(128);
     }
 });
+
+test("a replay cannot justify a switch by changing another decision", async () => {
+    const other = { ...decision, point: 8 };
+    const nominal = { ...nearest, decisions: [decision, other] };
+    const report = new SwitchReport();
+    const switches = report.step(
+        {
+            step: async () => ({
+                ...nominal,
+                decisions: [
+                    { ...decision, quantity: 0 },
+                    { ...other, quantity: 0 },
+                ],
+            }),
+        },
+        state,
+    );
+    await switches.check(nominal, decision, 0, "target switch");
+    await expect(switches.reference(nominal)).rejects.toThrow(
+        "preserved nominal contact structure and other decisions",
+    );
+});
