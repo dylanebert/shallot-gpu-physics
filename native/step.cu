@@ -54,6 +54,28 @@ __device__ V mul(Matrix a, V b) {
 __device__ Matrix mul(Matrix a, Matrix b) {
     return {mul(a, b.x), mul(a, b.y), mul(a, b.z)};
 }
+// Box3D math_functions.h: b3MulMV/b3MulMM and b3MakeMatrixFromQuat.
+// Copyright (c) 2026 Erin Catto. MIT: ../LICENSE-BOX3D.
+// The inverse inertia and angular impulse reach the solver with each f32 product
+// and sum rounded as in Box3D's non-contracting build.
+__device__ float inertiaDot(V a, V b) {
+    return __fadd_rn(__fadd_rn(__fmul_rn(a.x, b.x), __fmul_rn(a.y, b.y)), __fmul_rn(a.z, b.z));
+}
+__device__ V inertiaMul(Matrix a, V b) {
+    return {inertiaDot({a.x.x, a.y.x, a.z.x}, b), inertiaDot({a.x.y, a.y.y, a.z.y}, b),
+            inertiaDot({a.x.z, a.y.z, a.z.z}, b)};
+}
+__device__ Matrix inertiaMul(Matrix a, Matrix b) {
+    return {inertiaMul(a, b.x), inertiaMul(a, b.y), inertiaMul(a, b.z)};
+}
+__device__ Matrix inertiaRotation(Q q) {
+    const float xx = __fmul_rn(q.x, q.x), yy = __fmul_rn(q.y, q.y), zz = __fmul_rn(q.z, q.z);
+    const float xy = __fmul_rn(q.x, q.y), xz = __fmul_rn(q.x, q.z), yz = __fmul_rn(q.y, q.z);
+    const float xw = __fmul_rn(q.x, q.w), yw = __fmul_rn(q.y, q.w), zw = __fmul_rn(q.z, q.w);
+    return {{__fsub_rn(1, 2 * __fadd_rn(yy, zz)), 2 * __fadd_rn(xy, zw), 2 * __fsub_rn(xz, yw)},
+            {2 * __fsub_rn(xy, zw), __fsub_rn(1, 2 * __fadd_rn(xx, zz)), 2 * __fadd_rn(yz, xw)},
+            {2 * __fadd_rn(xz, yw), 2 * __fsub_rn(yz, xw), __fsub_rn(1, 2 * __fadd_rn(xx, yy))}};
+}
 __device__ Matrix transpose(Matrix m) {
     return {{m.x.x, m.y.x, m.z.x}, {m.x.y, m.y.y, m.z.y}, {m.x.z, m.y.z, m.z.z}};
 }
@@ -134,9 +156,10 @@ __global__ void prepareBodies(Body *bodies, unsigned count) {
     if (i >= count)
         return;
     auto &b = bodies[i];
-    Matrix r = {rotate(b.q, {1, 0, 0}), rotate(b.q, {0, 1, 0}), rotate(b.q, {0, 0, 1})};
-    Matrix local = {xyz(b.localX), xyz(b.localY), xyz(b.localZ)};
-    auto m = mul(mul(r, local), transpose(r));
+    const Matrix r = inertiaRotation(b.q);
+    const Matrix local = {xyz(b.localX), xyz(b.localY), xyz(b.localZ)};
+    // Integration, joint preparation and contact preparation all consume this tensor.
+    const Matrix m = inertiaMul(inertiaMul(r, local), transpose(r));
     b.ix = pack(m.x);
     b.iy = pack(m.y);
     b.iz = pack(m.z);
@@ -190,7 +213,9 @@ __global__ void velocities(Body *bodies, unsigned count, V gravity, const float 
     b.v = pack(xyz(b.v) + h * gravity, b.v.w);
     if (forced && i % nb == forceBody)
         b.v.x += h * b.mass.x * forces[i / nb];
-    b.w = pack(xyz(b.w) + h * mul(inertia(b), xyz(b.torque)), b.w.w);
+    const V dw = inertiaMul(inertia(b), xyz(b.torque));
+    b.w = pack({__fadd_rn(b.w.x, __fmul_rn(h, dw.x)), __fadd_rn(b.w.y, __fmul_rn(h, dw.y)),
+                __fadd_rn(b.w.z, __fmul_rn(h, dw.z))}, b.w.w);
     const Q q = quat(b.dq, b.q);
     const Matrix il = inverse({xyz(b.localX), xyz(b.localY), xyz(b.localZ)});
     const float mean = (il.x.x + il.y.y + il.z.z) / 3.0f;
