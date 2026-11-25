@@ -26,14 +26,12 @@ test("spawned Berkeley Humanoid installs MJCF mass and armature; CUDA agrees whe
     try {
         if (cudaAvailable()) batch = new CudaBerkeleyHumanoidBatch(1);
         for (let step = 0; step < 4; step++) {
-            if (step > 0) {
-                const targets = Float32Array.from(
-                    BERKELEY_HOME,
-                    (q, i) => q + 0.02 * Math.sin(i + step),
-                );
-                applyBerkeleyHumanoidTargets(app.world, entities, targets);
-                batch?.setTargets(targets);
-            }
+            const targets = Float32Array.from(
+                BERKELEY_HOME,
+                (q, i) => q + (step > 0 ? 0.02 * Math.sin(i + step) : 0),
+            );
+            applyBerkeleyHumanoidTargets(app.world, entities, targets);
+            batch?.setTargets(targets);
             app.world.tick();
             if (!batch) continue;
             batch.step();

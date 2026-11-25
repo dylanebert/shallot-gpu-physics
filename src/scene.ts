@@ -32,6 +32,9 @@ export function writeLocalInertiaMatrix(
 
 export const JOINT_FLOATS = 92;
 export interface SceneRows {
+    /** Collision passes per 60 Hz frame (default 1). */
+    stepsPerFrame?: number;
+    /** Solver substeps per collision pass (default 4). */
     subStepCount?: number;
     jointHertz?: number;
     /** Maximum contact push-out speed in m/s (default 3). */

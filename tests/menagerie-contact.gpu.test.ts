@@ -121,57 +121,65 @@ for (const scene of [
                 for (let step = 1; step <= scene.steps; step++) {
                     scene.drive(world, ids);
                     world.tick();
-                    batch.applyTargets();
-                    if (oracle && rows && batch instanceof CudaOp3Batch && !firstSwitch) {
-                        if (scale === 1 && step === 18) {
-                            let stepped = false;
-                            const corruptWriteback = {
+                    for (let collision = 0; collision < 4; collision++) {
+                        if (oracle && rows && batch instanceof CudaOp3Batch && !firstSwitch) {
+                            batch.applyTargets();
+                            const physicsStep = 4 * (step - 1) + collision + 1;
+                            const port = {
                                 capture: () => batch.capture(),
                                 restore: () => batch.restore(),
-                                step: () => {
-                                    batch.step();
-                                    stepped = true;
-                                },
-                                rows: (count: number, first: number) => {
-                                    const snapshot = batch.rows(count, first);
-                                    if (!stepped) return snapshot;
-                                    const bodies = snapshot.bodies.slice();
-                                    // Corrupt the completed frame's trunk orientation, not its input.
-                                    new Float32Array(bodies.buffer).set(
-                                        [0, 0, 0, 1],
-                                        BODY_FLOATS + 4,
-                                    );
-                                    return { ...snapshot, bodies };
-                                },
+                                step: batch.stepPhysics.bind(batch),
+                                rows: batch.rows.bind(batch),
                             };
-                            await expect(
-                                rolloutStep(
-                                    corruptWriteback,
-                                    rows,
-                                    oracle,
-                                    native,
-                                    0,
-                                    step,
-                                    OP3_CONTACT_EXCLUDES.length,
-                                    1e-3,
-                                ),
-                            ).rejects.toThrow("shared-input writeback pose");
-                        }
-                        const match = await rolloutStep(
-                            batch,
-                            rows,
-                            oracle,
-                            native,
-                            0,
-                            step,
+                            if (scale === 1 && physicsStep === 18) {
+                                let stepped = false;
+                                const corruptWriteback = {
+                                    ...port,
+                                    step: () => {
+                                        batch.stepPhysics();
+                                        stepped = true;
+                                    },
+                                    rows: (count: number, first: number) => {
+                                        const snapshot = batch.rows(count, first);
+                                        if (!stepped) return snapshot;
+                                        const bodies = snapshot.bodies.slice();
+                                        // Corrupt the completed frame's trunk orientation, not its input.
+                                        new Float32Array(bodies.buffer).set(
+                                            [0, 0, 0, 1],
+                                            BODY_FLOATS + 4,
+                                        );
+                                        return { ...snapshot, bodies };
+                                    },
+                                };
+                                await expect(
+                                    rolloutStep(
+                                        corruptWriteback,
+                                        rows,
+                                        oracle,
+                                        native,
+                                        0,
+                                        physicsStep,
+                                        OP3_CONTACT_EXCLUDES.length,
+                                        1e-3,
+                                    ),
+                                ).rejects.toThrow("shared-input writeback pose");
+                            }
+                            const match = await rolloutStep(
+                                port,
+                                rows,
+                                oracle,
+                                native,
+                                0,
+                                physicsStep,
 
-                            OP3_CONTACT_EXCLUDES.length,
-                            1e-3,
-                        );
-                        native = match.result;
-                        firstSwitch = match.divergence;
+                                OP3_CONTACT_EXCLUDES.length,
+                                1e-3,
+                            );
+                            native = match.result;
+                            firstSwitch = match.divergence;
+                        }
+                        batch.stepPhysics();
                     }
-                    batch.step();
                     const cuda = new Float32Array(batch.bodyRows().buffer);
                     if (
                         !landed &&

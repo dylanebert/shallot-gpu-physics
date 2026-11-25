@@ -148,7 +148,7 @@ export function registerGo1Stages(count: number) {
                         }
                     }
                     batch.restore();
-                    batch.step();
+                    batch.stepPhysics();
                     const [final, endRows] = await Promise.all([
                         oracle.step(state),
                         batch.shared(step, "final"),

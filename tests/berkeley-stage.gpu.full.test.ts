@@ -23,7 +23,7 @@ const distance = (a: ArrayLike<number>, b: readonly number[]) =>
     Math.hypot(...b.map((x, i) => a[i] - x));
 const HOLD_STEPS = 2;
 const jointLanes = [40, 41, 42, 44, 45, 64, 68, 72, 73];
-const substepRate = 60 * BERKELEY_SUB_STEP_COUNT;
+const substepRate = 240 * BERKELEY_SUB_STEP_COUNT;
 const stops = Array.from({ length: BERKELEY_SUB_STEP_COUNT }, (_, substep) =>
     (Object.keys(SOLVER_STAGES) as SolverStage[]).map((stage) => ({ substep, stage })),
 ).flat();
@@ -249,7 +249,7 @@ for (const worlds of [1, 8192]) {
                         }
                     }
                     batch.restore();
-                    batch.step();
+                    batch.stepPhysics();
                     const { result: actual } = portResult(rows, batch.shared(step, "final"), 0);
                     const ref = await oracle.step(state);
                     previous = ref;

@@ -396,7 +396,7 @@ struct Buffer {
     template <class T> T *as() const { return static_cast<T *>(data); }
 };
 struct Step {
-    unsigned subStepCount;
+    unsigned subStepCount, stepsPerFrame;
     StepTiming timing;
     Buffer rows[4], backup[4], initial[4], drives, targets;
     Buffer shapes, hulls, colors, order, offsets, contactIndex, overflowIndex, mask, states, mismatch;
@@ -600,10 +600,10 @@ napi_value availableMemory(napi_env env, napi_callback_info) {
 }
 
 napi_value create(napi_env env, napi_callback_info info) {
-    size_t argc = 22;
-    napi_value args[22];
+    size_t argc = 23;
+    napi_value args[23];
     check(napi_get_cb_info(env, info, &argc, args, nullptr, nullptr));
-    if (argc != 22)
+    if (argc != 23)
         throw std::runtime_error(
             "Expected dimensions, gravity, rows, drive, shapes and color schedule");
     auto s = std::make_unique<Step>();
@@ -611,7 +611,8 @@ napi_value create(napi_env env, napi_callback_info info) {
     double jointHertz, contactSpeed;
     check(napi_get_value_double(env, args[20], &jointHertz));
     check(napi_get_value_double(env, args[21], &contactSpeed));
-    if (!s->subStepCount || !(jointHertz >= 0 && std::isfinite(jointHertz)) ||
+    s->stepsPerFrame = integer(env, args[22]);
+    if (!s->subStepCount || !s->stepsPerFrame || !(jointHertz >= 0 && std::isfinite(jointHertz)) ||
         !(contactSpeed >= 0 && std::isfinite(float(contactSpeed))))
         throw std::runtime_error("Invalid scene step parameters");
     s->worlds = integer(env, args[0]);
@@ -806,12 +807,12 @@ napi_value create(napi_env env, napi_callback_info info) {
                 s->offsets.as<unsigned>(),
                 s->hulls.as<hullSat::HullRow>(),
                 s->overflowIndex.as<unsigned>()};
-    if (s->subStepCount == 4 && float(jointHertz) >= defaultJointHertz) {
+    if (s->stepsPerFrame == 1 && s->subStepCount == 4 && float(jointHertz) >= defaultJointHertz) {
         s->timing = {defaultH, defaultInvH, defaultJointHertz, defaultContactHertz, float(contactSpeed)};
     } else {
         // Box3D rounds the frame interval before deriving h and inv_h separately.
-        constexpr float invDt = 1.0f / frameDt;
-        const float h = frameDt / s->subStepCount, invH = s->subStepCount * invDt;
+        const float dt = frameDt / s->stepsPerFrame, invDt = 1.0f / dt;
+        const float h = dt / s->subStepCount, invH = s->subStepCount * invDt;
         s->timing = {h, invH, fminf(float(jointHertz), 0.25f * invH),
                      fminf(defaultContactHertz, 0.125f * invH), float(contactSpeed)};
     }
@@ -851,10 +852,20 @@ napi_value command(napi_env env, napi_callback_info info) {
         apply(s);
         break;
     case 2: {
-        if (argc != 2 && argc != 4)
-            throw std::runtime_error("Expected substep and stage");
-        advance(s, argc == 4 ? integer(env, args[2]) : none,
-                argc == 4 ? integer(env, args[3]) : none);
+        const unsigned steps = argc == 3 ? integer(env, args[2]) : s.stepsPerFrame;
+        if (!steps || steps > s.stepsPerFrame)
+            throw std::runtime_error("Invalid physics step count");
+        unsigned substep = argc == 4 ? integer(env, args[2]) : none;
+        const unsigned stage = argc == 4 ? integer(env, args[3]) : none;
+        for (unsigned i = 0; i < steps; ++i) {
+            if (substep < s.subStepCount) {
+                advance(s, substep, stage);
+                break;
+            }
+            advance(s, none, none);
+            if (substep != none)
+                substep -= s.subStepCount;
+        }
         break;
     }
     case 3:
@@ -949,14 +960,20 @@ napi_value command(napi_env env, napi_callback_info info) {
             throw std::runtime_error("Expected CUDA profile destination");
         const auto out = view(env, args[2], napi_float32_array);
         const auto &scene = s.scene;
-        const unsigned launches = 3 + (s.nj != 0) + (scene.nc ? 5 : 0) + (scene.ns != 0) +
-                                  5 * s.subStepCount;
+        const unsigned launches = 3 + (s.nj != 0) + (scene.ns != 0) + 5 * s.subStepCount +
+                                  (scene.nc ? 7 + 3 * s.subStepCount : 0);
         if (out.bytes != launches * sizeof(float))
             throw std::runtime_error("Invalid CUDA profile destination size");
-        StepEvents profile(launches);
-        profile.create();
-        advance(s, none, none, &profile);
-        profile.read(static_cast<float *>(out.data));
+        auto *result = static_cast<float *>(out.data);
+        for (unsigned i = 0; i < s.stepsPerFrame; ++i) {
+            StepEvents profile(launches);
+            profile.create();
+            advance(s, none, none, &profile);
+            std::vector<float> times(launches);
+            profile.read(times.data());
+            for (unsigned j = 0; j < launches; ++j)
+                result[j] = i ? result[j] + times[j] : times[j];
+        }
         break;
     }
     case 13: {

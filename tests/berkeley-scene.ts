@@ -15,7 +15,7 @@ export function berkeleyScene(): StepScene {
     return {
         world: {
             gravity: [0, -9.81, 0],
-            timeStep: 1 / 60,
+            timeStep: 1 / 240,
             subStepCount: BERKELEY_SUB_STEP_COUNT,
             maxFrictionMaterial: BERKELEY_FLOOR_MATERIAL,
         },

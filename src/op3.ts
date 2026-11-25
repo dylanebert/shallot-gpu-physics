@@ -12,8 +12,6 @@ import {
     type World,
 } from "@dylanebert/shallot";
 import {
-    PhysicsWorldDefinition,
-    StandardPhysicsPlugin,
     SyncPhysicsConstraintsSystem,
     SyncPhysicsSystem,
     setMassData,
@@ -24,12 +22,17 @@ import {
     OP3_FRICTION,
     OP3_GROUND_HALF_EXTENT,
     OP3_JOINT_HERTZ,
-    OP3_SUB_STEP_COUNT,
     op3Joints,
     op3Model,
-    op3Scale,
     op3Torques,
 } from "./op3-rows";
+
+import {
+    clearRaceDrive,
+    configureRacePhysics,
+    queueRaceDrive,
+    RacePhysicsPlugin,
+} from "./race-physics";
 
 export * from "./op3-rows";
 
@@ -44,7 +47,7 @@ const PendingMass = {
 
 export const Op3Plugin: Plugin = {
     name: "Op3",
-    dependencies: [StandardPhysicsPlugin],
+    dependencies: [RacePhysicsPlugin],
     recovery(world) {
         world.resource(PendingMass).composed = true;
         return recoverResource(PendingMass)(world);
@@ -80,12 +83,7 @@ export function spawnOp3(
 ): number[] {
     const state = world.resource(PendingMass);
     if (!state.composed) throw new Error("spawnOp3 requires Op3Plugin");
-    const definition = world.resource(PhysicsWorldDefinition);
-    definition.gravity = { x: 0, y: -9.81, z: 0 };
-    definition.subStepCount = OP3_SUB_STEP_COUNT;
-    definition.contactSpeed = op3Scale(scale).contactSpeed;
-    definition.enableContinuous = false;
-    definition.contactRecycleDistance = 0;
+    configureRacePhysics(world);
     const ground = world.create();
     world.add(ground, Transform, { translation: [0, -scale, 0] });
     world.add(ground, Body);
@@ -141,6 +139,7 @@ export function spawnOp3(
 
 /** Drop the joint-space rotor inertia when the spawned body stops driving. */
 export function releaseOp3Armature(world: World, entities: readonly number[], scale = 1): void {
+    clearRaceDrive(world, entities[1]);
     const vec = ([x, y, z]: readonly number[]) => ({ x, y, z });
     for (const [i, body] of op3Model(scale, false).entries()) {
         if (body.parent < 0) continue;
@@ -153,13 +152,24 @@ export function releaseOp3Armature(world: World, entities: readonly number[], sc
     }
 }
 
-/** Apply device-equivalent targets to the spawned model before a fixed step. */
+/** Set the position targets for the next frame. */
 export function applyOp3Targets(
     world: World,
     entities: readonly number[],
     targets: ArrayLike<number>,
     scale = 1,
 ): void {
+    const held = Array.from(targets);
+    const ids = Array.from(entities);
+    queueRaceDrive(world, ids[1], (world) => driveOp3(world, ids, held, scale));
+}
+
+function driveOp3(
+    world: World,
+    entities: readonly number[],
+    targets: readonly number[],
+    scale: number,
+) {
     const t = world.storage(Transform);
     const dynamic = entities.slice(1);
     const rotations = dynamic.map(

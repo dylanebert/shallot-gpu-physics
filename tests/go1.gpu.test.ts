@@ -84,14 +84,12 @@ for (const backend of GO1_BACKENDS) {
             try {
                 batch = await backend.open(1);
                 for (let step = 0; step < 4; step++) {
-                    if (step > 0) {
-                        const targets = Float32Array.from(
-                            GO1_HOME,
-                            (q, i) => q + 0.02 * Math.sin(i + step),
-                        );
-                        applyGo1Targets(app.world, entities, targets);
-                        batch.setTargets(targets);
-                    }
+                    const targets = Float32Array.from(
+                        GO1_HOME,
+                        (q, i) => q + (step > 0 ? 0.02 * Math.sin(i + step) : 0),
+                    );
+                    applyGo1Targets(app.world, entities, targets);
+                    batch.setTargets(targets);
                     app.world.tick();
                     batch.step();
                     const { bodies } = await batch.rows();

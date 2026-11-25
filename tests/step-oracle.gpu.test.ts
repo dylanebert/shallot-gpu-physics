@@ -613,7 +613,7 @@ async function holdGo1(batch: Go1Backend, steps: number, perturbSpring = false) 
         const held = await hold(
             rows,
             go1Scene(),
-            batch,
+            { ...batch, step: batch.stepPhysics },
             steps,
             () => 0,
             undefined,

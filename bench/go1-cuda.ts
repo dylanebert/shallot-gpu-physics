@@ -1,6 +1,8 @@
+import { ANT_SUB_STEP_COUNT } from "../src/ant-rows";
 import { BERKELEY_HOME } from "../src/berkeley-rows";
 import { CONTACT_FLOATS } from "../src/contacts";
 import { CudaAntBatch, CudaBerkeleyHumanoidBatch, CudaGo1Batch } from "../src/cuda";
+import { RACE_SUB_STEP_COUNT } from "../src/race-frame";
 
 class BerkeleyBenchmark extends CudaBerkeleyHumanoidBatch {
     sampleContacts(histogram: number[]): number {
@@ -17,7 +19,7 @@ class BerkeleyBenchmark extends CudaBerkeleyHumanoidBatch {
     }
 }
 
-// Physics only: four substeps at 60 Hz; control uploads are outside timing.
+// Physics only: 60 Hz frames; control uploads are outside timing.
 // Qualification on a shared host requires the external GPU lock and load gates.
 const worlds = Number(process.argv[2] ?? 8192);
 const steps = Number(process.argv[3] ?? 1000);
@@ -88,14 +90,19 @@ try {
         "updatePairs",
         "prepareContacts",
         "updateGraph",
-        ...Array.from({ length: 4 }, () => [
+        ...Array.from({ length: task === "ant" ? ANT_SUB_STEP_COUNT : RACE_SUB_STEP_COUNT }, () => [
             "velocities",
+            "warmOverflow",
             "warmColored",
+            "solveOverflow",
             "solveColored",
             "positions",
+            "relaxOverflow",
             "relaxColored",
         ]).flat(),
+        "restitutionOverflow",
         "restitutionColored",
+        "storeOverflowContacts",
         "storeContacts",
         "finalize",
         "finalizeShapes",

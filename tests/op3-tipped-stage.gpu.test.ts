@@ -32,8 +32,9 @@ for (const scale of [1, 1.83])
             let landed = 0;
             try {
                 batch.reset(new Uint32Array([1]), Float32Array.from(tippedState(scale).flat()));
-                for (let step = 1; !landed || step <= landed + 60; step++) {
-                    if (step > 120) throw new Error("trunk did not land within its schedule");
+                for (let step = 1; !landed || step <= landed + 240; step++) {
+                    if (!landed && step > 240)
+                        throw new Error("trunk did not land within one second");
                     batch.applyTargets();
                     const state = portState(rows, batch.rows(), 0, 0, previous);
                     for (const _ of OP3_CONTACT_EXCLUDES) state.joints.push([]);
@@ -110,7 +111,7 @@ for (const scale of [1, 1.83])
                             }
                         }
                     batch.restore();
-                    batch.step();
+                    batch.stepPhysics();
                     previous = await oracle.step(state);
                     const result = portResult(rows, batch.rows(), 0).result;
                     const contacts = (r: typeof result) =>
@@ -157,7 +158,7 @@ for (const scale of [1, 1.83])
                     JSON.stringify({
                         scene: `OP3 ${scale}x tipped`,
                         landed,
-                        heldThrough: landed + 60,
+                        heldThrough: landed + 240,
                     }),
                 );
             } finally {

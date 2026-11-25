@@ -36,7 +36,7 @@ test.skipIf(!cudaAvailable())(
                 batch.applyTargets();
                 const input =
                     step >= first ? portState(rows, batch.rows(), 0, 0, previous) : undefined;
-                batch.step();
+                batch.stepPhysics();
                 if (!input) continue;
                 previous = await oracle.step(input);
                 const port = portResult(rows, batch.rows(), 0).result;

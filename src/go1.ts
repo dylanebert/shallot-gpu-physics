@@ -12,8 +12,6 @@ import {
     type World,
 } from "@dylanebert/shallot";
 import {
-    PhysicsWorldDefinition,
-    StandardPhysicsPlugin,
     SyncPhysicsConstraintsSystem,
     SyncPhysicsSystem,
     setMassData,
@@ -28,6 +26,12 @@ import {
 } from "./go1-rows";
 
 import { addMenagerieShapes } from "./menagerie-shapes";
+import {
+    clearRaceDrive,
+    configureRacePhysics,
+    queueRaceDrive,
+    RacePhysicsPlugin,
+} from "./race-physics";
 
 export * from "./go1-rows";
 
@@ -42,7 +46,7 @@ const PendingMass = {
 
 export const Go1Plugin: Plugin = {
     name: "Go1",
-    dependencies: [StandardPhysicsPlugin],
+    dependencies: [RacePhysicsPlugin],
     recovery(world) {
         world.resource(PendingMass).composed = true;
         return recoverResource(PendingMass)(world);
@@ -74,10 +78,7 @@ export const Go1Plugin: Plugin = {
 export function spawnGo1(world: World, groundHalfExtent = GO1_GROUND_HALF_EXTENT): number[] {
     const state = world.resource(PendingMass);
     if (!state.composed) throw new Error("spawnGo1 requires Go1Plugin");
-    const definition = world.resource(PhysicsWorldDefinition);
-    definition.gravity = { x: 0, y: -9.81, z: 0 };
-    definition.enableContinuous = false;
-    definition.contactRecycleDistance = 0;
+    configureRacePhysics(world);
     const ground = world.create();
     world.add(ground, Transform, { translation: [0, -1, 0] });
     world.add(ground, Body);
@@ -128,6 +129,7 @@ export function spawnGo1(world: World, groundHalfExtent = GO1_GROUND_HALF_EXTENT
 
 /** Drop the joint-space rotor inertia when the spawned body stops driving. */
 export function releaseGo1Armature(world: World, entities: readonly number[]): void {
+    clearRaceDrive(world, entities[1]);
     const vec = ([x, y, z]: readonly number[]) => ({ x, y, z });
     for (const [i, body] of go1ModelWithoutArmature().entries()) {
         if (body.parent < 0) continue;
@@ -140,12 +142,18 @@ export function releaseGo1Armature(world: World, entities: readonly number[]): v
     }
 }
 
-/** Apply device-equivalent targets to the spawned model before a fixed step. */
+/** Set the position targets for the next frame. */
 export function applyGo1Targets(
     world: World,
     entities: readonly number[],
     targets: ArrayLike<number>,
 ): void {
+    const held = Array.from(targets);
+    const ids = Array.from(entities);
+    queueRaceDrive(world, ids[1], (world) => driveGo1(world, ids, held));
+}
+
+function driveGo1(world: World, entities: readonly number[], targets: readonly number[]) {
     const t = world.storage(Transform);
     const dynamic = entities.slice(1);
     const rotations = dynamic.map(

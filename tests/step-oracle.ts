@@ -140,11 +140,11 @@ export function ragdollScene(): StepScene {
     };
 }
 
-/** spawnHumanoid as Box3D definitions: ground, then each part's geoms and hinge groups. */
+/** Go1 Box3D definitions: ground, then each part's geoms and hinge groups. */
 export function go1Scene(): StepScene {
     const model = go1Model();
     return {
-        world: { gravity: [0, -9.81, 0], timeStep: 1 / 60, subStepCount: 4 },
+        world: { gravity: [0, -9.81, 0], timeStep: 1 / 240, subStepCount: 4 },
         bodies: [
             { type: "static", position: [0, -1, 0], rotation: [0, 0, 0, 1] },
             ...model.map((b) => ({

@@ -32,7 +32,7 @@ export function op3Scene(scale: number, selfContacts = true): StepScene {
     return {
         world: {
             gravity: [0, -9.81, 0],
-            timeStep: 1 / 60,
+            timeStep: 1 / 240,
             subStepCount: OP3_SUB_STEP_COUNT,
             contactSpeed: op3Scale(scale).contactSpeed,
         },
@@ -99,7 +99,7 @@ export function op3Scene(scale: number, selfContacts = true): StepScene {
 
 const distance = (a: ArrayLike<number>, b: readonly number[]) =>
     Math.hypot(...b.map((x, i) => x - a[i]));
-const substepRate = 60 * OP3_SUB_STEP_COUNT;
+const substepRate = 240 * OP3_SUB_STEP_COUNT;
 const stops = Array.from({ length: OP3_SUB_STEP_COUNT }, (_, substep) =>
     (Object.keys(SOLVER_STAGES) as SolverStage[]).map((stage) => ({ substep, stage })),
 ).flat();
@@ -365,7 +365,7 @@ export function registerOp3Stages(count: number) {
                             }
                         }
                         batch.restore();
-                        batch.step();
+                        batch.stepPhysics();
                         previous = await oracle.step(state);
                         const { result } = portResult(rows, batch.shared(step, "final"), 0);
                         const endAngles = anglesOf(result.bodies, joints);

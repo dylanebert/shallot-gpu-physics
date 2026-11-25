@@ -13,7 +13,6 @@ import {
 } from "@dylanebert/shallot";
 import {
     PhysicsWorldDefinition,
-    StandardPhysicsPlugin,
     SyncPhysicsConstraintsSystem,
     SyncPhysicsSystem,
     setMassData,
@@ -23,13 +22,18 @@ import {
     BERKELEY_FRICTION,
     BERKELEY_GROUND_HALF_EXTENT,
     BERKELEY_JOINT_HERTZ,
-    BERKELEY_SUB_STEP_COUNT,
     berkeleyJoints,
     berkeleyModel,
     berkeleyTorques,
 } from "./berkeley-rows";
 
 import { addMenagerieShapes } from "./menagerie-shapes";
+import {
+    clearRaceDrive,
+    configureRacePhysics,
+    queueRaceDrive,
+    RacePhysicsPlugin,
+} from "./race-physics";
 
 export * from "./berkeley-rows";
 
@@ -44,7 +48,7 @@ const PendingMass = {
 
 export const BerkeleyHumanoidPlugin: Plugin = {
     name: "BerkeleyHumanoid",
-    dependencies: [StandardPhysicsPlugin],
+    dependencies: [RacePhysicsPlugin],
     recovery(world) {
         world.resource(PendingMass).composed = true;
         return recoverResource(PendingMass)(world);
@@ -79,11 +83,8 @@ export function spawnBerkeleyHumanoid(
 ): number[] {
     const state = world.resource(PendingMass);
     if (!state.composed) throw new Error("spawnBerkeleyHumanoid requires BerkeleyHumanoidPlugin");
+    configureRacePhysics(world);
     const definition = world.resource(PhysicsWorldDefinition);
-    definition.gravity = { x: 0, y: -9.81, z: 0 };
-    definition.subStepCount = BERKELEY_SUB_STEP_COUNT;
-    definition.enableContinuous = false;
-    definition.contactRecycleDistance = 0;
     definition.frictionCallback = (_world, a, idA, b, idB) =>
         idA === BERKELEY_FLOOR_MATERIAL || idB === BERKELEY_FLOOR_MATERIAL ? Math.max(a, b) : 0;
     const ground = world.create();
@@ -138,6 +139,7 @@ export function spawnBerkeleyHumanoid(
 
 /** Drop the joint-space rotor inertia when the spawned body stops driving. */
 export function releaseBerkeleyHumanoidArmature(world: World, entities: readonly number[]): void {
+    clearRaceDrive(world, entities[1]);
     const vec = ([x, y, z]: readonly number[]) => ({ x, y, z });
     for (const [i, body] of berkeleyModel(undefined, undefined, undefined, false).entries()) {
         if (body.parent < 0) continue;
@@ -150,12 +152,18 @@ export function releaseBerkeleyHumanoidArmature(world: World, entities: readonly
     }
 }
 
-/** Apply device-equivalent targets to the spawned model before a fixed step. */
+/** Set the position targets for the next frame. */
 export function applyBerkeleyHumanoidTargets(
     world: World,
     entities: readonly number[],
     targets: ArrayLike<number>,
 ): void {
+    const held = Array.from(targets);
+    const ids = Array.from(entities);
+    queueRaceDrive(world, ids[1], (world) => driveBerkeley(world, ids, held));
+}
+
+function driveBerkeley(world: World, entities: readonly number[], targets: readonly number[]) {
     const t = world.storage(Transform);
     const dynamic = entities.slice(1);
     const rotations = dynamic.map(

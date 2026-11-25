@@ -61,6 +61,7 @@ interface Addon {
         subStepCount: number,
         jointHertz: number,
         contactSpeed: number,
+        stepsPerFrame: number,
     ): object;
     command(
         handle: object,
@@ -113,6 +114,7 @@ class CudaStep {
     protected readonly handle: object;
     readonly #sizes: number[];
     readonly #subStepCount: number;
+    readonly #stepsPerFrame: number;
 
     constructor(
         readonly worldCount: number,
@@ -129,8 +131,17 @@ class CudaStep {
         if (!Number.isSafeInteger(worldCount) || worldCount < 1)
             throw new Error("World count must be a positive safe integer");
         if (worldCount > 0xffff) throw new Error("World count exceeds CUDA device limits");
-        const { subStepCount = 4, jointHertz = 60, contactSpeed = 3 } = scene;
+        const { subStepCount = 4, jointHertz = 60, contactSpeed = 3, stepsPerFrame = 1 } = scene;
+        if (
+            !Number.isInteger(subStepCount) ||
+            !Number.isInteger(stepsPerFrame) ||
+            subStepCount < 1 ||
+            stepsPerFrame < 1 ||
+            subStepCount * stepsPerFrame >= 0xffffffff
+        )
+            throw new Error("Invalid CUDA scene step counts");
         this.#subStepCount = subStepCount;
+        this.#stepsPerFrame = stepsPerFrame;
         const jointRows = words(scene.joints);
         const broad = scene.dynamicContacts
             ? initialBroad(
@@ -188,8 +199,10 @@ class CudaStep {
             subStepCount,
             jointHertz,
             contactSpeed,
+            stepsPerFrame,
         );
     }
+    /** Advance a full frame; a stage stop indexes substeps across the frame. */
     step(stop?: StageStop) {
         if (!stop) this.addon.command(this.handle, 2);
         else {
@@ -199,11 +212,19 @@ class CudaStep {
             if (
                 !Number.isInteger(stop.substep) ||
                 stop.substep < 0 ||
-                stop.substep >= this.#subStepCount ||
+                stop.substep >= this.#subStepCount * this.#stepsPerFrame ||
                 stage < 0
             )
                 throw new Error("Invalid CUDA stage stop");
             this.addon.command(this.handle, 2, stop.substep, stage);
+        }
+    }
+    /** Advance a single collision/solve, rather than a full frame. */
+    stepPhysics(stop?: StageStop) {
+        if (!stop) this.addon.command(this.handle, 2, 1);
+        else {
+            if (stop.substep >= this.#subStepCount) throw new Error("Invalid CUDA stage stop");
+            this.step(stop);
         }
     }
     capture() {

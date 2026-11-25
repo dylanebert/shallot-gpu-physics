@@ -12,6 +12,7 @@ import { menagerieContactRows } from "./menagerie-contact-rows";
 import { menagerieGeometry } from "./menagerie-geometry";
 import collisionGeometry from "./op3-collision-meshes.json";
 import data from "./op3-model.json";
+import { RACE_CONTACT_SPEED, RACE_STEPS_PER_FRAME, RACE_SUB_STEP_COUNT } from "./race-frame";
 import {
     BODY_FLOATS,
     colorJoints,
@@ -32,7 +33,7 @@ export const OP3_HOME = [
 export const OP3_CONTROL = 3.141592;
 export const OP3_GROUND_HALF_EXTENT = 50;
 export const OP3_FRICTION = 0.8;
-export const OP3_SUB_STEP_COUNT = 16;
+export const OP3_SUB_STEP_COUNT = RACE_SUB_STEP_COUNT;
 export const OP3_JOINT_HERTZ = 240;
 
 // Menagerie robotis_op3/op3.xml contact excludes, named by MJCF body.
@@ -54,7 +55,7 @@ export function op3Scale(s: number) {
         angularVelocity: s ** -0.5,
         time: s ** 0.5,
         gravity: 1,
-        contactSpeed: 3 * Math.sqrt(s),
+        contactSpeed: RACE_CONTACT_SPEED,
     };
 }
 
@@ -202,6 +203,7 @@ export function op3Rows(
     const race = scale === 1.83;
     return {
         gravity: [0, -9.81, 0],
+        stepsPerFrame: RACE_STEPS_PER_FRAME,
         subStepCount: OP3_SUB_STEP_COUNT,
         jointHertz: OP3_JOINT_HERTZ,
         contactSpeed: op3Scale(scale).contactSpeed,
