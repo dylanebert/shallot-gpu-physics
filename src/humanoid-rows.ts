@@ -1,6 +1,6 @@
 import { NO_ID } from "./broadphase";
 import { CONTACT_FLOATS, SHAPE_FLOATS, SHAPE_KIND } from "./contacts";
-import { BODY_FLOATS, colorJoints, JOINT_FLOATS, type SceneRows } from "./scene";
+import { BODY_FLOATS, colorJoints, JOINT_FLOATS, type SceneRows, writeLocalInertia } from "./scene";
 
 type V3 = [number, number, number];
 type Q4 = [number, number, number, number];
@@ -785,6 +785,7 @@ export function humanoidRows(): SceneRows {
         for (let col = 0; col < 3; col++)
             for (let row = 0; row < 3; row++)
                 bodies[o + 40 + 4 * col + row] = body.inverseInertia[row][col];
+        if (i > 0) writeLocalInertia(bodies, o, body.inertia);
         bodies.set(body.center, o + 52);
     });
     // Box3D colors joints as they are created, which public ECS authoring does in spawn order.

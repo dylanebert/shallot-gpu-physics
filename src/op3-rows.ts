@@ -12,7 +12,13 @@ import { menagerieContactRows } from "./menagerie-contact-rows";
 import { menagerieGeometry } from "./menagerie-geometry";
 import collisionGeometry from "./op3-collision-meshes.json";
 import data from "./op3-model.json";
-import { BODY_FLOATS, colorJoints, JOINT_FLOATS, type SceneRows } from "./scene";
+import {
+    BODY_FLOATS,
+    colorJoints,
+    JOINT_FLOATS,
+    type SceneRows,
+    writeLocalInertiaMatrix,
+} from "./scene";
 
 type V3 = [number, number, number];
 type Q4 = [number, number, number, number];
@@ -171,6 +177,7 @@ export function op3Rows(
         bodies.set(body.rotation, o + 4);
         bodies[o + 23] = 1;
         bodies[o + 24] = 1 / body.mass;
+        writeLocalInertiaMatrix(bodies, o, body.inertia);
         const inv = invert(body.inertia);
         for (let col = 0; col < 3; col++)
             for (let row = 0; row < 3; row++) bodies[o + 40 + 4 * col + row] = inv[row][col];

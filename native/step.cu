@@ -97,8 +97,10 @@ __device__ Matrix skew(V a) {
     return {{0, a.z, -a.y}, {-a.z, 0, a.x}, {a.y, -a.x, 0}};
 }
 struct Body {
+    // local{X,Y,Z}.xyz is the inverse tensor. Their padding holds the diagonal
+    // of the authored local tensor, and the tail holds its xy, xz, yz entries.
     Q p, q, v, w, dp, dq, mass, ix, iy, iz, localX, localY, localZ, center, torque, origin,
-        reserved;
+        inertiaOffDiagonal;
 };
 struct Joint {
     uint4 ids;
@@ -217,7 +219,11 @@ __global__ void velocities(Body *bodies, unsigned count, V gravity, const float 
     b.w = pack({__fadd_rn(b.w.x, __fmul_rn(h, dw.x)), __fadd_rn(b.w.y, __fmul_rn(h, dw.y)),
                 __fadd_rn(b.w.z, __fmul_rn(h, dw.z))}, b.w.w);
     const Q q = quat(b.dq, b.q);
-    const Matrix il = inverse({xyz(b.localX), xyz(b.localY), xyz(b.localZ)});
+    // b3IntegrateVelocitiesTask reads the original local inertia, not a second inverse.
+    const float xx = b.localX.w, yy = b.localY.w, zz = b.localZ.w;
+    const V off = xyz(b.inertiaOffDiagonal);
+    const Matrix il = xx > 0 ? Matrix{{xx, off.x, off.y}, {off.x, yy, off.z}, {off.y, off.z, zz}}
+                             : inverse({xyz(b.localX), xyz(b.localY), xyz(b.localZ)});
     const float mean = (il.x.x + il.y.y + il.z.z) / 3.0f;
     const V d = {il.x.x - mean, il.y.y - mean, il.z.z - mean};
     const float deviation =

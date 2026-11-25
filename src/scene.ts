@@ -9,6 +9,27 @@ export const BODY_LAYOUT = Object.freeze({
     linearVelocity: 8,
     angularVelocity: 12,
 });
+// Keep BODY_LAYOUT and the row stride fixed. The diagonal uses inverse-inertia
+// column padding; the off-diagonal uses the tail padding. Zero xx means absent.
+export function writeLocalInertia(
+    rows: Float32Array,
+    offset: number,
+    [xx, xy, xz, yy, yz, zz]: readonly number[],
+): void {
+    rows[offset + 43] = xx;
+    rows[offset + 47] = yy;
+    rows[offset + 51] = zz;
+    rows.set([xy, xz, yz], offset + 64);
+}
+
+export function writeLocalInertiaMatrix(
+    rows: Float32Array,
+    offset: number,
+    [x, y, z]: readonly (readonly number[])[],
+): void {
+    writeLocalInertia(rows, offset, [x[0], x[1], x[2], y[1], y[2], z[2]]);
+}
+
 export const JOINT_FLOATS = 92;
 export interface SceneRows {
     subStepCount?: number;
