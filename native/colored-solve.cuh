@@ -1,6 +1,12 @@
-// Derived from Box3D contact_solver.c and Shallot contact_wide.rs.
+// Derived from Box3D contact_solver.c, contact_solver_wide.inl and Shallot contact_wide.rs.
 // Copyright (c) 2026 Erin Catto. MIT: ../LICENSE-BOX3D.
+__device__ V wideInvRotateNormal(Q q, V n) {
+    const V t = roundedScale(2, gjkCross(xyz(q), n));
+    return roundedAdd(roundedAdd(n, roundedScale(-q.w, t)), gjkCross(xyz(q), t));
+}
+
 // Instantiated with compile-time defaults or with launch-local step settings.
+template <bool overflow>
 __device__ void solveContact(Body *bodies, Contact &c, bool useBias STEP_PARAMS) {
     if (!c.ids.w)
         return;
@@ -9,13 +15,26 @@ __device__ void solveContact(Body *bodies, Contact &c, bool useBias STEP_PARAMS)
     const auto ia = inertia(a), ib = inertia(b);
     V va = xyz(a.v), vb = xyz(b.v), wa = xyz(a.w), wb = xyz(b.w);
     const V n = xyz(c.normal);
+    const V dp = roundedAdd(xyz(b.dp), -xyz(a.dp));
+    const float normalSeparation = overflow ? 0 : gjkDot(n, dp);
+    const V normalA = overflow ? V{} : wideInvRotateNormal(a.dq, n);
+    const V normalB = overflow ? V{} : wideInvRotateNormal(b.dq, n);
     float total = 0, lever = 0;
     const V ss = a.mass.x == 0 || b.mass.x == 0 ? STATIC_SOFTNESS : CONTACT_SOFTNESS;
     for (unsigned k = 0; k < c.ids.w; ++k) {
         auto &cp = c.points[k];
         const V ra = xyz(cp.ra), rb = xyz(cp.rb);
-        const float s =
-            dot(xyz(b.dp) - xyz(a.dp) + rotate(b.dq, rb) - rotate(a.dq, ra), n) + cp.ra.w;
+        // The scalar overflow solver subtracts rotated anchors before adding dp.
+        // The wide graph solver instead projects dp and both inverse-rotated normals.
+        // Preserve the float32 operation order: cancellation here changes speculative bias.
+        float s;
+        if constexpr (overflow) {
+            const V ds = roundedAdd(dp, roundedAdd(collisionRotate(b.dq, rb), -collisionRotate(a.dq, ra)));
+            s = __fadd_rn(gjkDot(ds, n), cp.ra.w);
+        } else {
+            const float anchorSeparation = __fsub_rn(gjkDot(normalB, rb), gjkDot(normalA, ra));
+            s = __fadd_rn(__fadd_rn(normalSeparation, anchorSeparation), cp.ra.w);
+        }
         float bias = 0, ms = 1, isc = 0;
         if (s > 0)
             bias = s / STEP_INTERVAL;
@@ -90,7 +109,7 @@ __global__ void solveOverflow(Scene s STEP_PARAMS) {
         else if constexpr (mode == Warm)
             warmContact(s.bodies, c);
         else
-            solveContact(s.bodies, c, mode == Solve STEP_ARGS);
+            solveContact<true>(s.bodies, c, mode == Solve STEP_ARGS);
     }
 }
 
@@ -119,7 +138,7 @@ __global__ void colored(Scene s STEP_PARAMS) {
             else if constexpr (mode == Warm)
                 warmContact(s.bodies, c);
             else
-                solveContact(s.bodies, c, mode == Solve STEP_ARGS);
+                solveContact<false>(s.bodies, c, mode == Solve STEP_ARGS);
         }
         __syncthreads();
     }
