@@ -345,7 +345,10 @@ __device__ Manifold faceContact(Hull a, Hull b, V p, Q q, Axis axis, float limit
     int count = 0, start = inc.faceEdges[incFace], edge = start;
     do {
         const int next = inc.edges[edge].next;
-        const V v = mul(matrix, inc.vertices[inc.edges[next].origin]) + translation;
+        // b3BuildPolygon rounds the matrix products and adds translation afterward.
+        const V point = inc.vertices[inc.edges[next].origin];
+        const V xy = roundedAdd(roundedScale(point.x, matrix.x), roundedScale(point.y, matrix.y));
+        const V v = roundedAdd(roundedAdd(xy, roundedScale(point.z, matrix.z)), translation);
         buffers[0][count++] = {v, gjkDot(plane.normal, v) - plane.offset, feature(edge, 1, next, 1)};
         edge = next;
     } while (edge != start && count < maxClipPoints);
