@@ -19,15 +19,27 @@ test.skipIf(!cudaAvailable())(
         const oracle = await openStepOracle(BOX3D_SHA, go1Scene(), undefined, { lanes: 0 });
         try {
             let previous = oracle.initial;
-            // Box3D on the corrected, offset-target trajectory (shared step inputs):
-            // removing 172 moves 176 ahead of 173, so stable removal would fail.
-            const expected = new Map([
-                [126, []],
-                [127, [172, 173, 176]],
-                [128, [176, 173]],
-                [129, []],
-            ]);
-            for (let step = 0; step <= 129; step++) {
+            // Box3D on shared inputs from the offset trajectory after the revolute fixes.
+            // The old frame 127 is empty. At 247, swap-removal moves 118 ahead of 64/86/113.
+            const first = 243;
+            const expected = [
+                [],
+                [156],
+                [156, 64, 86, 113, 119, 143, 154, 171, 189],
+                [156, 64, 86, 113, 118, 143, 154, 136, 189],
+                [118, 64, 86, 113],
+                [118, 64, 86],
+                [118, 86],
+                [118, 86],
+                [118],
+                [118],
+                [118],
+                [118],
+                [118],
+                [118],
+                [],
+            ];
+            for (let step = 0; step < first + expected.length; step++) {
                 // Keep two entries alive across the swap-removal.
                 batch.setTargets(
                     Float32Array.from(
@@ -39,12 +51,12 @@ test.skipIf(!cudaAvailable())(
                 );
                 batch.applyTargets();
                 const input =
-                    step >= 126 ? portState(rows, batch.rows(), 0, 0, previous) : undefined;
+                    step >= first ? portState(rows, batch.rows(), 0, 0, previous) : undefined;
                 batch.step();
                 if (!input) continue;
                 previous = await oracle.step(input);
                 const port = portResult(rows, batch.rows(), 0).result;
-                expect(order(previous), `Box3D frame ${step}`).toEqual(expected.get(step)!);
+                expect(order(previous), `Box3D frame ${step}`).toEqual(expected[step - first]);
                 expect(order(port), `CUDA frame ${step}`).toEqual(order(previous));
                 // Replay the output-to-input path, too: it must retain the oracle's local indices.
                 expect(
