@@ -205,9 +205,9 @@ export function registerGo1Stages(count: number) {
                         ]);
                     expect(contacts(port)).toEqual(contacts(previous));
                     if (step === 189) {
-                        expect(
-                            port.contacts.filter((c) => c.color === 23).map((c) => c.id),
-                        ).toEqual([198, 203]);
+                        // Box3D on the corrected trajectory has no overflow at this frame.
+                        // The offset-target lifecycle test covers a nonempty overflow graph.
+                        expect(previous.contacts.filter((c) => c.color === 23)).toEqual([]);
                     }
                     if (step === 0) {
                         // The 50 m hull's first shallow contact has a native float32
