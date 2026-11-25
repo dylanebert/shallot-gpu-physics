@@ -595,12 +595,10 @@ for (const backend of HUMANOID_BACKENDS) {
     );
 }
 
-// The solver-stage API returns snapshots, but the pinned oracle's spread only
-// scores whole-step quantities. Report the whole steps containing crossings.
-const go1CrossingFrames = new Set([51, 222, 291]);
+// The oracle scores whole collision steps. The schedule here stresses the solver
+// at that granularity; frame-held targets are checked by the rollout tests.
 async function holdGo1(batch: Go1Backend, steps: number, perturbSpring = false) {
     const rows = go1Rows();
-    const crossings: { frame: number; count?: number; ratio?: number; discrete?: string }[] = [];
     try {
         if (perturbSpring) {
             const dampingLane = 2 * JOINT_FLOATS + 57;
@@ -628,15 +626,7 @@ async function holdGo1(batch: Go1Backend, steps: number, perturbSpring = false) 
             undefined,
             LOCALIZED && !perturbSpring,
             undefined,
-            (step, world, score) => {
-                const frame = step - 1;
-                if (world !== 0 || !go1CrossingFrames.has(frame)) return;
-                crossings.push(
-                    typeof score === "string"
-                        ? { frame, discrete: score }
-                        : { frame, count: score.exceed, ratio: largest(score.errors) },
-                );
-            },
+            undefined,
             undefined,
             QUALIFY && !perturbSpring ? 0.02 : undefined,
         );
@@ -652,7 +642,6 @@ async function holdGo1(batch: Go1Backend, steps: number, perturbSpring = false) 
                           steps,
                           worlds: WORLDS,
                           ...summary(held),
-                          crossings,
                           adapter: batch.adapter,
                       },
             ),

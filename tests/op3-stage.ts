@@ -130,7 +130,8 @@ function schedule(scale: number) {
             }
             if (probe >= 0)
                 angles[probe] = Math.PI - (probe === 10 || probe === 16 ? 0.000005 : 0.00025);
-            const rootAngle = probe === -2 ? 0.25 : probe === -1 ? Math.PI - 0.012 : 0;
+            // Start close enough to cross inversion at 1.5 rad/s in one 1/240 s step.
+            const rootAngle = probe === -2 ? 0.25 : probe === -1 ? Math.PI - 0.003 : 0;
             const turns = model.map((_, i) =>
                 i === 0 ? probe === -1 : i === probe + 1 && probe >= 0,
             );

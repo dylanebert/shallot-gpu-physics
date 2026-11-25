@@ -14,6 +14,10 @@ import { switchOperands } from "./switch-operands";
 const model = go1Model();
 const rows = go1Rows();
 const scene = go1Scene();
+// At the shorter collision interval, let each pattern drive slightly longer
+// so the stress rollout still reaches all 24 limit sides.
+const pace = 21 / 20;
+const steps = Math.ceil(GO1_STEPS * pace);
 
 const distance = (actual: ArrayLike<number>, expected: readonly number[]) =>
     Math.hypot(...expected.map((x, i) => x - actual[i]));
@@ -54,11 +58,10 @@ export function registerGo1Stages(count: number) {
                     scaled: number;
                 }[] = [];
                 const shapeIds = new Uint32Array(rows.shapes.buffer);
-                const steps = GO1_STEPS;
                 const switchReport = new SwitchReport();
                 for (let step = 0; step < steps; step++) {
                     const targets = Float32Array.from({ length: count * 12 }, (_, i) =>
-                        go1Target(step, i % 12),
+                        go1Target(Math.floor(step / pace), i % 12),
                     );
                     batch.setTargets(targets);
                     batch.applyTargets();
@@ -265,9 +268,9 @@ export function registerGo1Stages(count: number) {
         registerStageReplay(
             `${backend.name}: ${count} Go1: Box3D stages from the same rows`,
             backend.skip ?? false,
-            GO1_STEPS,
+            steps,
             replay,
-            count === 1 ? GO1_STEPS : 55,
+            count === 1 ? steps : 55,
         );
     }
 }

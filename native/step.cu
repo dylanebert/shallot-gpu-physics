@@ -136,6 +136,7 @@ static_assert(sizeof(Joint) == 92 * sizeof(float));
 constexpr float defaultH = 1.0f / 240.0f, defaultJointHertz = 60, defaultContactHertz = 30;
 constexpr float defaultContactSpeed = 3;
 constexpr float frameDt = 1.0f / 60.0f, defaultInvH = 4 * (1.0f / frameDt);
+constexpr float maxRotation = 0.25f * 3.14159265359f, defaultMaxAngularSpeed = maxRotation * 60.0f;
 struct StepTiming { float h, invH, jointHertz, contactHertz, contactSpeed; };
 __device__ Matrix inertia(const Body &b) {
     return {xyz(b.ix), xyz(b.iy), xyz(b.iz)};
@@ -397,6 +398,7 @@ struct Buffer {
 };
 struct Step {
     unsigned subStepCount, stepsPerFrame;
+    float maxAngularSpeed;
     StepTiming timing;
     Buffer rows[4], backup[4], initial[4], drives, targets;
     Buffer shapes, hulls, colors, order, offsets, contactIndex, overflowIndex, mask, states, mismatch;
@@ -542,7 +544,7 @@ void advanceStep(Step &s, unsigned substep, unsigned stage, StepEvents *profile)
             PROFILE_LAUNCH(coloredKinds<Solve>[s.variant], s.worlds, scene);
         else
             PROFILE_LAUNCH((coloredKinds<Solve, false>[s.variant]), s.worlds, scene, s.timing);
-        PROFILE_LAUNCH(positions<fixed>, blocks(nb), scene.bodies, nb, s.timing.h);
+        PROFILE_LAUNCH(positions<fixed>, blocks(nb), scene.bodies, nb, s.timing.h, s.maxAngularSpeed);
         if (i == substep && stage == 3)
             return;
         if (scene.nc) {
@@ -807,11 +809,12 @@ napi_value create(napi_env env, napi_callback_info info) {
                 s->offsets.as<unsigned>(),
                 s->hulls.as<hullSat::HullRow>(),
                 s->overflowIndex.as<unsigned>()};
+    const float dt = frameDt / s->stepsPerFrame, invDt = 1.0f / dt;
+    s->maxAngularSpeed = s->stepsPerFrame == 1 ? defaultMaxAngularSpeed : maxRotation * invDt;
     if (s->stepsPerFrame == 1 && s->subStepCount == 4 && float(jointHertz) >= defaultJointHertz) {
         s->timing = {defaultH, defaultInvH, defaultJointHertz, defaultContactHertz, float(contactSpeed)};
     } else {
         // Box3D rounds the frame interval before deriving h and inv_h separately.
-        const float dt = frameDt / s->stepsPerFrame, invDt = 1.0f / dt;
         const float h = dt / s->subStepCount, invH = s->subStepCount * invDt;
         s->timing = {h, invH, fminf(float(jointHertz), 0.25f * invH),
                      fminf(defaultContactHertz, 0.125f * invH), float(contactSpeed)};

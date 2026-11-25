@@ -38,6 +38,8 @@ export const RacePhysicsPlugin: Plugin = {
                 const { active, drives } = world.resource(RacePhysics);
                 if (!active) return;
                 const definition = world.resource(PhysicsWorldDefinition);
+                // The world may have been configured further after the bodies were spawned.
+                definition.subStepCount = RACE_SUB_STEP_COUNT;
                 definition.contactSpeed = RACE_CONTACT_SPEED;
                 definition.enableContinuous = false;
                 for (let i = 0; i < RACE_STEPS_PER_FRAME; i++) {

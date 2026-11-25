@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { nextState, OVERFLOW_COLOR, type StepResult } from "box3d-oracle/bin/step.ts";
-import { CudaGo1Batch, cudaAvailable } from "../src/cuda";
-import { go1Rows } from "../src/go1-rows";
+import { CudaPositionBatch, cudaAvailable } from "../src/cuda";
+import { GO1_HOME, GO1_KP, go1Joints, go1Model, go1Rows } from "../src/go1-rows";
 import { go1Target } from "./go1-schedule";
 import { BOX3D_SHA, go1Scene, openStepOracle, portResult, portState } from "./step-oracle";
 
@@ -14,9 +14,17 @@ const order = (r: StepResult) =>
 test.skipIf(!cudaAvailable())(
     "Go1 overflow replays in swap-remove order",
     async () => {
-        const batch = new CudaGo1Batch(1);
-        const rows = go1Rows();
-        const oracle = await openStepOracle(BOX3D_SHA, go1Scene(), undefined, { lanes: 0 });
+        // Keep the pinned contact lifecycle at the collision rate that produces it.
+        const rows = { ...go1Rows(), stepsPerFrame: 1 };
+        const model = go1Model();
+        const batch = new CudaPositionBatch(1, rows, go1Joints(model), GO1_HOME, (i) => ({
+            ...model[i].hinge!,
+            midpoint: model[i].midpoint,
+            kp: GO1_KP,
+        }));
+        const scene = go1Scene();
+        scene.world.timeStep = 1 / 60;
+        const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
         try {
             let previous = oracle.initial;
             // Native Box3D on the offset trajectory with separately rounded hull vertices.
@@ -36,7 +44,7 @@ test.skipIf(!cudaAvailable())(
                 batch.applyTargets();
                 const input =
                     step >= first ? portState(rows, batch.rows(), 0, 0, previous) : undefined;
-                batch.stepPhysics();
+                batch.step();
                 if (!input) continue;
                 previous = await oracle.step(input);
                 const port = portResult(rows, batch.rows(), 0).result;

@@ -49,7 +49,12 @@ for (const scene of [
         spawn: (w: World) => spawnOp3(w, scale),
         drive: (w: World, ids: number[]) => applyOp3Targets(w, ids, OP3_HOME, scale),
         open: () => new CudaOp3Batch(worlds, scale),
-        tip: { q: [0, 0, Math.SQRT1_2, Math.SQRT1_2], lift: 0.15 * scale },
+        tip: {
+            // At 1×, tip past the symmetric side pose to avoid a sole clipping tie
+            // before the rollout reaches the speculative-switch branch.
+            q: scale === 1 ? [0, 0, 0.8, 0.6] : [0, 0, Math.SQRT1_2, Math.SQRT1_2],
+            lift: 0.15 * scale,
+        },
     })),
 ]) {
     test.skipIf(!cudaAvailable())(
@@ -131,7 +136,7 @@ for (const scene of [
                                 step: batch.stepPhysics.bind(batch),
                                 rows: batch.rows.bind(batch),
                             };
-                            if (scale === 1 && physicsStep === 18) {
+                            if (scale === 1 && physicsStep === 1) {
                                 let stepped = false;
                                 const corruptWriteback = {
                                     ...port,
@@ -144,10 +149,10 @@ for (const scene of [
                                         if (!stepped) return snapshot;
                                         const bodies = snapshot.bodies.slice();
                                         // Corrupt the completed frame's trunk orientation, not its input.
-                                        new Float32Array(bodies.buffer).set(
-                                            [0, 0, 0, 1],
-                                            BODY_FLOATS + 4,
-                                        );
+                                        const floats = new Float32Array(bodies.buffer);
+                                        const lane = BODY_FLOATS + 4;
+                                        const q = Array.from(floats.subarray(lane, lane + 4));
+                                        floats.set(qmul([0, 1, 0, 0], q), lane);
                                         return { ...snapshot, bodies };
                                     },
                                 };

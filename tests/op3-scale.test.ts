@@ -67,7 +67,7 @@ for (const key of Object.keys(expected) as (keyof typeof expected)[]) {
         expect(factors[key]).toBeCloseTo(expected[key], 12));
 }
 
-test("OP3 rows carry the scaled contact speed", () => {
+test("OP3 race scale does not change contact speed", () => {
     expect(op3Rows(s).contactSpeed).toBe(3);
 });
 

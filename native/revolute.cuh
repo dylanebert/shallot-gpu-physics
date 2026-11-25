@@ -379,14 +379,14 @@ __device__ void solve(Body *bodies, Joint &j, bool useBias, float stepH, float j
     saveVelocity(b, vb, wb);
 }
 template <bool fixed>
-__global__ void positions(Body *bodies, unsigned count, float stepH) {
+__global__ void positions(Body *bodies, unsigned count, float stepH, float stepMaxAngularSpeed) {
     const float h = fixed ? defaultH : stepH;
+    const float maxAngularSpeed = fixed ? defaultMaxAngularSpeed : stepMaxAngularSpeed;
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count || bodies[i].mass.x == 0)
         return;
     auto &b = bodies[i];
     const float speed = length(xyz(b.v)), angularSpeed = length(xyz(b.w));
-    constexpr float maxAngularSpeed = 0.25f * 3.14159265359f * 60.0f;
     if (speed > 400)
         b.v = pack((400 / speed) * xyz(b.v));
     if (angularSpeed > maxAngularSpeed)

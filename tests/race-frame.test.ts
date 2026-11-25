@@ -26,6 +26,7 @@ test("mixed race bodies advance one frame in one world tick", async () => {
             definition.gravity = { x: 0, y: 0, z: 0 };
             // The heat builder still writes its legacy contact settings after spawning.
             definition.enableContinuous = true;
+            definition.subStepCount = 16;
             definition.contactSpeed = 3 * Math.sqrt(0.585);
             probe = world.create();
             world.add(probe, Transform, { translation: [0, 5, 0] });
@@ -40,6 +41,7 @@ test("mixed race bodies advance one frame in one world tick", async () => {
         world.tick();
         expect(world.storage(Transform).translation.x.get(probe)).toBeCloseTo(1 / 60, 6);
         const definition = world.resource(PhysicsWorldDefinition);
+        expect(definition.subStepCount).toBe(4);
         expect(definition.contactSpeed).toBe(3);
         expect(definition.enableContinuous).toBe(false);
     } finally {
@@ -60,15 +62,21 @@ test("pending race targets survive snapshot but do not drive a released body", a
         const { world } = app;
         const t = world.storage(Transform);
         const rotations = () =>
-            entities.slice(1).map((e) => [
-                t.rotation.x.get(e),
-                t.rotation.y.get(e),
-                t.rotation.z.get(e),
-                t.rotation.w.get(e),
-            ]);
+            entities
+                .slice(1)
+                .map((e) => [
+                    t.rotation.x.get(e),
+                    t.rotation.y.get(e),
+                    t.rotation.z.get(e),
+                    t.rotation.w.get(e),
+                ]);
         world.tick();
         const idle = world.snapshot();
-        applyGo1Targets(world, entities, GO1_HOME.map((q) => q + 0.4));
+        applyGo1Targets(
+            world,
+            entities,
+            GO1_HOME.map((q) => q + 0.4),
+        );
         const queued = world.snapshot();
         world.tick();
         const driven = rotations();

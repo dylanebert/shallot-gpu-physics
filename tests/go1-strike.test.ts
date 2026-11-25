@@ -84,4 +84,5 @@ test.skipIf(!cudaAvailable())(
             batch.dispose();
         }
     },
+    5_000,
 );

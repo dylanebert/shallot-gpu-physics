@@ -96,7 +96,12 @@ const schedule = [
         crossFoot: true,
     },
     {
-        pose: berkeleyModel(BERKELEY_HOME, qmul(axisAngle([1, 0, 0], 3.1), UP), [0, 2, 0]),
+        // Cross inversion in one collision pass at 6 rad/s.
+        pose: berkeleyModel(
+            BERKELEY_HOME,
+            qmul(axisAngle([1, 0, 0], Math.PI - 0.01), UP),
+            [0, 2, 0],
+        ),
         targets: BERKELEY_HOME,
         inverted: true,
     },
@@ -106,9 +111,6 @@ for (const worlds of [1, 8192]) {
     test.skipIf(!cudaAvailable())(
         `CUDA: Berkeley stages from shared inputs in ${worlds} worlds`,
         async () => {
-            // Replay every substep in one world, and 0/5/10/15 at batch width.
-            const batchStops =
-                worlds === 1 ? stops : stops.filter(({ substep }) => substep % 5 === 0);
             const batch = new CudaBerkeleyHumanoidBatch(worlds);
             const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
             try {
@@ -190,7 +192,7 @@ for (const worlds of [1, 8192]) {
                     }
                     const limits = first && "limits" in setup ? setup.limits : undefined;
                     const limited = new Set<number>();
-                    for (const stop of batchStops) {
+                    for (const stop of stops) {
                         batch.restore();
                         batch.step(stop);
                         const label = `${stop.substep}/${stop.stage}`;
@@ -331,7 +333,7 @@ for (const worlds of [1, 8192]) {
                 console.log({
                     worlds,
                     scenarios: schedule.length,
-                    stageStops: schedule.length * HOLD_STEPS * batchStops.length,
+                    stageStops: schedule.length * HOLD_STEPS * stops.length,
                     worstStage,
                     worstJoint,
                     worstPosition,
