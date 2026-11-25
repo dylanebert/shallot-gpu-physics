@@ -183,6 +183,7 @@ async function hold(
     observe?: (step: number, world: number, score: WorldStepScore["scored"][number]) => void,
     /** Perturb device rows after the oracle's input has been captured. */
     beforeStep?: (before: BatchRows) => void,
+    exclusionGuard = EXCLUSION_GUARD,
 ): Promise<Held> {
     const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
     const nativeStep = nativeSteps.wrap(oracle, scene);
@@ -422,13 +423,13 @@ async function hold(
             held.localized.push(localizedVerdict(probe, held));
         }
     }
-    // The exclusion guard, fixed with the rule, still bounds how much of a scene may be excluded.
+    // Bound how much of the scene may be excluded from the continuous verdict.
     held.consistent =
         held.discrete === 0 &&
         held.cacheDivergent === 0 &&
         held.count <= held.threshold &&
         held.ratio <= held.ratioThreshold &&
-        held.excludedSteps <= EXCLUSION_GUARD * steps * WORLDS;
+        held.excludedSteps <= exclusionGuard * steps * WORLDS;
     return held;
 }
 
@@ -636,6 +637,8 @@ async function holdGo1(batch: Go1Backend, steps: number, perturbSpring = false) 
                         : { frame, count: score.exceed, ratio: largest(score.errors) },
                 );
             },
+            undefined,
+            QUALIFY && !perturbSpring ? 0.02 : undefined,
         );
         console.log(
             JSON.stringify(
