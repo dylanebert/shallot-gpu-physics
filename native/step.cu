@@ -61,6 +61,30 @@ __device__ Matrix mul(Matrix a, Matrix b) {
 __device__ float inertiaDot(V a, V b) {
     return __fadd_rn(__fadd_rn(__fmul_rn(a.x, b.x), __fmul_rn(a.y, b.y)), __fmul_rn(a.z, b.z));
 }
+// Box3D math_functions.h: b3MulQuat rounds each product before adding it.
+// Copyright (c) 2026 Erin Catto. MIT: ../LICENSE-BOX3D.
+__device__ Q revoluteFrame(Q a, Q b) {
+    const auto lane = [&](float l, float r, float x, float y, float av, float bv) {
+        const float c = __fsub_rn(__fmul_rn(l, r), __fmul_rn(x, y));
+        return __fadd_rn(__fadd_rn(c, __fmul_rn(a.w, bv)), __fmul_rn(b.w, av));
+    };
+    return {lane(a.y, b.z, a.z, b.y, a.x, b.x), lane(a.z, b.x, a.x, b.z, a.y, b.y),
+            lane(a.x, b.y, a.y, b.x, a.z, b.z),
+            __fsub_rn(__fmul_rn(a.w, b.w), inertiaDot(xyz(a), xyz(b)))};
+}
+// The joint anchors and axes use b3RotateVector's cross/scale/add sequence.
+__device__ V revoluteRotate(Q q, V v) {
+    const auto crossRounded = [](V a, V b) -> V {
+        return {__fsub_rn(__fmul_rn(a.y, b.z), __fmul_rn(a.z, b.y)),
+                __fsub_rn(__fmul_rn(a.z, b.x), __fmul_rn(a.x, b.z)),
+                __fsub_rn(__fmul_rn(a.x, b.y), __fmul_rn(a.y, b.x))};
+    };
+    const V a = xyz(q), c = crossRounded(a, v);
+    const V t = {__fadd_rn(c.x, __fmul_rn(q.w, v.x)), __fadd_rn(c.y, __fmul_rn(q.w, v.y)),
+                 __fadd_rn(c.z, __fmul_rn(q.w, v.z))};
+    const V r = crossRounded(a, t);
+    return {__fadd_rn(v.x, 2 * r.x), __fadd_rn(v.y, 2 * r.y), __fadd_rn(v.z, 2 * r.z)};
+}
 __device__ V inertiaMul(Matrix a, V b) {
     return {inertiaDot({a.x.x, a.y.x, a.z.x}, b), inertiaDot({a.x.y, a.y.y, a.z.y}, b),
             inertiaDot({a.x.z, a.y.z, a.z.z}, b)};
@@ -183,16 +207,33 @@ __global__ void prepareJoints(const Body *bodies, Joint *joints, unsigned count)
         return;
     const auto &a = bodies[j.ids.x];
     const auto &b = bodies[j.ids.y];
-    j.qa = quat(a.q, j.localQA);
-    j.qb = quat(b.q, j.localQB);
-    j.ra = pack(rotate(a.q, xyz(j.anchorA) - xyz(a.center)));
-    j.rb = pack(rotate(b.q, xyz(j.anchorB) - xyz(b.center)));
+    const bool revolute = is<kinds>(j, 1);
+    if (revolute) {
+        j.qa = revoluteFrame(a.q, j.localQA);
+        j.qb = revoluteFrame(b.q, j.localQB);
+        j.ra = pack(revoluteRotate(a.q, xyz(j.anchorA) - xyz(a.center)));
+        j.rb = pack(revoluteRotate(b.q, xyz(j.anchorB) - xyz(b.center)));
+    } else {
+        j.qa = quat(a.q, j.localQA);
+        j.qb = quat(b.q, j.localQB);
+        j.ra = pack(rotate(a.q, xyz(j.anchorA) - xyz(a.center)));
+        j.rb = pack(rotate(b.q, xyz(j.anchorB) - xyz(b.center)));
+    }
     j.dc = pack(xyz(b.p) - xyz(a.p));
-    Q rel = quat(conjugate(j.qa), j.qb);
-    const V x = {1, 0, 0}, y = {0, 1, 0}, z = {0, 0, 1};
+    const V z = {0, 0, 1};
+    Matrix sum = {xyz(a.ix) + xyz(b.ix), xyz(a.iy) + xyz(b.iy), xyz(a.iz) + xyz(b.iz)};
+    if (revolute) {
+        const Q rel = revoluteFrame(conjugate(j.qa), j.qb);
+        j.axisX = pack(0.5f * revoluteRotate(j.qa, {rel.w, rel.z, -rel.y}));
+        j.axisY = pack(0.5f * revoluteRotate(j.qa, {-rel.z, rel.w, rel.x}));
+        const V az = revoluteRotate(j.qa, z);
+        j.axisZ = pack(az, reciprocal(inertiaDot(az, inertiaMul(sum, az))));
+        return;
+    }
+    const Q rel = quat(conjugate(j.qa), j.qb);
+    const V x = {1, 0, 0}, y = {0, 1, 0};
     j.axisX = pack(0.5f * rotate(j.qa, rel.w * x + cross(xyz(rel), x)));
     j.axisY = pack(0.5f * rotate(j.qa, rel.w * y + cross(xyz(rel), y)));
-    Matrix sum = {xyz(a.ix) + xyz(b.ix), xyz(a.iy) + xyz(b.iy), xyz(a.iz) + xyz(b.iz)};
     V az = rotate(j.qa, z), bz = rotate(j.qb, z);
     V swing = unit(cross(az, bz));
     V jac = az + sqrtf((rel.x * rel.x + rel.y * rel.y) / (rel.z * rel.z + rel.w * rel.w)) *

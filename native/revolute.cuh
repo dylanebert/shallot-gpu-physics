@@ -179,9 +179,11 @@ __device__ void solve(Body *bodies, Joint &j, bool useBias, float stepH, float j
     auto &b = bodies[j.ids.y];
     const auto ia = inertia(a), ib = inertia(b), isum = ia + ib;
     V va = xyz(a.v), vb = xyz(b.v), wa = xyz(a.w), wb = xyz(b.w);
-    const V ra = rotate(a.dq, xyz(j.ra)), rb = rotate(b.dq, xyz(j.rb));
-    const Q qa = quat(a.dq, j.qa);
-    Q qb = quat(b.dq, j.qb);
+    const bool revolute = is<kinds>(j, 1);
+    const V ra = revolute ? revoluteRotate(a.dq, xyz(j.ra)) : rotate(a.dq, xyz(j.ra));
+    const V rb = revolute ? revoluteRotate(b.dq, xyz(j.rb)) : rotate(b.dq, xyz(j.rb));
+    const Q qa = revolute ? revoluteFrame(a.dq, j.qa) : quat(a.dq, j.qa);
+    Q qb = revolute ? revoluteFrame(b.dq, j.qb) : quat(b.dq, j.qb);
     if (is<kinds>(j, 0)) {
         const V cs = useBias ? softness<fixed>(h, jointHertz) : V{0, 1, 0};
         const float mm = a.mass.x + b.mass.x;
@@ -236,7 +238,7 @@ __device__ void solve(Body *bodies, Joint &j, bool useBias, float stepH, float j
     }
     if (dot(qa, qb) < 0)
         qb = -qb;
-    const Q rel = quat(conjugate(qa), qb);
+    const Q rel = revolute ? revoluteFrame(conjugate(qa), qb) : quat(conjugate(qa), qb);
     const V cs = useBias ? softness<fixed>(h, jointHertz) : V{0, 1, 0};
     const float mm = a.mass.x + b.mass.x;
     if (j.options.w != 0) {
@@ -312,10 +314,9 @@ __device__ void solve(Body *bodies, Joint &j, bool useBias, float stepH, float j
             wb -= ds * (ib * swing);
         }
     }
-    if (is<kinds>(j, 1)) {
-        const V x = {1, 0, 0}, y = {0, 1, 0};
-        const V px = 0.5f * rotate(qa, rel.w * x + cross(xyz(rel), x));
-        const V py = 0.5f * rotate(qa, rel.w * y + cross(xyz(rel), y));
+    if (revolute) {
+        const V px = 0.5f * revoluteRotate(qa, {rel.w, rel.z, -rel.y});
+        const V py = 0.5f * revoluteRotate(qa, {-rel.z, rel.w, rel.x});
         j.axisX = pack(px);
         j.axisY = pack(py);
         const V wr = wb - wa;
