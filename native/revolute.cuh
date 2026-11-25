@@ -177,6 +177,64 @@ __device__ V pointConstraint(Matrix ia, Matrix ib, V ra, V rb, float m, V rhs) {
     const float det = inertiaDot(V{xx, xy, xz}, cx);
     return fabsf(det) > 1000 * FLT_MIN ? (1 / det) * inertiaMul({cx, cy, cz}, rhs) : V{};
 }
+// Box3D revolute_joint.c: carry scalar axial speed through the spring,
+// motor and limits, then apply the sum to angular velocity once.
+// Copyright (c) 2026 Erin Catto. MIT: ../LICENSE-BOX3D.
+__device__ V addAxial(V w, float impulse, V axis) {
+    return {__fadd_rn(w.x, __fmul_rn(impulse, axis.x)),
+            __fadd_rn(w.y, __fmul_rn(impulse, axis.y)),
+            __fadd_rn(w.z, __fmul_rn(impulse, axis.z))};
+}
+__device__ V revoluteSoft(float h, float hertz, float damping) {
+    const float omega = 2.0f * 3.14159265359f * hertz;
+    const float a1 = __fadd_rn(2 * damping, __fmul_rn(h, omega));
+    const float a2 = h * omega * a1, a3 = 1.0f / (1.0f + a2);
+    return {omega / a1, __fmul_rn(a2, a3), a3};
+}
+template <bool captureLimitMargins>
+__device__ void revoluteAxial(Joint &j, Matrix ia, Matrix ib, V &wa, V &wb, Q rel,
+                              bool useBias, float h, V constraintSoftness) {
+    const V axis = xyz(j.axisZ), ga = inertiaMul(ia, axis), gb = inertiaMul(ib, axis);
+    const float angle = twist(rel), mass = j.axisZ.w;
+    const float k = inertiaDot(axis, ga + gb);
+    float speed = inertiaDot(wb - wa, axis), impulse = 0;
+    const auto accumulate = [&](float increment) {
+        speed = __fadd_rn(speed, __fmul_rn(k, increment));
+        impulse += increment;
+    };
+    const auto delta = [=](float cdot, float bias, V s, float old) {
+        return __fsub_rn(__fmul_rn(__fmul_rn(-s.y, mass), __fadd_rn(cdot, bias)),
+                         __fmul_rn(s.z, old));
+    };
+    const V ss = revoluteSoft(h, j.options.x, j.options.y);
+    const float spring = delta(speed, __fmul_rn(ss.x, angle), ss, j.spring.x);
+    j.spring.x += spring;
+    accumulate(spring);
+    const float cap = h * j.options.z, oldMotor = j.motor.x;
+    const float motor = clamp(__fmul_rn(-mass, speed), -cap - oldMotor, cap - oldMotor);
+    j.motor.x = oldMotor + motor;
+    accumulate(motor);
+    if (j.limits.w == 0) {
+        const float lower = angle - j.limits.x, upper = j.limits.y - angle;
+        if constexpr (captureLimitMargins) {
+            j.bounds.z = lower;
+            j.bounds.w = upper;
+        }
+        const auto limit = [&](float c, float cdot, float old) {
+            const V s = c <= 0 && useBias ? constraintSoftness : V{0, 1, 0};
+            const float bias = c > 0 ? c * (1.0f / h) : s.x * c;
+            return fmaxf(delta(cdot, bias, s, old), -old);
+        };
+        const float dl = limit(lower, speed, j.bounds.x);
+        j.bounds.x += dl;
+        accumulate(dl);
+        const float du = limit(upper, -speed, j.bounds.y);
+        j.bounds.y += du;
+        impulse -= du;
+    }
+    wa = addAxial(wa, -impulse, ga);
+    wb = addAxial(wb, impulse, gb);
+}
 template <unsigned kinds, bool fixed, bool captureLimitMargins = false>
 __device__ void solve(Body *bodies, Joint &j, bool useBias, float stepH, float jointHertz) {
     const float h = fixed ? defaultH : stepH;
@@ -248,78 +306,49 @@ __device__ void solve(Body *bodies, Joint &j, bool useBias, float stepH, float j
     const Q rel = revolute ? revoluteFrame(conjugate(qa), qb) : quat(conjugate(qa), qb);
     const V cs = useBias ? softness<fixed>(h, jointHertz) : V{0, 1, 0};
     const float mm = a.mass.x + b.mass.x;
-    if (j.options.w != 0) {
+    if (j.options.w != 0 && revolute) {
+        revoluteAxial<captureLimitMargins>(j, ia, ib, wa, wb, rel, useBias, h,
+                                           revoluteSoft(h, fixed ? defaultJointHertz : jointHertz, 2));
+    } else if (j.options.w != 0) {
         const V ss = soft<fixed>(h, j.options.x, j.options.y);
         const float angle = twist(rel), cap = h * j.options.z;
-        const Q axisMass = is<kinds>(j, 2) ? j.twistAxis : j.axisZ;
-        const V axis = xyz(axisMass), iAxisA = ia * axis, iAxisB = ib * axis;
-        if (is<kinds>(j, 2)) {
-            const Matrix mass = inverse(isum);
-            // b3DeltaQuatToRotation(rel, goal), negated and rotated by qa.
-            const Q source = dot(rel, j.goal) < 0 ? -rel : rel;
-            const V rotation = 2.0f * xyz(quat(j.goal + (-source), conjugate(source)));
-            const V c = -rotate(qa, rotation);
-            const V impulse = -ss.y * (mass * (wb - wa + ss.x * c)) - ss.z * xyz(j.spring);
-            j.spring = pack(xyz(j.spring) + impulse);
-            wa -= ia * impulse;
-            wb += ib * impulse;
-            const V old = xyz(j.motor);
-            V total = old - mass * (wb - wa);
-            const float speed = length(total);
-            if (speed > cap)
-                total = (cap / speed) * total;
-            const V delta = total - old;
-            j.motor = pack(total);
-            wa -= ia * delta;
-            wb += ib * delta;
-        } else {
-            const float impulse =
-                -ss.y * axisMass.w * (dot(wb - wa, axis) + ss.x * angle) - ss.z * j.spring.x;
-            j.spring.x += impulse;
-            wa -= impulse * iAxisA;
-            wb += impulse * iAxisB;
-            const float old = j.motor.x;
-            j.motor.x = clamp(old - axisMass.w * dot(wb - wa, axis), -cap, cap);
-            const float delta = j.motor.x - old;
-            wa -= delta * iAxisA;
-            wb += delta * iAxisB;
-        }
-        // Unlimited revolutes still solve the spring and friction motor above.
-        if (is<kinds>(j, 2) || j.limits.w == 0) {
-            if constexpr (captureLimitMargins) {
-                if (is<kinds>(j, 1)) {
-                    // Snapshot the speculative switch operands in unused revolute lanes.
-                    j.bounds.z = angle - j.limits.x;
-                    j.bounds.w = j.limits.y - angle;
-                }
-            }
-            const float dl = is<kinds>(j, 2)
-                ? sphericalLimit<fixed>(angle - j.limits.x, dot(wb - wa, axis), axisMass.w,
-                                        j.bounds.x, useBias, h, jointHertz)
-                : limitImpulse<fixed>(angle - j.limits.x, dot(wb - wa, axis), axisMass.w,
-                                      j.bounds.x, useBias, h, jointHertz);
-            j.bounds.x += dl;
-            wa -= dl * iAxisA;
-            wb += dl * iAxisB;
-            const float du = is<kinds>(j, 2)
-                ? sphericalLimit<fixed>(j.limits.y - angle, dot(wa - wb, axis), axisMass.w,
-                                        j.bounds.y, useBias, h, jointHertz)
-                : limitImpulse<fixed>(j.limits.y - angle, dot(wa - wb, axis), axisMass.w,
-                                      j.bounds.y, useBias, h, jointHertz);
-            j.bounds.y += du;
-            wa += du * iAxisA;
-            wb -= du * iAxisB;
-        }
-        if (is<kinds>(j, 2)) {
-            const float swingAngle = 2.0f * atan2b(sqrtf(dot(xy(rel), xy(rel))),
-                                                  sqrtf(rel.z * rel.z + rel.w * rel.w));
-            const V swing = xyz(j.swingAxis);
-            const float ds = sphericalLimit<fixed>(j.limits.z - swingAngle, dot(wa - wb, swing),
-                                                 j.swingAxis.w, j.bounds.z, useBias, h, jointHertz);
-            j.bounds.z += ds;
-            wa += ds * (ia * swing);
-            wb -= ds * (ib * swing);
-        }
+        const V axis = xyz(j.twistAxis), iAxisA = ia * axis, iAxisB = ib * axis;
+        const Matrix mass = inverse(isum);
+        // b3DeltaQuatToRotation(rel, goal), negated and rotated by qa.
+        const Q source = dot(rel, j.goal) < 0 ? -rel : rel;
+        const V rotation = 2.0f * xyz(quat(j.goal + (-source), conjugate(source)));
+        const V c = -rotate(qa, rotation);
+        const V impulse = -ss.y * (mass * (wb - wa + ss.x * c)) - ss.z * xyz(j.spring);
+        j.spring = pack(xyz(j.spring) + impulse);
+        wa -= ia * impulse;
+        wb += ib * impulse;
+        const V old = xyz(j.motor);
+        V total = old - mass * (wb - wa);
+        const float speed = length(total);
+        if (speed > cap)
+            total = (cap / speed) * total;
+        const V delta = total - old;
+        j.motor = pack(total);
+        wa -= ia * delta;
+        wb += ib * delta;
+        const float dl = sphericalLimit<fixed>(angle - j.limits.x, dot(wb - wa, axis),
+                                               j.twistAxis.w, j.bounds.x, useBias, h, jointHertz);
+        j.bounds.x += dl;
+        wa -= dl * iAxisA;
+        wb += dl * iAxisB;
+        const float du = sphericalLimit<fixed>(j.limits.y - angle, dot(wa - wb, axis),
+                                               j.twistAxis.w, j.bounds.y, useBias, h, jointHertz);
+        j.bounds.y += du;
+        wa += du * iAxisA;
+        wb -= du * iAxisB;
+        const float swingAngle = 2.0f * atan2b(sqrtf(dot(xy(rel), xy(rel))),
+                                              sqrtf(rel.z * rel.z + rel.w * rel.w));
+        const V swing = xyz(j.swingAxis);
+        const float ds = sphericalLimit<fixed>(j.limits.z - swingAngle, dot(wa - wb, swing),
+                                             j.swingAxis.w, j.bounds.z, useBias, h, jointHertz);
+        j.bounds.z += ds;
+        wa += ds * (ia * swing);
+        wb -= ds * (ib * swing);
     }
     if (revolute) {
         const V px = 0.5f * revoluteRotate(qa, {rel.w, rel.z, -rel.y});
