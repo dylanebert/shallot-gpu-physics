@@ -19,40 +19,10 @@ test.skipIf(!cudaAvailable())(
         const oracle = await openStepOracle(BOX3D_SHA, go1Scene(), undefined, { lanes: 0 });
         try {
             let previous = oracle.initial;
-            // Native Box3D on the offset trajectory after the speculative-bias fix.
-            // At 128, swap-removal moves 194 ahead of 113/146/175.
-            const first = 125;
-            const expected = [
-                [],
-                [],
-                [107, 113, 146, 175, 194],
-                [194, 113, 146, 175, 170, 180],
-                [194, 113, 146, 175],
-                [194, 113, 146, 107],
-                [194, 107, 146],
-                [194, 107, 146],
-                [146],
-                [146],
-                [146],
-                [146],
-                [146],
-                [146, 167, 184, 194, 200],
-                [146, 167, 184, 194, 200],
-                [146, 167, 184, 194, 200],
-                [146, 167, 184, 194, 200],
-                [200, 167, 184, 194],
-                [200, 167, 184],
-                [200, 167, 184],
-                [200, 167, 184],
-                [200, 184],
-                [200, 184],
-                [200, 184],
-                [200],
-                [200],
-                [200],
-                [200],
-                [],
-            ];
+            // Native Box3D on the offset trajectory with separately rounded hull vertices.
+            // At 175, swap-removal moves 193 ahead of surviving contacts 132/144/179.
+            const first = 173;
+            const expected = [[], [130, 132, 144, 179, 193], [193, 132, 144, 179], [193, 132], []];
             for (let step = 0; step < first + expected.length; step++) {
                 // Keep two entries alive across the swap-removal.
                 batch.setTargets(
@@ -60,7 +30,7 @@ test.skipIf(!cudaAvailable())(
                         { length: 12 },
                         (_, i) =>
                             go1Target(step, i) +
-                            0.0022 * Math.sin(i * 12.9898 + Math.floor(step / 40) * 0.713),
+                            0.001 * Math.sin(i * 12.9898 + Math.floor(step / 40) * 0.713),
                     ),
                 );
                 batch.applyTargets();
