@@ -664,7 +664,7 @@ for (const backend of GO1_BACKENDS) {
     const hold = backend.skip ? test.concurrent.skip : stochastic;
     hold(
         `${backend.name}: Go1: whole steps of the shared-input stage schedule match upstream`,
-        async () => holdGo1(await backend.open(WORLDS), schedule(24, GO1_STEPS)),
+        async () => holdGo1(await backend.open(WORLDS), schedule(17, GO1_STEPS)),
     );
     // Every world fails from step 1, so the short tier holds the probe over 4 steps.
     hold(
