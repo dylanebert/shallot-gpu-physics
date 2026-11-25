@@ -193,7 +193,7 @@ __device__ V revoluteSoft(float h, float hertz, float damping) {
 }
 template <bool captureLimitMargins>
 __device__ void revoluteAxial(Joint &j, Matrix ia, Matrix ib, V &wa, V &wb, Q rel,
-                              bool useBias, float h, V constraintSoftness) {
+                              bool useBias, float h, float invH, V constraintSoftness) {
     const V axis = xyz(j.axisZ), ga = inertiaMul(ia, axis), gb = inertiaMul(ib, axis);
     const float angle = twist(rel), mass = j.axisZ.w;
     const float k = inertiaDot(axis, ga + gb);
@@ -222,7 +222,7 @@ __device__ void revoluteAxial(Joint &j, Matrix ia, Matrix ib, V &wa, V &wb, Q re
         }
         const auto limit = [&](float c, float cdot, float old) {
             const V s = c <= 0 && useBias ? constraintSoftness : V{0, 1, 0};
-            const float bias = c > 0 ? c * (1.0f / h) : s.x * c;
+            const float bias = c > 0 ? __fmul_rn(c, invH) : s.x * c;
             return fmaxf(delta(cdot, bias, s, old), -old);
         };
         const float dl = limit(lower, speed, j.bounds.x);
@@ -236,7 +236,7 @@ __device__ void revoluteAxial(Joint &j, Matrix ia, Matrix ib, V &wa, V &wb, Q re
     wb = addAxial(wb, impulse, gb);
 }
 template <unsigned kinds, bool fixed, bool captureLimitMargins = false>
-__device__ void solve(Body *bodies, Joint &j, bool useBias, float stepH, float jointHertz) {
+__device__ void solve(Body *bodies, Joint &j, bool useBias, float stepH, float jointHertz, float invH) {
     const float h = fixed ? defaultH : stepH;
     if (is<kinds>(j, 3))
         return;
@@ -307,7 +307,7 @@ __device__ void solve(Body *bodies, Joint &j, bool useBias, float stepH, float j
     const V cs = useBias ? softness<fixed>(h, jointHertz) : V{0, 1, 0};
     const float mm = a.mass.x + b.mass.x;
     if (j.options.w != 0 && revolute) {
-        revoluteAxial<captureLimitMargins>(j, ia, ib, wa, wb, rel, useBias, h,
+        revoluteAxial<captureLimitMargins>(j, ia, ib, wa, wb, rel, useBias, h, invH,
                                            revoluteSoft(h, fixed ? defaultJointHertz : jointHertz, 2));
     } else if (j.options.w != 0) {
         const V ss = soft<fixed>(h, j.options.x, j.options.y);

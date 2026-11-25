@@ -39,7 +39,7 @@ __device__ void solveContact(Body *bodies, Contact &c, bool useBias STEP_PARAMS)
             cp.stored.w = s;
         float bias = 0, ms = 1, isc = 0;
         if (s > 0)
-            bias = s / STEP_INTERVAL;
+            bias = __fmul_rn(s, STEP_INV_INTERVAL);
         else if (useBias) {
             bias = fmaxf(ss.y * ss.x * s, -PUSH_SPEED);
             ms = ss.y;
@@ -128,7 +128,7 @@ __global__ void colored(Scene s STEP_PARAMS) {
                     warm<kinds>(s.bodies, joint);
                 else
                     solve<kinds, FIXED_STEP, captureLimitMargins>(
-                        s.bodies, joint, mode == Solve, STEP_INTERVAL, JOINT_HERTZ);
+                        s.bodies, joint, mode == Solve, STEP_INTERVAL, JOINT_HERTZ, STEP_INV_INTERVAL);
             }
         // Preserve joint-before-contact dispatch order, then fence the next color.
         __syncthreads();

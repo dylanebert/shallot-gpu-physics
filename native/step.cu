@@ -135,7 +135,8 @@ static_assert(sizeof(Body) == 68 * sizeof(float));
 static_assert(sizeof(Joint) == 92 * sizeof(float));
 constexpr float defaultH = 1.0f / 240.0f, defaultJointHertz = 60, defaultContactHertz = 30;
 constexpr float defaultContactSpeed = 3;
-struct StepTiming { float h, jointHertz, contactHertz, contactSpeed; };
+constexpr float frameDt = 1.0f / 60.0f, defaultInvH = 4 * (1.0f / frameDt);
+struct StepTiming { float h, invH, jointHertz, contactHertz, contactSpeed; };
 __device__ Matrix inertia(const Body &b) {
     return {xyz(b.ix), xyz(b.iy), xyz(b.iz)};
 }
@@ -806,12 +807,12 @@ napi_value create(napi_env env, napi_callback_info info) {
                 s->hulls.as<hullSat::HullRow>(),
                 s->overflowIndex.as<unsigned>()};
     if (s->subStepCount == 4 && float(jointHertz) >= defaultJointHertz) {
-        s->timing = {defaultH, defaultJointHertz, defaultContactHertz, float(contactSpeed)};
+        s->timing = {defaultH, defaultInvH, defaultJointHertz, defaultContactHertz, float(contactSpeed)};
     } else {
         // Box3D rounds the frame interval before deriving h and inv_h separately.
-        constexpr float dt = 1.0f / 60.0f, invDt = 1.0f / dt;
-        const float h = dt / s->subStepCount, invH = s->subStepCount * invDt;
-        s->timing = {h, fminf(float(jointHertz), 0.25f * invH),
+        constexpr float invDt = 1.0f / frameDt;
+        const float h = frameDt / s->subStepCount, invH = s->subStepCount * invDt;
+        s->timing = {h, invH, fminf(float(jointHertz), 0.25f * invH),
                      fminf(defaultContactHertz, 0.125f * invH), float(contactSpeed)};
     }
     auto owner = std::make_unique<std::unique_ptr<Step>>(std::move(s));

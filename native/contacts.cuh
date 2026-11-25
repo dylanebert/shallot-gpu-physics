@@ -487,6 +487,7 @@ enum Mode { Warm, Solve, Relax, Restitution };
 #define STEP_PARAMS
 #define STEP_ARGS
 #define STEP_INTERVAL defaultH
+#define STEP_INV_INTERVAL defaultInvH
 #define JOINT_HERTZ defaultJointHertz
 #define PUSH_SPEED defaultContactSpeed
 #define STATIC_SOFTNESS defaultSoft(60, 5)
@@ -496,6 +497,7 @@ enum Mode { Warm, Solve, Relax, Restitution };
 #undef STEP_PARAMS
 #undef STEP_ARGS
 #undef STEP_INTERVAL
+#undef STEP_INV_INTERVAL
 #undef JOINT_HERTZ
 #undef STATIC_SOFTNESS
 #undef CONTACT_SOFTNESS
@@ -506,6 +508,7 @@ namespace timed {
 #define STEP_PARAMS , StepTiming timing
 #define STEP_ARGS , timing
 #define STEP_INTERVAL timing.h
+#define STEP_INV_INTERVAL timing.invH
 #define JOINT_HERTZ timing.jointHertz
 #define PUSH_SPEED timing.contactSpeed
 #define STATIC_SOFTNESS soft<false>(timing.h, 2 * timing.contactHertz, 5)
@@ -515,6 +518,7 @@ namespace timed {
 #undef STEP_PARAMS
 #undef STEP_ARGS
 #undef STEP_INTERVAL
+#undef STEP_INV_INTERVAL
 #undef JOINT_HERTZ
 #undef STATIC_SOFTNESS
 #undef CONTACT_SOFTNESS
