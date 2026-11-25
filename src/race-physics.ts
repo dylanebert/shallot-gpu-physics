@@ -12,6 +12,11 @@ import {
     RACE_SUB_STEP_COUNT,
 } from "./race-frame";
 
+// Internal observers can sample the published pose at every collision boundary.
+export const RacePhysicsStepObserver = {
+    create: (): { afterStep?: (world: World) => void } => ({}),
+};
+
 const RacePhysics = {
     create: () => ({ active: false, drives: new Map<number, (world: World) => void>() }),
 };
@@ -42,9 +47,11 @@ export const RacePhysicsPlugin: Plugin = {
                 definition.subStepCount = RACE_SUB_STEP_COUNT;
                 definition.contactSpeed = RACE_CONTACT_SPEED;
                 definition.enableContinuous = false;
+                const { afterStep } = world.resource(RacePhysicsStepObserver);
                 for (let i = 0; i < RACE_STEPS_PER_FRAME; i++) {
                     for (const drive of drives.values()) drive(world);
                     stepPhysics(world, RACE_STEP_DT, RACE_SUB_STEP_COUNT);
+                    afterStep?.(world);
                 }
                 drives.clear();
             },
