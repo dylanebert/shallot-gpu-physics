@@ -26,7 +26,7 @@ import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
 import { menagerieSceneShapes } from "./menagerie-scene";
 import { BOX3D_SHA, portResult, portState } from "./step-oracle";
 
-function op3Scene(scale: number, selfContacts = true): StepScene {
+export function op3Scene(scale: number, selfContacts = true): StepScene {
     const model = op3Model(scale);
     const bodyId = (name: string) => model.findIndex((body) => body.name === name) + 1;
     return {

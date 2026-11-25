@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { createApp, GlobalTransform, Shape, Transform, type World } from "@dylanebert/shallot";
 import { getContactData } from "@dylanebert/shallot/standard/physics";
+import type { StepResult } from "box3d-oracle/bin/step.ts";
 import {
     applyBerkeleyHumanoidTargets,
     BERKELEY_HOME,
@@ -12,7 +13,11 @@ import { CudaBerkeleyHumanoidBatch, CudaGo1Batch, CudaOp3Batch, cudaAvailable } 
 import { applyGo1Targets, GO1_HOME, Go1Plugin, go1Model, spawnGo1 } from "../src/go1";
 import { qmul, rotate } from "../src/humanoid-rows";
 import { applyOp3Targets, OP3_HOME, Op3Plugin, op3Model, spawnOp3 } from "../src/op3";
+import { OP3_CONTACT_EXCLUDES, OP3_SUB_STEP_COUNT, op3Rows } from "../src/op3-rows";
 import { BODY_FLOATS, readPose } from "../src/scene";
+import { op3Scene } from "./op3-stage";
+import { rolloutStep } from "./rollout-parity";
+import { BOX3D_SHA, openStepOracle } from "./step-oracle";
 
 const worlds = 3;
 for (const scene of [
@@ -37,6 +42,7 @@ for (const scene of [
     },
     ...[1, 1.83].map((scale) => ({
         name: `OP3 ${scale}x`,
+        scale,
         steps: 120,
         plugin: Op3Plugin,
         model: op3Model(scale),
@@ -84,6 +90,14 @@ for (const scene of [
                 },
             });
             const batch = scene.open();
+            const scale = "scale" in scene ? scene.scale : undefined;
+            const oracle =
+                scale === undefined
+                    ? undefined
+                    : await openStepOracle(BOX3D_SHA, op3Scene(scale), undefined, { lanes: 0 });
+            const rows = scale && op3Rows(scale);
+            let native: StepResult | undefined;
+            let firstSwitch: string | undefined;
             try {
                 if (initial)
                     batch.reset(
@@ -108,6 +122,21 @@ for (const scene of [
                     scene.drive(world, ids);
                     world.tick();
                     batch.applyTargets();
+                    if (oracle && rows && batch instanceof CudaOp3Batch && !firstSwitch) {
+                        const match = await rolloutStep(
+                            batch,
+                            rows,
+                            oracle,
+                            native,
+                            0,
+                            step,
+                            OP3_SUB_STEP_COUNT,
+                            OP3_CONTACT_EXCLUDES.length,
+                            1e-3,
+                        );
+                        native = match.result;
+                        firstSwitch = match.divergence;
+                    }
                     batch.step();
                     const cuda = new Float32Array(batch.bodyRows().buffer);
                     if (
@@ -139,6 +168,8 @@ for (const scene of [
                         ];
                         for (let w = 0; w < worlds; w++) {
                             const pose = readPose(cuda, (w * ids.length + i) * BODY_FLOATS);
+                            if (oracle && !firstSwitch && w > 0)
+                                expect(pose).toEqual(readPose(cuda, i * BODY_FLOATS));
                             const metres = Math.hypot(...p.map((v, j) => v - pose.position[j]));
                             const sign =
                                 q.reduce((sum, v, j) => sum + v * pose.rotation[j], 0) < 0 ? -1 : 1;
@@ -152,16 +183,25 @@ for (const scene of [
                     }
                 }
                 console.log(
-                    JSON.stringify({ scene: scene.name, landed, first, maxMetres, maxRadians }),
+                    JSON.stringify({
+                        scene: scene.name,
+                        landed,
+                        firstSwitch,
+                        standardFirst: first,
+                        maxMetres,
+                        maxRadians,
+                    }),
                 );
                 expect(landed).toBeGreaterThan(0);
                 expect(scene.steps - landed).toBeGreaterThanOrEqual(60);
                 expect(batch.validationError()).toBeUndefined();
-                expect(first).toBeUndefined();
+                if (!oracle) expect(first).toBeUndefined();
             } finally {
+                await oracle?.close();
                 batch.dispose();
                 await app.dispose();
             }
         },
+        "scale" in scene ? 120_000 : undefined,
     );
 }

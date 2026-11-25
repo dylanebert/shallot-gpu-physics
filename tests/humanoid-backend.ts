@@ -4,6 +4,7 @@ import { BODY_FLOATS, readPose, type SceneRows } from "../src/scene";
 
 export interface HumanoidBackend {
     readonly adapter: unknown;
+    readonly cuda: CudaHumanoidBatch;
     setActions(actions: Float32Array): void;
     applyActions(): void;
     writeBodies(rows: Float32Array): void;
@@ -29,6 +30,7 @@ async function openCuda(worlds: number, scene?: SceneRows): Promise<HumanoidBack
     const batch = new CudaHumanoidBatch(worlds, scene);
     return {
         adapter: { backend: "cuda" },
+        cuda: batch,
         setActions: (a) => batch.setActions(a),
         applyActions: () => batch.applyActions(),
         writeBodies: (rows) => batch.writeBodies(0, rows),

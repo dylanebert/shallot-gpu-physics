@@ -550,12 +550,18 @@ void advanceStep(Step &s, unsigned substep, unsigned stage, StepEvents *profile)
             else
                 PROFILE_LAUNCH(timed::solveOverflow<Relax>, blocks(s.worlds), scene, s.timing);
         }
+        if (i == substep && stage == 4) {
+            // As with solve, keep recording out of the ordinary rollout kernel.
+            if constexpr (fixed)
+                PROFILE_LAUNCH((coloredKinds<Relax, true, true>[s.variant]), s.worlds, scene);
+            else
+                PROFILE_LAUNCH((coloredKinds<Relax, false, true>[s.variant]), s.worlds, scene, s.timing);
+            return;
+        }
         if constexpr (fixed)
             PROFILE_LAUNCH(coloredKinds<Relax>[s.variant], s.worlds, scene);
         else
             PROFILE_LAUNCH((coloredKinds<Relax, false>[s.variant]), s.worlds, scene, s.timing);
-        if (i == substep && stage == 4)
-            return;
     }
     if (scene.nc) {
         PROFILE_LAUNCH(solveOverflow<Restitution>, blocks(s.worlds), scene);

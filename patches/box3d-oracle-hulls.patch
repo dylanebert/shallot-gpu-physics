@@ -28,12 +28,10 @@
  static void readShape(int i)
  {
  	expect("shape");
-@@ -223,6 +226,25 @@
- 		{
- 			b3Vec3 h = readVec3();
+@@ -225,6 +228,25 @@
  			scene.boxes[i] = scene.shapeKind[i] == SHAPE_BOX ? b3MakeBoxHull(h.x, h.y, h.z) : b3MakeOffsetBoxHull(h.x, h.y, h.z, readVec3());
-+			break;
-+		}
+ 			break;
+ 		}
 +		case SHAPE_TRANSFORMED_BOX:
 +		{
 +			b3Vec3 h = readVec3();
@@ -51,10 +49,39 @@
 +			for (int j = 0; j < count; ++j) points[j] = readVec3();
 +			scene.hulls[i] = b3CreateHull(points, count, 64);
 +			if (!scene.hulls[i]) fail("invalid hull points");
- 			break;
- 		}
++			break;
++		}
  		default: fail("unknown shape kind");
-@@ -598,7 +620,7 @@
+ 	}
+ 	b3ShapeDef* d = &scene.shapeDefs[i];
+@@ -419,12 +441,16 @@
+ }
+ 
+ // Contact push's s = (dot(n, dpB - dpA) + (dot(nB, rB) - dot(nA, rA))) + baseSeparation, nX = b3InvRotateVector(dqX, n).
++static int stopSubstep = -1, stopType, stopColor;
++
+ static void separationDecision(b3Contact* const* contacts, int width, const void* s, void* separated, const void* normal,
+ 							   const void* dpA, const void* dpB, const void* dqA, const void* dqB, const void* rA,
+ 							   const void* rB, const void* normalA, const void* normalB, const void* normalSeparation,
+ 							   const void* baseSeparation, const void* normalMass, int pointIndex)
+ {
+-	occurrenceStage = 1;
++	// Relax observations are opt-in, so the whole-step stochastic inventory is unchanged.
++	if (separated == NULL && (stopSubstep < 0 || stopType != 7)) return;
++	occurrenceStage = separated == NULL ? 2 : 1;
+ 	const float* M = normalMass;
+ 	const float* S = s;
+ 	float* mask = separated;
+@@ -447,7 +473,7 @@
+ 		double bound = errNormal + errA + errB + gam(3) * (fabs(NS[lane]) + dA + dB + fabs(BS[lane]));
+ 		int id = contacts[lane]->contactId;
+ 		occurrencePoint = contacts[lane]->manifolds[0].points[pointIndex].featureId;
+-		if (decide(KIND_SEPARATION, id, S[lane], 0.0, bound, windowOf(flipContacts, flipContactWindows, flipContactCount, id)))
++		if (decide(KIND_SEPARATION, id, S[lane], 0.0, bound, windowOf(flipContacts, flipContactWindows, flipContactCount, id)) && mask != NULL)
+ 			mask[lane] = mask[lane] != 0.0f ? 0.0f : 1.0f;
+ 	}
+ }
+@@ -598,7 +624,7 @@
  		const b3ShapeDef* d = &scene.shapeDefs[i];
  		if (scene.shapeKind[i] == SHAPE_CAPSULE) b3CreateCapsuleShape(body, d, &scene.capsules[i]);
  		else if (scene.shapeKind[i] == SHAPE_SPHERE) b3CreateSphereShape(body, d, &scene.spheres[i]);
@@ -63,7 +90,7 @@
  	}
  	for (int i = 0; i < scene.bodyCount; ++i)
  		if (scene.explicitMass[i]) b3Body_SetMassData(bodyIds[i], scene.massData[i]);
-@@ -734,7 +756,9 @@
+@@ -734,7 +760,9 @@
  		b3Contact* contact = world->contacts.data + i;
  		if (contact->contactId != i) continue;
  		int touching = (contact->flags & b3_contactTouchingFlag) != 0;
@@ -74,7 +101,16 @@
  		putCache(&contact->convexContact.cache);
  		fprintf(out, " %d", contact->manifoldCount);
  		for (int m = 0; m < contact->manifoldCount; ++m)
-@@ -983,10 +1007,20 @@
+@@ -801,7 +829,7 @@
+ // A stage hook to localize a red within a step: after stage `stopType` of color `stopColor` (-1 for
+ // any) in substep `stopSubstep`, every body's velocities and substep deltas and every joint's
+ // impulses are kept, and emitted with the step's result.
+-static int stopSubstep = -1, stopType, stopColor;
++
+ static b3World* stageWorld;
+ static char* stageLines;
+ static size_t stageLength;
+@@ -983,10 +1011,20 @@
  	expect("contacts");
  	int contactCount = readInt();
  	if (contactCount + freeCount != nextIndex) fail("live and free contact ids do not cover the pool");
@@ -96,7 +132,7 @@
  		if (id <= previous || id >= nextIndex) fail("contact ids must ascend within the pool");
  		if (shapeA < 0 || shapeA >= scene.shapeCount || shapeB < 0 || shapeB >= scene.shapeCount) fail("contact shape out of range");
  		if ((touching != 0) != (pointCount > 0) || pointCount > B3_MAX_MANIFOLD_POINTS) fail("a contact touches exactly when it has points");
-@@ -1032,8 +1066,26 @@
+@@ -1032,8 +1070,26 @@
  		b3LinkContact(world, contact);
  		int nonTouchingIndex = contact->localIndex;
  		addToColor(world, contact, color);
@@ -123,7 +159,7 @@
  	while (world->contacts.count < nextIndex) b3Array_Push(world->contacts, emptySlot());
  	world->contactIdPool.nextIndex = nextIndex;
  	for (int k = 0; k < freeCount; ++k)
-@@ -1310,5 +1362,7 @@
+@@ -1310,5 +1366,7 @@
  		else if (strcmp(token, "sqrtf") == 0) sqrtfCommand();
  		else fail("seeded, step, rollout, segment, decide or sqrtf expected");
  	}
@@ -131,6 +167,22 @@
 +		if (scene.hulls[i]) b3DestroyHull(scene.hulls[i]);
  	return 0;
  }
+--- a/hooks/patches.ts
++++ b/hooks/patches.ts
+@@ -137,6 +137,13 @@
+   },
+   {
+     file: "src/contact_solver_wide.inl",
++    marker: "step.contact-relax.separation",
++    optional: true,
++    anchor: "\t\t\t\t// Speculative bias, positive if separated and zero if overlapped\n",
++    addition: `\t\t\t\t// Speculative bias, positive if separated and zero if overlapped\n${STEP}\t\t\t\tif ( b3OracleSeparationDecision != NULL )\n\t\t\t\t{\n\t\t\t\t\tb3OracleSeparationDecision( c->contacts, B3_SIMD_WIDTH, &s, NULL, &cm->normal, &bA.dp, &bB.dp, &bA.dq, &bB.dq, &rA, &rB, &normalA, &normalB, &normalSeparation, &cp->baseSeparations, &cp->normalMasses, pointIndex );\n\t\t\t\t}\n#endif\n`,
++  },
++  {
++    file: "src/contact_solver_wide.inl",
+     marker: "step.contact-relax.rolling",
+     optional: true,
+     anchor: "\t\t\t\tb3FloatW mask = b3GreaterThanW( lengthSquared, b3MulAddW( epsilonW, maxImpulse, maxImpulse ) );\n",
 --- a/bin/step.ts
 +++ b/bin/step.ts
 @@ -49,7 +49,7 @@

@@ -7,6 +7,7 @@ import {
     type World,
 } from "@dylanebert/shallot";
 import { TIMEOUT } from "@dylanebert/shallot/testing";
+import type { StepResult } from "box3d-oracle/bin/step.ts";
 import {
     ACTION_COUNT,
     applyHumanoidActions,
@@ -17,8 +18,10 @@ import {
 } from "../src";
 import { CONTACT_FLOATS } from "../src/contacts";
 import { conjugate, parts, qmul, swingAngle, twistAngle } from "../src/humanoid";
-
+import { humanoidRows } from "../src/humanoid-rows";
 import { HUMANOID_BACKENDS } from "./humanoid-backend";
+import { rolloutStep } from "./rollout-parity";
+import { BOX3D_SHA, humanoidScene, openStepOracle } from "./step-oracle";
 
 setDefaultTimeout(Math.max(TIMEOUT.gpu, 120_000));
 
@@ -67,7 +70,7 @@ for (const backend of HUMANOID_BACKENDS)
     for (const count of [1, 1024]) {
         const run = backend.skip ? test.skip : test;
         run(
-            `${backend.name}: ${count} humanoids: whole-rollout smoke agrees with standard physics for ${STEPS} steps under torque`,
+            `${backend.name}: ${count} humanoids: rollout parity against native Box3D for ${STEPS} steps under torque`,
             async () => {
                 const kinds = count === 1 ? KINDS.slice(0, 1) : KINDS;
                 const references = await Promise.all(
@@ -90,6 +93,12 @@ for (const backend of HUMANOID_BACKENDS)
                 );
                 const batch = await backend.open(count);
 
+                const scene = humanoidScene();
+                const rowsForOracle = humanoidRows();
+                const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
+                const native: (StepResult | undefined)[] = kinds.map(() => undefined);
+                let firstSwitch: string | undefined;
+                let standardFirst: unknown;
                 const bodies = model.bodies.length;
                 // Each joint's extremes per schedule: revolute angle, spherical cone and twist.
                 const reached = kinds.map(() =>
@@ -111,6 +120,26 @@ for (const backend of HUMANOID_BACKENDS)
                                 world * ACTION_COUNT,
                             );
                         batch.setActions(actions);
+                        batch.applyActions();
+                        if (!firstSwitch) {
+                            for (let k = 0; k < kinds.length; k++) {
+                                const match = await rolloutStep(
+                                    batch.cuda,
+                                    rowsForOracle,
+                                    oracle,
+                                    native[k],
+                                    k,
+                                    step,
+                                    4,
+                                    0,
+                                    ROTATION_BOUND,
+                                );
+                                native[k] = match.result;
+                                if (match.divergence) {
+                                    firstSwitch ??= `world ${k}, ${match.divergence}`;
+                                }
+                            }
+                        }
                         references.forEach(({ app, entities }, k) => {
                             applyHumanoidActions(app.world, entities, schedule(kinds[k], step));
                             app.world.tick();
@@ -159,17 +188,14 @@ for (const backend of HUMANOID_BACKENDS)
                                 );
                                 maxPosition = Math.max(maxPosition, position);
                                 maxRotation = Math.max(maxRotation, rotation);
-                                if (!(position <= 1e-3 && rotation <= ROTATION_BOUND))
-                                    throw new Error(
-                                        JSON.stringify({
-                                            step,
-                                            world,
-                                            body,
-                                            position,
-                                            rotation,
-                                            gpu: gpu[world * bodies + body],
-                                            reference: target,
-                                        }),
+                                if (
+                                    !standardFirst &&
+                                    !(position <= 1e-3 && rotation <= ROTATION_BOUND)
+                                )
+                                    standardFirst = { step, world, body, position, rotation };
+                                if (!firstSwitch && world >= kinds.length)
+                                    expect(gpu[world * bodies + body]).toEqual(
+                                        gpu[(world % kinds.length) * bodies + body],
                                     );
                             }
                     }
@@ -213,6 +239,8 @@ for (const backend of HUMANOID_BACKENDS)
                         JSON.stringify({
                             worlds: count,
                             steps: STEPS,
+                            firstSwitch,
+                            standardFirst,
                             firstGround,
                             groundPairs: touched[0].size,
                             selfPairs: touched[1].size,
@@ -241,6 +269,7 @@ for (const backend of HUMANOID_BACKENDS)
                     const backendError = await batch.validationError();
                     if (backendError) throw new Error(backendError);
                 } finally {
+                    await oracle.close();
                     batch.dispose();
                     for (const { app } of references) app.dispose();
                 }
