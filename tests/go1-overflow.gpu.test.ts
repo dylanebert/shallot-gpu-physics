@@ -19,24 +19,38 @@ test.skipIf(!cudaAvailable())(
         const oracle = await openStepOracle(BOX3D_SHA, go1Scene(), undefined, { lanes: 0 });
         try {
             let previous = oracle.initial;
-            // Box3D on shared inputs from the offset trajectory after the revolute fixes.
-            // The old frame 127 is empty. At 247, swap-removal moves 118 ahead of 64/86/113.
-            const first = 243;
+            // Native Box3D on the offset trajectory after the speculative-bias fix.
+            // At 128, swap-removal moves 194 ahead of 113/146/175.
+            const first = 125;
             const expected = [
                 [],
-                [156],
-                [156, 64, 86, 113, 119, 143, 154, 171, 189],
-                [156, 64, 86, 113, 118, 143, 154, 136, 189],
-                [118, 64, 86, 113],
-                [118, 64, 86],
-                [118, 86],
-                [118, 86],
-                [118],
-                [118],
-                [118],
-                [118],
-                [118],
-                [118],
+                [],
+                [107, 113, 146, 175, 194],
+                [194, 113, 146, 175, 170, 180],
+                [194, 113, 146, 175],
+                [194, 113, 146, 107],
+                [194, 107, 146],
+                [194, 107, 146],
+                [146],
+                [146],
+                [146],
+                [146],
+                [146],
+                [146, 167, 184, 194, 200],
+                [146, 167, 184, 194, 200],
+                [146, 167, 184, 194, 200],
+                [146, 167, 184, 194, 200],
+                [200, 167, 184, 194],
+                [200, 167, 184],
+                [200, 167, 184],
+                [200, 167, 184],
+                [200, 184],
+                [200, 184],
+                [200, 184],
+                [200],
+                [200],
+                [200],
+                [200],
                 [],
             ];
             for (let step = 0; step < first + expected.length; step++) {
@@ -46,7 +60,7 @@ test.skipIf(!cudaAvailable())(
                         { length: 12 },
                         (_, i) =>
                             go1Target(step, i) +
-                            0.002 * Math.sin(i * 12.9898 + Math.floor(step / 40) * 0.713),
+                            0.0022 * Math.sin(i * 12.9898 + Math.floor(step / 40) * 0.713),
                     ),
                 );
                 batch.applyTargets();
