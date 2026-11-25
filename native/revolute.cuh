@@ -151,24 +151,31 @@ template <unsigned kinds> __device__ void warm(Body *bodies, const Joint &j) {
     saveVelocity(a, xyz(a.v) - a.mass.x * p, xyz(a.w) - ia * (cross(ra, p) + angular));
     saveVelocity(b, xyz(b.v) + b.mass.x * p, xyz(b.w) + ib * (cross(rb, p) + angular));
 }
-// Box3D's symmetric point-constraint solve: form the six entries of K and
-// apply its cofactors before scaling by the inverse determinant.
+// Box3D joint.h: b3SolvePointConstraint. Copyright (c) 2026 Erin Catto.
+// MIT: ../LICENSE-BOX3D. Apply the symmetric cofactors before dividing by det.
+__device__ float differenceOfProducts(float a, float b, float c, float d) {
+    return __fsub_rn(__fmul_rn(a, b), __fmul_rn(c, d));
+}
 __device__ V pointConstraint(Matrix ia, Matrix ib, V ra, V rb, float m, V rhs) {
-    const float axy = ra.z * ia.y.y - ra.y * ia.z.y, axz = ra.z * ia.y.z - ra.y * ia.z.z;
-    const float bxy = rb.z * ib.y.y - rb.y * ib.z.y, bxz = rb.z * ib.y.z - rb.y * ib.z.z;
-    const V ay = ra.x * ia.z - ra.z * ia.x, az = ra.y * ia.x - ra.x * ia.y;
-    const V by = rb.x * ib.z - rb.z * ib.x, bz = rb.y * ib.x - rb.x * ib.y;
-    const float xx = (axy * ra.z - axz * ra.y) + (bxy * rb.z - bxz * rb.y) + m;
-    const float yy = (ay.z * ra.x - ay.x * ra.z) + (by.z * rb.x - by.x * rb.z) + m;
-    const float zz = (az.x * ra.y - az.y * ra.x) + (bz.x * rb.y - bz.y * rb.x) + m;
-    const float xy = (ay.y * ra.z - ay.z * ra.y) + (by.y * rb.z - by.z * rb.y);
-    const float xz = (az.y * ra.z - az.z * ra.y) + (bz.y * rb.z - bz.z * rb.y);
-    const float yz = (az.z * ra.x - az.x * ra.z) + (bz.z * rb.x - bz.x * rb.z);
-    const V cx = {yy * zz - yz * yz, xz * yz - xy * zz, xy * yz - yy * xz};
-    const V cy = {cx.y, xx * zz - xz * xz, xy * xz - xx * yz};
-    const V cz = {cx.z, cy.z, xx * yy - xy * xy};
-    const float det = dot(V{xx, xy, xz}, cx);
-    return fabsf(det) > 1000 * FLT_MIN ? (1 / det) * (Matrix{cx, cy, cz} * rhs) : V{};
+    const auto d = differenceOfProducts;
+    const auto scaledDifference = [=](float a, V b, float c, V e) -> V {
+        return {d(a, b.x, c, e.x), d(a, b.y, c, e.y), d(a, b.z, c, e.z)};
+    };
+    const float axy = d(ra.z, ia.y.y, ra.y, ia.z.y), axz = d(ra.z, ia.y.z, ra.y, ia.z.z);
+    const float bxy = d(rb.z, ib.y.y, rb.y, ib.z.y), bxz = d(rb.z, ib.y.z, rb.y, ib.z.z);
+    const V ay = scaledDifference(ra.x, ia.z, ra.z, ia.x), az = scaledDifference(ra.y, ia.x, ra.x, ia.y);
+    const V by = scaledDifference(rb.x, ib.z, rb.z, ib.x), bz = scaledDifference(rb.y, ib.x, rb.x, ib.y);
+    const float xx = __fadd_rn(__fadd_rn(d(axy, ra.z, axz, ra.y), d(bxy, rb.z, bxz, rb.y)), m);
+    const float yy = __fadd_rn(__fadd_rn(d(ay.z, ra.x, ay.x, ra.z), d(by.z, rb.x, by.x, rb.z)), m);
+    const float zz = __fadd_rn(__fadd_rn(d(az.x, ra.y, az.y, ra.x), d(bz.x, rb.y, bz.y, rb.x)), m);
+    const float xy = __fadd_rn(d(ay.y, ra.z, ay.z, ra.y), d(by.y, rb.z, by.z, rb.y));
+    const float xz = __fadd_rn(d(az.y, ra.z, az.z, ra.y), d(bz.y, rb.z, bz.z, rb.y));
+    const float yz = __fadd_rn(d(az.z, ra.x, az.x, ra.z), d(bz.z, rb.x, bz.x, rb.z));
+    const V cx = {d(yy, zz, yz, yz), d(xz, yz, xy, zz), d(xy, yz, yy, xz)};
+    const V cy = {cx.y, d(xx, zz, xz, xz), d(xy, xz, xx, yz)};
+    const V cz = {cx.z, cy.z, d(xx, yy, xy, xy)};
+    const float det = inertiaDot(V{xx, xy, xz}, cx);
+    return fabsf(det) > 1000 * FLT_MIN ? (1 / det) * inertiaMul({cx, cy, cz}, rhs) : V{};
 }
 template <unsigned kinds, bool fixed, bool captureLimitMargins = false>
 __device__ void solve(Body *bodies, Joint &j, bool useBias, float stepH, float jointHertz) {
@@ -331,11 +338,8 @@ __device__ void solve(Body *bodies, Joint &j, bool useBias, float stepH, float j
     }
     const V cdot = vb + cross(wb, rb) - va - cross(wa, ra);
     const V separation = xyz(b.dp) - xyz(a.dp) + (rb - ra) + xyz(j.dc);
-    const Matrix sa = skew(ra), sb = skew(rb);
-    const Matrix k =
-        Matrix{{mm, 0, 0}, {0, mm, 0}, {0, 0, mm}} - (mul(sa, mul(ia, sa)) + mul(sb, mul(ib, sb)));
     const V rhs = cdot + cs.x * separation;
-    const V response = is<kinds>(j, 2) ? pointConstraint(ia, ib, ra, rb, mm, rhs) : inverse(k) * rhs;
+    const V response = pointConstraint(ia, ib, ra, rb, mm, rhs);
     const V p = -cs.y * response - cs.z * xyz(j.linear);
     j.linear = pack(xyz(j.linear) + p);
     va -= a.mass.x * p;
