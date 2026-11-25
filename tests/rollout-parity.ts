@@ -1,7 +1,7 @@
 import { nextState, type StepOracle, type StepResult } from "box3d-oracle/bin/step.ts";
 import type { CudaHumanoidBatch, CudaOp3Batch } from "../src/cuda";
 import type { SceneRows } from "../src/scene";
-import { nudgedSteps, occurrence, SwitchReport } from "./speculative-switches";
+import { occurrence, SwitchReport } from "./speculative-switches";
 import { portResult, portState } from "./step-oracle";
 import { switchOperands } from "./switch-operands";
 
@@ -20,13 +20,12 @@ function structure(result: StepResult) {
 
 /** Call after applying the scheduled controls, before the completed CUDA step. */
 export async function rolloutStep(
-    batch: CudaHumanoidBatch | CudaOp3Batch,
+    batch: Pick<CudaHumanoidBatch | CudaOp3Batch, "capture" | "restore" | "rows" | "step">,
     rows: SceneRows,
     oracle: StepOracle,
     previous: StepResult | undefined,
     world: number,
     step: number,
-    substeps: number,
     filterJoints: number,
     rotationBound: number,
 ) {
@@ -41,17 +40,25 @@ export async function rolloutStep(
     batch.capture();
     try {
         batch.step();
-        const result = await oracle.step(input);
+        // The adapter runs the entire step; a relax stop enables its relax decision inventory.
+        const trace = { substep: 0, stage: "relax" as const };
+        const result = await oracle.step({ ...input, stop: trace });
+        const shared = previous ? await oracle.step({ ...state, stop: trace }) : result;
         const port = portResult(rows, batch.rows(1, world), 0).result;
         // Pair, touching, manifold feature and overflow decisions precede the solver.
         const actual = structure(port).map((row) => JSON.stringify(row));
-        const expected = structure(result).map((row) => JSON.stringify(row));
         const only = (a: string[], b: string[]) => a.filter((row) => !b.includes(row));
-        if (actual.join() !== expected.join())
-            throw new Error(
-                `world ${world}, step ${step}: first divergence is contact structure; CUDA ${only(actual, expected)}; native ${only(expected, actual)}`,
-            );
-        const judgePose = (reference: StepResult) => {
+        for (const [reference, label] of [
+            [shared, "shared-input writeback"],
+            [result, "contact structure"],
+        ] as const) {
+            const expected = structure(reference).map((row) => JSON.stringify(row));
+            if (actual.join() !== expected.join())
+                throw new Error(
+                    `world ${world}, step ${step}: ${label}; CUDA ${only(actual, expected)}; native ${only(expected, actual)}`,
+                );
+        }
+        const judgePose = (reference: StepResult, label: string) => {
             for (let i = 1; i < reference.bodies.length; i++) {
                 const a = port.bodies[i],
                     b = reference.bodies[i];
@@ -66,83 +73,62 @@ export async function rolloutStep(
                     );
                 if (!(position <= 1e-3 && rotation <= rotationBound))
                     throw new Error(
-                        `world ${world}, step ${step}, body ${i}: first divergence is pose (${position} m, ${rotation} rad)`,
+                        `world ${world}, step ${step}, body ${i}: ${label} pose (${position} m, ${rotation} rad)`,
                     );
             }
         };
-        for (let substep = 0; substep < substeps; substep++) {
-            for (const stage of ["solve", "relax"] as const) {
-                const stop = { substep, stage };
-                batch.restore();
-                batch.step(stop);
-                const snapshot = batch.rows(1, world);
-                const native = await oracle.step({ ...input, stop });
-                for (const { d, margin } of switchOperands(
-                    rows,
-                    snapshot,
-                    native,
+        judgePose(shared, "shared-input writeback");
+        // The adapter's decision stream is not emitted in substep order.
+        const ordered = (reference: StepResult) =>
+            reference.decisions.toSorted((a, b) => a.substep - b.substep || a.stage - b.stage);
+        const nominalDecisions = ordered(result),
+            sharedDecisions = ordered(shared);
+        for (let i = 0; i < Math.max(nominalDecisions.length, sharedDecisions.length); i++) {
+            const d = nominalDecisions[i],
+                other = sharedDecisions[i];
+            const label = `world ${world}, step ${step}`;
+            if (!d || !other || occurrence(d) !== occurrence(other))
+                throw new Error(
+                    `${label}: missing or reordered decision operand at ${i}: ${d && occurrence(d)} / ${other && occurrence(other)}`,
+                );
+            if (![d.quantity, d.threshold, other.quantity, other.threshold].every(Number.isFinite))
+                throw new Error(`${label}: nonfinite decision operand ${occurrence(d)}`);
+            if (d.quantity > d.threshold === other.quantity > other.threshold) continue;
+            if (
+                d.kind !== "separation" &&
+                d.kind !== "revolute-lower" &&
+                d.kind !== "revolute-upper"
+            )
+                throw new Error(
+                    `${label}: first divergence is not a speculative switch: ${occurrence(d)}`,
+                );
+            if (d.stage !== 1 && d.stage !== 2)
+                throw new Error(`${label}: no stage capture for ${occurrence(d)}`);
+            const stop = {
+                substep: d.substep - 1,
+                stage: d.stage === 1 ? ("solve" as const) : ("relax" as const),
+            };
+            batch.restore();
+            batch.step(stop);
+            const snapshot = batch.rows(1, world);
+            const operand = switchOperands(rows, snapshot, shared, stop, label).find(
+                ({ d: candidate }) => occurrence(candidate) === occurrence(d),
+            );
+            if (!operand || operand.margin > 0 !== other.quantity > other.threshold)
+                throw new Error(`${label}: missing or disagreeing CUDA operand ${occurrence(d)}`);
+            const switches = new SwitchReport();
+            await switches
+                .step(oracle, input)
+                .check(
+                    result,
+                    d,
+                    other.quantity - other.threshold,
+                    `${label}, ${stop.substep}/${stop.stage}`,
                     stop,
-                    `${step}/${substep}/${stage}`,
-                )) {
-                    if (margin > 0 === d.quantity > d.threshold) continue;
-                    const switches = new SwitchReport();
-                    await switches
-                        .step(oracle, input)
-                        .check(native, d, margin, `${step}/${substep}/${stage}`, stop);
-                    const candidates = await nudgedSteps(oracle, input);
-                    for (const replay of candidates) {
-                        const candidateSide =
-                            stage === "relax"
-                                ? (await oracle.step({ ...replay.input, stop })).decisions.find(
-                                      (candidate) => occurrence(candidate) === occurrence(d),
-                                  )
-                                : undefined;
-                        const replaySide =
-                            stage === "relax"
-                                ? candidateSide && candidateSide.quantity > candidateSide.threshold
-                                : replay.sides.get(occurrence(d));
-                        if (replaySide !== margin > 0) continue;
-                        if (
-                            JSON.stringify(structure(replay.result)) !==
-                            JSON.stringify(structure(result))
-                        )
-                            continue;
-                        try {
-                            judgePose(replay.result);
-                        } catch {
-                            continue;
-                        }
-                        return { divergence: switches.firstBranchMismatch, result: replay.result };
-                    }
-                    if (stage === "relax" && d.kind === "separation") {
-                        const forced = await oracle.step({
-                            ...input,
-                            forceRelaxSeparation: {
-                                id: d.id,
-                                substep: d.substep,
-                                point: d.point,
-                                margin,
-                            },
-                        });
-                        if (
-                            forced.decisions.some(
-                                (candidate) =>
-                                    occurrence(candidate) === occurrence(d) &&
-                                    candidate.quantity === margin,
-                            ) &&
-                            JSON.stringify(structure(forced)) === JSON.stringify(structure(result))
-                        ) {
-                            judgePose(forced);
-                            return { divergence: switches.firstBranchMismatch, result: forced };
-                        }
-                    }
-                    throw new Error(
-                        `${switches.firstBranchMismatch}; no CUDA-side replay reproduced the frame`,
-                    );
-                }
-            }
+                );
+            return { result, divergence: switches.firstBranchMismatch };
         }
-        judgePose(result);
+        judgePose(result, "first divergence is");
         return { result, divergence: undefined };
     } finally {
         batch.restore();

@@ -13,7 +13,7 @@ import { CudaBerkeleyHumanoidBatch, CudaGo1Batch, CudaOp3Batch, cudaAvailable } 
 import { applyGo1Targets, GO1_HOME, Go1Plugin, go1Model, spawnGo1 } from "../src/go1";
 import { qmul, rotate } from "../src/humanoid-rows";
 import { applyOp3Targets, OP3_HOME, Op3Plugin, op3Model, spawnOp3 } from "../src/op3";
-import { OP3_CONTACT_EXCLUDES, OP3_SUB_STEP_COUNT, op3Rows } from "../src/op3-rows";
+import { OP3_CONTACT_EXCLUDES, op3Rows } from "../src/op3-rows";
 import { BODY_FLOATS, readPose } from "../src/scene";
 import { op3Scene } from "./op3-stage";
 import { rolloutStep } from "./rollout-parity";
@@ -123,6 +123,40 @@ for (const scene of [
                     world.tick();
                     batch.applyTargets();
                     if (oracle && rows && batch instanceof CudaOp3Batch && !firstSwitch) {
+                        if (scale === 1 && step === 18) {
+                            let stepped = false;
+                            const corruptWriteback = {
+                                capture: () => batch.capture(),
+                                restore: () => batch.restore(),
+                                step: () => {
+                                    batch.step();
+                                    stepped = true;
+                                },
+                                rows: (count: number, first: number) => {
+                                    const snapshot = batch.rows(count, first);
+                                    if (!stepped) return snapshot;
+                                    const bodies = snapshot.bodies.slice();
+                                    // Corrupt the completed frame's trunk orientation, not its input.
+                                    new Float32Array(bodies.buffer).set(
+                                        [0, 0, 0, 1],
+                                        BODY_FLOATS + 4,
+                                    );
+                                    return { ...snapshot, bodies };
+                                },
+                            };
+                            await expect(
+                                rolloutStep(
+                                    corruptWriteback,
+                                    rows,
+                                    oracle,
+                                    native,
+                                    0,
+                                    step,
+                                    OP3_CONTACT_EXCLUDES.length,
+                                    1e-3,
+                                ),
+                            ).rejects.toThrow("shared-input writeback pose");
+                        }
                         const match = await rolloutStep(
                             batch,
                             rows,
@@ -130,7 +164,7 @@ for (const scene of [
                             native,
                             0,
                             step,
-                            OP3_SUB_STEP_COUNT,
+
                             OP3_CONTACT_EXCLUDES.length,
                             1e-3,
                         );

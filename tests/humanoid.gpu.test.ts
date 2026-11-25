@@ -130,13 +130,13 @@ for (const backend of HUMANOID_BACKENDS)
                                     native[k],
                                     k,
                                     step,
-                                    4,
+
                                     0,
                                     ROTATION_BOUND,
                                 );
                                 native[k] = match.result;
                                 if (match.divergence) {
-                                    firstSwitch ??= `world ${k}, ${match.divergence}`;
+                                    firstSwitch ??= match.divergence;
                                 }
                             }
                         }
