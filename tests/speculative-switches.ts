@@ -130,16 +130,18 @@ export class SwitchReport {
             reference: async (nearest: StepResult, stop?: StepState["stop"]) => {
                 if (!mismatchCount) return nearest;
                 const discrete = (result: StepResult) =>
-                    JSON.stringify(
+                    JSON.stringify([
+                        result.joints.map((j) => j.color),
                         result.contacts.map((c) => [
                             c.id,
                             c.shapeA,
                             c.shapeB,
                             c.touching,
+                            c.color,
                             c.overflowIndex,
                             c.manifold?.points.map((p) => p.featureId),
                         ]),
-                    );
+                    ]);
                 const nominal = stop ? await oracle.step(state) : nearest;
                 const matches = (base: StepResult, candidate: StepResult) => {
                     const expected = new Map(

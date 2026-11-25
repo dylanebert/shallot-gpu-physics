@@ -76,3 +76,24 @@ test("a replay cannot justify a switch by changing another decision", async () =
         "preserved nominal contact structure and other decisions",
     );
 });
+
+test("a replacement replay preserves contact and joint graph colours", async () => {
+    const contact = { id: decision.id, shapeA: 0, shapeB: 1, touching: true, color: 21, cache: [] };
+    const joint = { color: 0, impulses: [] };
+    const nominal = { ...nearest, contacts: [contact], joints: [joint] };
+    for (const change of ["none", "contact", "joint"]) {
+        const replay = {
+            ...nominal,
+            contacts: [{ ...contact, color: change === "contact" ? 22 : contact.color }],
+            joints: [{ ...joint, color: change === "joint" ? 1 : joint.color }],
+            decisions: [{ ...decision, quantity: 0 }],
+        };
+        const switches = new SwitchReport().step({ step: async () => replay }, state);
+        await switches.check(nominal, decision, 0, "target switch");
+        if (change === "none") expect(await switches.reference(nominal)).toBe(replay);
+        else
+            await expect(switches.reference(nominal)).rejects.toThrow(
+                "preserved nominal contact structure and other decisions",
+            );
+    }
+});
