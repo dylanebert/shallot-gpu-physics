@@ -19,6 +19,16 @@ __device__ V collisionRotate(Q q, V p) {
     const V v = xyz(q);
     return roundedAdd(p, roundedScale(2, gjkCross(v, roundedAdd(gjkCross(v, p), roundedScale(q.w, p)))));
 }
+// Match b3InvMulWorldTransforms before GJK's float32 progress and support tests.
+__device__ Q collisionInvMulQuat(Q a, Q b) {
+    const V t = roundedAdd(gjkCross(xyz(b), xyz(a)), roundedScale(a.w, xyz(b)));
+    return pack(roundedAdd(t, roundedScale(-b.w, xyz(a))),
+                __fadd_rn(__fmul_rn(a.w, b.w), gjkDot(xyz(a), xyz(b))));
+}
+__device__ V collisionInvRotate(Q q, V p) {
+    const V v = xyz(q);
+    return roundedAdd(p, roundedScale(2, gjkCross(v, roundedAdd(gjkCross(v, p), roundedScale(-q.w, p)))));
+}
 // GJK and SAT use Box3D's matrix transform, independently of solver FMAD.
 __device__ Matrix boxSupportRotation(Q q) {
     const float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z, xy = q.x * q.y, xz = q.x * q.z,

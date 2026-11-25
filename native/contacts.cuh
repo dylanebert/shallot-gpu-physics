@@ -294,8 +294,10 @@ __global__ void prepareContacts(Scene s) {
     const auto &sa = s.shapes[shapes.x];
     const auto &sb = s.shapes[shapes.y];
     const V originAB = roundedAdd(xyz(a.origin), -xyz(b.origin));
-    const Q relativeQ = invMulQuat(a.q, b.q);
-    const V relativeP = invRotate(a.q, -originAB);
+    // The hull queries use Box3D's separately rounded relative frame.
+    const bool hullPair = sa.info.y == 3 || sb.info.y == 3;
+    const Q relativeQ = hullPair ? collisionInvMulQuat(a.q, b.q) : invMulQuat(a.q, b.q);
+    const V relativeP = hullPair ? collisionInvRotate(a.q, -originAB) : invRotate(a.q, -originAB);
     const V center = rotate(relativeQ, xyz(sb.a)) + relativeP;
     P cache = {c.material.w, c.normal.w};
     const V end = rotate(relativeQ, xyz(sb.b)) + relativeP;
