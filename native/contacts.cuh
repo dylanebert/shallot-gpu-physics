@@ -277,7 +277,7 @@ __device__ V perpendicular(V n) {
     return fabsf(n.x) > 0.5f ? unit({n.y, -n.x, 0}) : unit({0, n.z, -n.y});
 }
 // Fields are read and written in place: a copy of the row, indexed by point, lives in local memory.
-__global__ void prepareContacts(Scene s, bool roundBaseSeparation) {
+__global__ void prepareContacts(Scene s) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= s.worlds * s.nc || !(s.contacts[i].shapes.z & 1))
         return;
@@ -365,7 +365,9 @@ __global__ void prepareContacts(Scene s, bool roundBaseSeparation) {
     }
     const auto ia = inertia(a), ib = inertia(b);
     const float mm = a.mass.x + b.mass.x;
-    const V centerA = rotate(a.q, xyz(a.center)), centerB = rotate(b.q, xyz(b.center));
+    const V centerA = rotate(a.q, xyz(a.center));
+    // Box3D contact.c:868 shifts the manifold by the separately rounded rotation.
+    const V centerB = collisionRotate(b.q, xyz(b.center));
     Point points[maxManifoldPoints];
     V sumA{}, sumB{};
     float weight = 0;
@@ -379,11 +381,8 @@ __global__ void prepareContacts(Scene s, bool roundBaseSeparation) {
             if (c.points[j].stored.y == mp.feature)
                 old = c.points[j].stored.x;
         auto &p = points[k];
-        // The wide solver rounds the anchor projection before subtracting it.
-        // At 240 Hz, even one ULP here is amplified by the speculative bias.
-        const float baseSeparation = roundBaseSeparation
-            ? __fsub_rn(mp.separation, gjkDot(roundedAdd(rb, -ra), n))
-            : mp.separation - dot(rb - ra, n);
+        // Box3D rounds the anchor projection before subtracting it at every cadence.
+        const float baseSeparation = __fsub_rn(mp.separation, gjkDot(roundedAdd(rb, -ra), n));
         p.ra = pack(ra, baseSeparation);
         p.rb = pack(rb, reciprocal(mm + dot(an, ia * an) + dot(bn, ib * bn)));
         p.impulse = {old, 0, dot(n, xyz(b.v) + cross(xyz(b.w), rb) - xyz(a.v) - cross(xyz(a.w), ra)), 0};
