@@ -1,0 +1,2 @@
+stage: 8
+finding: native/contacts.cuh:368 still rotates centerA with contraction, but pinned Box3D contact.c:867–878 uses the same separately rounded rotation and componentwise subtraction for both anchors. The collision-274 evidence supports the B fix, not an A/B asymmetry; the green qualification does not establish that A matches.
