@@ -27,10 +27,17 @@ test.skipIf(!cudaAvailable())(
         const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
         try {
             let previous = oracle.initial;
-            // Native Box3D on the offset trajectory with separately rounded hull vertices.
-            // At 175, swap-removal moves 193 ahead of surviving contacts 132/144/179.
-            const first = 173;
-            const expected = [[], [130, 132, 144, 179, 193], [193, 132, 144, 179], [193, 132], []];
+            // Native Box3D on the offset trajectory. At 148, swap-removal moves
+            // 27 and 126 ahead of surviving contact 159.
+            const first = 143;
+            const expected = [
+                [],
+                [60, 94],
+                [60, 94, 166, 176, 179],
+                [60, 94, 166, 176, 179, 24, 27, 33, 183],
+                [60, 94, 166, 176, 159, 24, 27, 126],
+                [60, 94, 27, 126, 159],
+            ];
             for (let step = 0; step < first + expected.length; step++) {
                 // Keep two entries alive across the swap-removal.
                 batch.setTargets(
@@ -38,7 +45,7 @@ test.skipIf(!cudaAvailable())(
                         { length: 12 },
                         (_, i) =>
                             go1Target(step, i) +
-                            0.001 * Math.sin(i * 12.9898 + Math.floor(step / 40) * 0.713),
+                            0.001 * Math.sin(i * 12.9898 + Math.floor(step / 40) * 0.713 + 1),
                     ),
                 );
                 batch.applyTargets();
