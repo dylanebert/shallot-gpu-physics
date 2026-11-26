@@ -513,7 +513,7 @@ void advanceStep(Step &s, unsigned substep, unsigned stage, StepEvents *profile)
         PROFILE_LAUNCH(prepareKinds[s.variant], blocks(nj), scene.bodies, scene.joints, nj);
     if (scene.nc) {
         PROFILE_LAUNCH(updatePairs, blocks(s.worlds), scene);
-        PROFILE_LAUNCH(prepareContacts, blocks(s.worlds * scene.nc), scene);
+        PROFILE_LAUNCH(prepareContacts, blocks(s.worlds * scene.nc), scene, s.stepsPerFrame > 1);
         PROFILE_LAUNCH(updateGraph, blocks(s.worlds), scene);
     }
     for (unsigned i = 0; i < s.subStepCount; ++i) {
