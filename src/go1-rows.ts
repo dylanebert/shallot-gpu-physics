@@ -311,6 +311,7 @@ export function go1Rows(groundHalfExtent = GO1_GROUND_HALF_EXTENT): SceneRows {
         );
         bodies.set(body.rotation, o + 4);
         bodies[o + 23] = 1;
+        // Rounding mass first as in Box3D body.c:1911,1918 raised Go1's floor ratio from 0.904610 to 1.645027.
         bodies[o + 24] = 1 / body.mass;
         writeLocalInertiaMatrix(bodies, o, body.inertia);
         const inv = invert(body.inertia);

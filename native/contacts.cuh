@@ -365,6 +365,7 @@ __global__ void prepareContacts(Scene s) {
     }
     const auto ia = inertia(a), ib = inertia(b);
     const float mm = a.mass.x + b.mass.x;
+    // Unlike Box3D contact.c:867–878, A still contracts; matching it raised Go1's floor ratio from 0.904610 to 4.768243.
     const V centerA = rotate(a.q, xyz(a.center));
     // Box3D contact.c:868 shifts the manifold by the separately rounded rotation.
     const V centerB = collisionRotate(b.q, xyz(b.center));
