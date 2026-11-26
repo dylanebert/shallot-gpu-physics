@@ -167,7 +167,7 @@ void testWarmStart() {
     c.shapes = {0, 1, 1, 0};
     const auto prepare = [&](float x) {
         s.bodies[1].origin.x = x;
-        prepareContacts<<<1, 1>>>(s);
+        prepareContacts<<<1, 1>>>(s, false);
         check(cudaDeviceSynchronize());
     };
     const auto store = [&] {
