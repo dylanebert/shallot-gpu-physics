@@ -278,13 +278,18 @@ __device__ V perpendicular(V n) {
 }
 // Fields are read and written in place: a copy of the row, indexed by point, lives in local memory.
 __global__ void prepareContacts(Scene s) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= s.worlds * s.nc || !(s.contacts[i].shapes.z & 1))
+    const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= s.worlds * s.nc)
+        return;
+    // Neighboring lanes visit the same pair in different worlds.
+    const unsigned world = t % s.worlds;
+    const unsigned i = world * s.nc + t / s.worlds;
+    if (!(s.contacts[i].shapes.z & 1))
         return;
     Contact &c = s.contacts[i];
     const uint4 ids = c.ids, shapes = c.shapes;
     unsigned flags = shapes.z;
-    if (!fatOverlap(s.broad + (i / s.nc) * s.broadStride, shapes.x, shapes.y)) {
+    if (!fatOverlap(s.broad + world * s.broadStride, shapes.x, shapes.y)) {
         c.shapes.z = flags | 4;
         c.ids.w = 0;
         return;
