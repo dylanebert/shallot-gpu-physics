@@ -508,6 +508,7 @@ void advanceStep(Step &s, unsigned substep, unsigned stage, StepEvents *profile)
     if (profile) profile->end();
     const unsigned nb = s.worlds * s.nb, nj = s.worlds * s.nj;
     const auto scene = s.scene;
+    const unsigned coloredBlocks = (s.worlds + 1) / 2;
     PROFILE_LAUNCH(prepareBodies, blocks(nb), scene.bodies, nb);
     if (nj)
         PROFILE_LAUNCH(prepareKinds[s.variant], blocks(nj), scene.bodies, scene.joints, nj);
@@ -523,7 +524,7 @@ void advanceStep(Step &s, unsigned substep, unsigned stage, StepEvents *profile)
             return;
         if (scene.nc)
             PROFILE_LAUNCH(solveOverflow<Warm>, blocks(s.worlds), scene);
-        PROFILE_LAUNCH(coloredKinds<Warm>[s.variant], s.worlds, scene);
+        PROFILE_LAUNCH(coloredKinds<Warm>[s.variant], coloredBlocks, scene);
         if (i == substep && stage == 1)
             return;
         if (scene.nc) {
@@ -535,15 +536,15 @@ void advanceStep(Step &s, unsigned substep, unsigned stage, StepEvents *profile)
         if (i == substep && stage == 2) {
             // Keep ordinary solve kernels separate from snapshot instrumentation.
             if constexpr (fixed)
-                PROFILE_LAUNCH((coloredKinds<Solve, true, true>[s.variant]), s.worlds, scene);
+                PROFILE_LAUNCH((coloredKinds<Solve, true, true>[s.variant]), coloredBlocks, scene);
             else
-                PROFILE_LAUNCH((coloredKinds<Solve, false, true>[s.variant]), s.worlds, scene, s.timing);
+                PROFILE_LAUNCH((coloredKinds<Solve, false, true>[s.variant]), coloredBlocks, scene, s.timing);
             return;
         }
         if constexpr (fixed)
-            PROFILE_LAUNCH(coloredKinds<Solve>[s.variant], s.worlds, scene);
+            PROFILE_LAUNCH(coloredKinds<Solve>[s.variant], coloredBlocks, scene);
         else
-            PROFILE_LAUNCH((coloredKinds<Solve, false>[s.variant]), s.worlds, scene, s.timing);
+            PROFILE_LAUNCH((coloredKinds<Solve, false>[s.variant]), coloredBlocks, scene, s.timing);
         PROFILE_LAUNCH(positions<fixed>, blocks(nb), scene.bodies, nb, s.timing.h, s.maxAngularSpeed);
         if (i == substep && stage == 3)
             return;
@@ -556,19 +557,19 @@ void advanceStep(Step &s, unsigned substep, unsigned stage, StepEvents *profile)
         if (i == substep && stage == 4) {
             // As with solve, keep recording out of the ordinary rollout kernel.
             if constexpr (fixed)
-                PROFILE_LAUNCH((coloredKinds<Relax, true, true>[s.variant]), s.worlds, scene);
+                PROFILE_LAUNCH((coloredKinds<Relax, true, true>[s.variant]), coloredBlocks, scene);
             else
-                PROFILE_LAUNCH((coloredKinds<Relax, false, true>[s.variant]), s.worlds, scene, s.timing);
+                PROFILE_LAUNCH((coloredKinds<Relax, false, true>[s.variant]), coloredBlocks, scene, s.timing);
             return;
         }
         if constexpr (fixed)
-            PROFILE_LAUNCH(coloredKinds<Relax>[s.variant], s.worlds, scene);
+            PROFILE_LAUNCH(coloredKinds<Relax>[s.variant], coloredBlocks, scene);
         else
-            PROFILE_LAUNCH((coloredKinds<Relax, false>[s.variant]), s.worlds, scene, s.timing);
+            PROFILE_LAUNCH((coloredKinds<Relax, false>[s.variant]), coloredBlocks, scene, s.timing);
     }
     if (scene.nc) {
         PROFILE_LAUNCH(solveOverflow<Restitution>, blocks(s.worlds), scene);
-        PROFILE_LAUNCH(colored<Restitution>, s.worlds, scene);
+        PROFILE_LAUNCH(colored<Restitution>, coloredBlocks, scene);
         PROFILE_LAUNCH(storeOverflowContacts, blocks(s.worlds), scene);
         PROFILE_LAUNCH(storeContacts, blocks(s.worlds * scene.nc), scene);
     }

@@ -121,19 +121,22 @@ __global__ void solveOverflow(Scene s STEP_PARAMS) {
 
 template <Mode mode, unsigned kinds = 0, bool captureLimitMargins = false>
 __global__ void colored(Scene s STEP_PARAMS) {
-    const unsigned world = blockIdx.x, lane = threadIdx.x;
-    __shared__ unsigned counts[23];
+    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned world = blockIdx.x * 2 + warp;
+    if (world >= s.worlds)
+        return;
+    __shared__ unsigned counts[2][23];
     if (lane < 23)
-        counts[lane] = s.nc ? index(s, world, lane)[0] : 0;
-    __syncthreads();
+        counts[warp][lane] = s.nc ? index(s, world, lane)[0] : 0;
+    __syncwarp();
     for (unsigned i = 0; i < s.colorCount; ++i) {
         const unsigned color = s.colors[i];
-        const unsigned count = counts[color];
+        const unsigned count = counts[warp][color];
         const unsigned start = s.offsets[color], end = s.offsets[color + 1];
         if (!count && (mode == Restitution || start == end))
             continue;
         if constexpr (mode != Restitution)
-            for (unsigned j = start + lane; j < end; j += 64) {
+            for (unsigned j = start + lane; j < end; j += 32) {
                 auto &joint = s.joints[world * s.nj + s.order[j]];
                 if constexpr (mode == Warm)
                     warm<kinds>(s.bodies, joint);
@@ -142,9 +145,9 @@ __global__ void colored(Scene s STEP_PARAMS) {
                         s.bodies, joint, mode == Solve, STEP_INTERVAL, JOINT_HERTZ, STEP_INV_INTERVAL);
             }
         // Preserve joint-before-contact dispatch order, then fence the next color.
-        __syncthreads();
+        __syncwarp();
         const auto list = count ? index(s, world, color) : nullptr;
-        for (unsigned j = lane; j < count; j += 64) {
+        for (unsigned j = lane; j < count; j += 32) {
             auto &c = s.contacts[list[j + 1]];
             if constexpr (mode == Restitution)
                 restituteContact(s.bodies, c);
@@ -153,6 +156,6 @@ __global__ void colored(Scene s STEP_PARAMS) {
             else
                 solveContact<false, captureLimitMargins>(s.bodies, c, mode == Solve STEP_ARGS);
         }
-        __syncthreads();
+        __syncwarp();
     }
 }
