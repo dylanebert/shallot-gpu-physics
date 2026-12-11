@@ -73,7 +73,11 @@ __device__ void solveContact(Body *bodies, Contact &c, bool useBias STEP_PARAMS)
             wb += ib * delta;
         }
         const float twistMax = friction * lever, oldTwist = c.friction.w;
-        c.friction.w = clamp(oldTwist - c.friction.z * dot(n, wb - wa), -twistMax, twistMax);
+        const V dw = wb - wa;
+        // Pinned: under -fmad=true the compiler chose which product to round by the shape of
+        // the colored loop, and a loop change flipped it by one ULP (f69a1d0).
+        const float twistSpeed = __fmaf_rn(n.z, dw.z, __fmaf_rn(n.x, dw.x, __fmul_rn(n.y, dw.y)));
+        c.friction.w = clamp(oldTwist - c.friction.z * twistSpeed, -twistMax, twistMax);
         const V twist = (c.friction.w - oldTwist) * n;
         wa -= ia * twist;
         wb += ib * twist;
@@ -118,9 +122,16 @@ __global__ void solveOverflow(Scene s STEP_PARAMS) {
 template <Mode mode, unsigned kinds = 0, bool captureLimitMargins = false>
 __global__ void colored(Scene s STEP_PARAMS) {
     const unsigned world = blockIdx.x, lane = threadIdx.x;
+    __shared__ unsigned counts[23];
+    if (lane < 23)
+        counts[lane] = s.nc ? index(s, world, lane)[0] : 0;
+    __syncthreads();
     for (unsigned i = 0; i < s.colorCount; ++i) {
         const unsigned color = s.colors[i];
+        const unsigned count = counts[color];
         const unsigned start = s.offsets[color], end = s.offsets[color + 1];
+        if (!count && (mode == Restitution || start == end))
+            continue;
         if constexpr (mode != Restitution)
             for (unsigned j = start + lane; j < end; j += 64) {
                 auto &joint = s.joints[world * s.nj + s.order[j]];
@@ -132,8 +143,8 @@ __global__ void colored(Scene s STEP_PARAMS) {
             }
         // Preserve joint-before-contact dispatch order, then fence the next color.
         __syncthreads();
-        const auto list = s.nc ? index(s, world, color) : nullptr;
-        for (unsigned j = lane; list && j < list[0]; j += 64) {
+        const auto list = count ? index(s, world, color) : nullptr;
+        for (unsigned j = lane; j < count; j += 64) {
             auto &c = s.contacts[list[j + 1]];
             if constexpr (mode == Restitution)
                 restituteContact(s.bodies, c);
