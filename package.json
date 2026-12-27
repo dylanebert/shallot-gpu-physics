@@ -17,9 +17,9 @@
     ],
     "type": "module",
     "sideEffects": false,
-    "packageManager": "bun@1.4.3",
+    "packageManager": "bun@1.5.0",
     "engines": {
-        "bun": ">=1.4.3"
+        "bun": ">=1.5.0"
     },
     "exports": {
         ".": "./src/index.ts",
@@ -51,7 +51,7 @@
     "devDependencies": {
         "@biomejs/biome": "^2.5.13",
         "@dylanebert/shallot": "0.10.3",
-        "@types/bun": "^1.4.3",
+        "@types/bun": "^1.5.0",
         "box3d-oracle": "github:dylanebert/box3d-oracle#38add75e67721c7a6f6cc95289b76d42caeff4a2"
     },
     "patchedDependencies": {
