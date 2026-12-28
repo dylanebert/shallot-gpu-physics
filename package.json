@@ -43,14 +43,14 @@
         "bench": "bun bench/go1-cuda.ts"
     },
     "peerDependencies": {
-        "@dylanebert/shallot": "^0.10.3"
+        "@dylanebert/shallot": "^0.11.1"
     },
     "dependencies": {
         "node-api-headers": "1.9.0"
     },
     "devDependencies": {
         "@biomejs/biome": "^2.5.13",
-        "@dylanebert/shallot": "0.10.3",
+        "@dylanebert/shallot": "0.11.1",
         "@types/bun": "^1.5.0",
         "box3d-oracle": "github:dylanebert/box3d-oracle#38add75e67721c7a6f6cc95289b76d42caeff4a2"
     },
