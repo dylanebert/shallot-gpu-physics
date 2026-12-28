@@ -13,6 +13,8 @@ concurrency:
 jobs:
   physics:
     runs-on: ubuntu-latest
+    env:
+      CC: clang
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
