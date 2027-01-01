@@ -391,7 +391,7 @@ __global__ void prepareContacts(Scene s) {
         const float baseSeparation = __fsub_rn(mp.separation, gjkDot(roundedAdd(rb, -ra), n));
         p.ra = pack(ra, baseSeparation);
         p.rb = pack(rb, reciprocal(mm + dot(an, ia * an) + dot(bn, ib * bn)));
-        p.impulse = {old, 0, dot(n, xyz(b.v) + cross(xyz(b.w), rb) - xyz(a.v) - cross(xyz(a.w), ra)), 0};
+        p.impulse = {old, 0, 0, 0};
         p.stored = {old, mp.feature, mp.separation, 0};
         const float w = clamp(2.0f - mp.separation * (1.0f / speculative), 1e-10f, 1);
         sumA += w * ra;
@@ -443,33 +443,6 @@ __device__ void warmContact(Body *bodies, const Contact &c) {
     saveVelocity(a, va, wa);
     saveVelocity(b, vb, wb);
 }
-__device__ void restituteContact(Body *bodies, Contact &c) {
-    if (!c.ids.w || c.material.z == 0)
-        return;
-    auto &a = bodies[c.ids.x];
-    auto &b = bodies[c.ids.y];
-    const auto ia = inertia(a), ib = inertia(b);
-    V va = xyz(a.v), vb = xyz(b.v), wa = xyz(a.w), wb = xyz(b.w);
-    const V n = xyz(c.normal);
-    for (unsigned k = 0; k < c.ids.w; ++k) {
-        auto &cp = c.points[k];
-        if (cp.impulse.z > -1 || cp.impulse.y == 0)
-            continue;
-        const V ra = xyz(cp.ra), rb = xyz(cp.rb);
-        const float speed = dot(vb + cross(wb, rb) - va - cross(wa, ra), n);
-        const float old = cp.impulse.x;
-        cp.impulse.x = fmaxf(old - cp.rb.w * (speed + c.material.z * cp.impulse.z), 0);
-        const float delta = cp.impulse.x - old;
-        cp.impulse.y += delta;
-        const V p = delta * n;
-        va -= a.mass.x * p;
-        vb += b.mass.x * p;
-        wa -= ia * cross(ra, p);
-        wb += ib * cross(rb, p);
-    }
-    saveVelocity(a, va, wa);
-    saveVelocity(b, vb, wb);
-}
 __device__ void storeContact(Contact &c) {
     // An empty manifold has no constraint to store, even when its broad-phase pair lives on.
     if (!c.ids.w)
@@ -492,7 +465,7 @@ __global__ void storeContacts(Scene s) {
         storeContact(s.contacts[i]);
 }
 
-enum Mode { Warm, Solve, Relax, Restitution };
+enum Mode { Warm, Solve, Relax };
 // Keep the fixed contact solve's original call and arithmetic shape: passing the
 // interval through even an optimized template changes the neighboring joint solve's rounding.
 #define FIXED_STEP true

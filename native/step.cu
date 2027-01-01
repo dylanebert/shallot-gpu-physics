@@ -568,8 +568,6 @@ void advanceStep(Step &s, unsigned substep, unsigned stage, StepEvents *profile)
             PROFILE_LAUNCH((coloredKinds<Relax, false>[s.variant]), coloredBlocks, scene, s.timing);
     }
     if (scene.nc) {
-        PROFILE_LAUNCH(solveOverflow<Restitution>, blocks(s.worlds), scene);
-        PROFILE_LAUNCH(colored<Restitution>, coloredBlocks, scene);
         PROFILE_LAUNCH(storeOverflowContacts, blocks(s.worlds), scene);
         PROFILE_LAUNCH(storeContacts, blocks(s.worlds * scene.nc), scene);
     }
@@ -739,6 +737,9 @@ napi_value create(napi_env env, napi_callback_info info) {
         const unsigned ka = kind(a), kb = kind(b);
         if ((kb == 2 && ka != 2) || (kb == 3 && ka < 2) || (ka == 1 && kb != 1))
             throw std::runtime_error("Unsupported CUDA contact pair order");
+        // Box3D iterates restitution after the substeps; no scene here has any, and the step leaves it out.
+        if (hostContacts[contactFloats * i + 10])
+            throw std::runtime_error("Unsupported CUDA contact restitution");
     }
     unsigned bound = 0;
     const auto bodyRows = view(env, args[4], napi_uint32_array);
@@ -965,7 +966,7 @@ napi_value command(napi_env env, napi_callback_info info) {
         const auto out = view(env, args[2], napi_float32_array);
         const auto &scene = s.scene;
         const unsigned launches = 3 + (s.nj != 0) + (scene.ns != 0) + 5 * s.subStepCount +
-                                  (scene.nc ? 7 + 3 * s.subStepCount : 0);
+                                  (scene.nc ? 5 + 3 * s.subStepCount : 0);
         if (out.bytes != launches * sizeof(float))
             throw std::runtime_error("Invalid CUDA profile destination size");
         auto *result = static_cast<float *>(out.data);

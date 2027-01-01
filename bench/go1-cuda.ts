@@ -100,8 +100,6 @@ try {
             "relaxOverflow",
             "relaxColored",
         ]).flat(),
-        "restitutionOverflow",
-        "restitutionColored",
         "storeOverflowContacts",
         "storeContacts",
         "finalize",

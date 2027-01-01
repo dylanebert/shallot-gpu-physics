@@ -110,9 +110,7 @@ __global__ void solveOverflow(Scene s STEP_PARAMS) {
     const auto list = s.overflowIndex + world * s.nc;
     for (unsigned j = 0, count = s.broad[world * s.broadStride + 3]; j < count; ++j) {
         auto &c = s.contacts[list[j]];
-        if constexpr (mode == Restitution)
-            restituteContact(s.bodies, c);
-        else if constexpr (mode == Warm)
+        if constexpr (mode == Warm)
             warmContact(s.bodies, c);
         else
             solveContact<true>(s.bodies, c, mode == Solve STEP_ARGS);
@@ -133,25 +131,22 @@ __global__ void colored(Scene s STEP_PARAMS) {
         const unsigned color = s.colors[i];
         const unsigned count = counts[warp][color];
         const unsigned start = s.offsets[color], end = s.offsets[color + 1];
-        if (!count && (mode == Restitution || start == end))
+        if (!count && start == end)
             continue;
-        if constexpr (mode != Restitution)
-            for (unsigned j = start + lane; j < end; j += 32) {
-                auto &joint = s.joints[world * s.nj + s.order[j]];
-                if constexpr (mode == Warm)
-                    warm<kinds>(s.bodies, joint);
-                else
-                    solve<kinds, FIXED_STEP, captureLimitMargins>(
-                        s.bodies, joint, mode == Solve, STEP_INTERVAL, JOINT_HERTZ, STEP_INV_INTERVAL);
-            }
+        for (unsigned j = start + lane; j < end; j += 32) {
+            auto &joint = s.joints[world * s.nj + s.order[j]];
+            if constexpr (mode == Warm)
+                warm<kinds>(s.bodies, joint);
+            else
+                solve<kinds, FIXED_STEP, captureLimitMargins>(
+                    s.bodies, joint, mode == Solve, STEP_INTERVAL, JOINT_HERTZ, STEP_INV_INTERVAL);
+        }
         // Preserve joint-before-contact dispatch order, then fence the next color.
         __syncwarp();
         const auto list = count ? index(s, world, color) : nullptr;
         for (unsigned j = lane; j < count; j += 32) {
             auto &c = s.contacts[list[j + 1]];
-            if constexpr (mode == Restitution)
-                restituteContact(s.bodies, c);
-            else if constexpr (mode == Warm)
+            if constexpr (mode == Warm)
                 warmContact(s.bodies, c);
             else
                 solveContact<false, captureLimitMargins>(s.bodies, c, mode == Solve STEP_ARGS);
