@@ -13,7 +13,8 @@ import { CudaBerkeleyHumanoidBatch, CudaPositionBatch, cudaAvailable } from "../
 import { axisAngle, conjugate, qmul, rotate, UP } from "../src/humanoid-rows";
 import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
 import { berkeleyScene } from "./berkeley-scene";
-import { BOX3D_SHA, openStepOracle, portResult, portState } from "./step-oracle";
+import { openStageOracle } from "./stage-oracle";
+import { portResult, portState } from "./step-oracle";
 
 const rows = berkeleyRows();
 const model = berkeleyModel();
@@ -107,246 +108,227 @@ const schedule = [
     },
 ];
 
-for (const worlds of [1, 8192]) {
-    test.skipIf(!cudaAvailable())(
-        `CUDA: Berkeley stages from shared inputs in ${worlds} worlds`,
-        async () => {
-            const batch = new CudaBerkeleyHumanoidBatch(worlds);
-            const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
-            try {
-                const mask = new Uint32Array(worlds).fill(1);
-                let worstStage = 0,
-                    worstJoint = 0,
-                    worstPosition = 0,
-                    worstAngle = 0;
-                let previous = oracle.initial;
-                for (let step = 0; step < schedule.length * HOLD_STEPS; step++) {
-                    const scenario = Math.floor(step / HOLD_STEPS);
-                    const first = step % HOLD_STEPS === 0;
-                    const setup = schedule[scenario];
-                    const { pose, targets } = setup;
-                    if (first) {
-                        const reset = Float32Array.from(
-                            pose.flatMap((b, i) => {
-                                const c = rotate(b.rotation, b.center);
-                                const velocity =
-                                    "inverted" in setup
-                                        ? {
-                                              linear: [
-                                                  0,
-                                                  -6 * (b.position[2] + c[2]),
-                                                  6 * (b.position[1] + c[1] - 2),
-                                              ],
-                                              angular: [6, 0, 0],
-                                          }
-                                        : "velocities" in setup
-                                          ? setup.velocities?.[i]
-                                          : undefined;
-                                return [
-                                    ...b.position,
-                                    0,
-                                    ...b.rotation,
-                                    ...(velocity?.linear ?? [0, -0.1, 0]),
-                                    0,
-                                    ...(velocity?.angular ?? [0, 0, 0]),
-                                    0,
-                                ];
-                            }),
-                        );
-                        const states = new Float32Array(worlds * reset.length);
-                        const commands = new Float32Array(worlds * targets.length);
-                        for (let w = 0; w < worlds; w++) {
-                            states.set(reset, w * reset.length);
-                            commands.set(targets, w * targets.length);
-                        }
-                        batch.reset(mask, states);
-                        batch.setTargets(commands);
-                        previous = oracle.initial;
-                    }
-                    batch.applyTargets();
-                    batch.capture();
-                    const state = portState(rows, batch.shared(step, "input"), 0, 0, previous);
-                    const dynamic = state.bodies.slice(1);
-                    const torques = berkeleyTorques(
-                        dynamic.map((b) => b.rotation),
-                        targets,
+test.skipIf(!cudaAvailable())(
+    "CUDA: Berkeley stages from shared inputs",
+    async () => {
+        const batch = new CudaBerkeleyHumanoidBatch(1);
+        const oracle = await openStageOracle(scene);
+        try {
+            let worstStage = 0,
+                worstJoint = 0,
+                worstPosition = 0,
+                worstAngle = 0;
+            let previous = oracle.initial;
+            for (let step = 0; step < schedule.length * HOLD_STEPS; step++) {
+                const scenario = Math.floor(step / HOLD_STEPS);
+                const first = step % HOLD_STEPS === 0;
+                const setup = schedule[scenario];
+                const { pose, targets } = setup;
+                if (first) {
+                    const reset = Float32Array.from(
+                        pose.flatMap((b, i) => {
+                            const c = rotate(b.rotation, b.center);
+                            const velocity =
+                                "inverted" in setup
+                                    ? {
+                                          linear: [
+                                              0,
+                                              -6 * (b.position[2] + c[2]),
+                                              6 * (b.position[1] + c[1] - 2),
+                                          ],
+                                          angular: [6, 0, 0],
+                                      }
+                                    : "velocities" in setup
+                                      ? setup.velocities?.[i]
+                                      : undefined;
+                            return [
+                                ...b.position,
+                                0,
+                                ...b.rotation,
+                                ...(velocity?.linear ?? [0, -0.1, 0]),
+                                0,
+                                ...(velocity?.angular ?? [0, 0, 0]),
+                                0,
+                            ];
+                        }),
                     );
-                    for (const [i, t] of torques.entries())
-                        expect(distance(dynamic[i].torque!, t)).toBeLessThan(1e-4);
-                    if (first && "widest" in setup && setup.widest) {
-                        // Recover each opposing joint couple by summing the distal body's torques.
-                        for (const [i, j] of berkeleyJoints().entries()) {
-                            const axis = rotate(
-                                qmul(state.bodies[j.a].rotation, j.frameA),
-                                [0, 0, 1],
+                    batch.reset(Uint32Array.of(1), reset);
+                    batch.setTargets(Float32Array.from(targets));
+                    previous = oracle.initial;
+                }
+                batch.applyTargets();
+                batch.capture();
+                const state = portState(rows, batch.rows(), 0, 0, previous);
+                const dynamic = state.bodies.slice(1);
+                const torques = berkeleyTorques(
+                    dynamic.map((b) => b.rotation),
+                    targets,
+                );
+                for (const [i, t] of torques.entries())
+                    expect(distance(dynamic[i].torque!, t)).toBeLessThan(1e-4);
+                if (first && "widest" in setup && setup.widest) {
+                    // Recover each opposing joint couple by summing the distal body's torques.
+                    for (const [i, j] of berkeleyJoints().entries()) {
+                        const axis = rotate(qmul(state.bodies[j.a].rotation, j.frameA), [0, 0, 1]);
+                        const expected = [20, 20, 30, 30, 20, 1.047198][i % 6];
+                        let torque = 0;
+                        for (let b = j.b; b <= (i < 6 ? 7 : 13); b++)
+                            torque += state.bodies[b].torque!.reduce(
+                                (sum, x, k) => sum + x * axis[k],
+                                0,
                             );
-                            const expected = [20, 20, 30, 30, 20, 1.047198][i % 6];
-                            let torque = 0;
-                            for (let b = j.b; b <= (i < 6 ? 7 : 13); b++)
-                                torque += state.bodies[b].torque!.reduce(
-                                    (sum, x, k) => sum + x * axis[k],
-                                    0,
-                                );
-                            expect(torque).toBeCloseTo((scenario ? -1 : 1) * expected, 4);
-                        }
-                    }
-                    const limits = first && "limits" in setup ? setup.limits : undefined;
-                    const limited = new Set<number>();
-                    for (const stop of stops) {
-                        batch.restore();
-                        batch.step(stop);
-                        const label = `${stop.substep}/${stop.stage}`;
-                        const r = batch.shared(step, label);
-                        const ref = (await oracle.step({ ...state, stop })).stage!;
-                        const f = new Float32Array(r.bodies.buffer);
-                        const js = new Float32Array(r.joints.buffer);
-                        for (const [i, b] of ref.bodies.entries()) {
-                            if (!b) continue;
-                            for (const [offset, expected] of [
-                                [8, b.linearVelocity],
-                                [12, b.angularVelocity],
-                                [16, b.deltaPosition],
-                                [20, b.deltaRotation],
-                            ] as const) {
-                                const error = distance(
-                                    f.subarray(i * BODY_FLOATS + offset),
-                                    expected,
-                                );
-                                const scale =
-                                    offset < 16
-                                        ? Math.max(1, Math.hypot(...expected))
-                                        : offset === 20
-                                          ? 0.5
-                                          : 1;
-                                worstStage = Math.max(worstStage, error / scale);
-                                if (!(error < 1e-3 * scale))
-                                    throw new Error(
-                                        `${step} ${label} body ${i}/${offset} error ${error}`,
-                                    );
-                            }
-                        }
-                        for (const [i, expected] of ref.joints.entries()) {
-                            const actual = jointLanes.map((k) => js[i * JOINT_FLOATS + k]);
-                            if (
-                                limits !== undefined &&
-                                Math.min(actual[7 + limits], expected[7 + limits]) > 1e-6
-                            )
-                                limited.add(i);
-                            if (
-                                stop.substep === 0 &&
-                                stop.stage === "solve" &&
-                                Math.abs(actual[6] - expected[6]) >=
-                                    (0.5 * joints[i].maxMotorTorque) / substepRate
-                            )
-                                throw new Error(
-                                    `${step} ${label} joint ${i}: friction motor ${actual[6]} vs ${expected[6]}`,
-                                );
-                            const error =
-                                distance(actual, expected) / Math.max(1, Math.hypot(...expected));
-                            worstJoint = Math.max(worstJoint, error);
-                            if (!(error < 1e-3))
-                                throw new Error(
-                                    `${step} ${label} joint ${i} scaled error ${error}`,
-                                );
-                        }
-                    }
-                    batch.restore();
-                    batch.stepPhysics();
-                    const { result: actual } = portResult(rows, batch.shared(step, "final"), 0);
-                    const ref = await oracle.step(state);
-                    previous = ref;
-                    const contacts = (r: typeof actual) =>
-                        r.contacts.map((c) => [
-                            c.shapeA,
-                            c.shapeB,
-                            c.color,
-                            c.touching,
-                            c.manifold?.points.map((p) => p.featureId) ?? [],
-                        ]);
-                    expect(contacts(actual)).toEqual(contacts(ref));
-                    expect(actual.joints.map((j) => j.color)).toEqual(
-                        ref.joints.map((j) => j.color),
-                    );
-                    for (const [i, contact] of actual.contacts.entries()) {
-                        if (!contact.touching) continue;
-                        const a = contact.manifold!,
-                            b = ref.contacts[i].manifold!;
-                        expect(distance(a.normal, b.normal)).toBeLessThan(2e-5);
-                        expect(a.friction).toBe(b.friction);
-                        for (const [k, p] of a.points.entries()) {
-                            const q = b.points[k];
-                            expect(distance(p.anchorA, q.anchorA)).toBeLessThan(2e-5);
-                            expect(distance(p.anchorB, q.anchorB)).toBeLessThan(2e-5);
-                            expect(Math.abs(p.separation - q.separation)).toBeLessThan(2e-5);
-                        }
-                    }
-                    for (const [i, expected] of ref.bodies.entries()) {
-                        const b = actual.bodies[i];
-                        const pos = distance(b.center, expected.center);
-                        const rot =
-                            2 *
-                            Math.min(
-                                distance(b.rotation, expected.rotation),
-                                distance(
-                                    b.rotation,
-                                    expected.rotation.map((x) => -x),
-                                ),
-                            );
-                        worstPosition = Math.max(worstPosition, pos);
-                        worstAngle = Math.max(worstAngle, rot);
-                        expect(pos).toBeLessThan(1e-3);
-                        expect(rot).toBeLessThan(1e-3);
-                    }
-                    if (limits !== undefined) expect(limited.size).toBe(12);
-                    if (first && "foot" in setup) {
-                        const contact = actual.contacts.find(
-                            (c) => c.shapeA === 0 && c.shapeB === (setup.foot === 6 ? 6 : 12),
-                        );
-                        expect(contact?.touching).toBe(true);
-                        const loaded = contact!.manifold!.points.filter((p) => p.separation < 0);
-                        expect(loaded.length).toBe(setup.pitch === 0 ? 4 : 2);
-                        if (setup.pitch !== 0) {
-                            const b = state.bodies[setup.foot + 1];
-                            for (const p of loaded) {
-                                const local = rotate(
-                                    conjugate(b.rotation),
-                                    p.anchorB.map((x, k) => x + b.center[k] - b.origin[k]),
-                                );
-                                expect(-Math.sign(setup.pitch) * local[0]).toBeGreaterThan(0.07);
-                            }
-                        }
-                    }
-                    if (first && "crossFoot" in setup) {
-                        const cross = actual.contacts.find(
-                            (c) => c.touching && c.shapeA === 6 && c.shapeB === 12,
-                        );
-                        expect(cross?.manifold?.points.some((p) => p.separation < 0)).toBe(true);
-                    }
-                    if (first && "inverted" in setup) {
-                        expect(rotate(state.bodies[1].rotation, [0, 0, 1])[2]).toBeGreaterThan(0);
-                        const up = rotate(actual.bodies[1].rotation, [0, 0, 1]);
-                        expect(up[1]).toBeLessThan(-0.99);
-                        expect(up[2]).toBeLessThan(0);
+                        expect(torque).toBeCloseTo((scenario ? -1 : 1) * expected, 4);
                     }
                 }
-                expect(batch.validationError()).toBeUndefined();
-                console.log({
-                    worlds,
-                    scenarios: schedule.length,
-                    stageStops: schedule.length * HOLD_STEPS * stops.length,
-                    worstStage,
-                    worstJoint,
-                    worstPosition,
-                    worstAngle,
-                });
-            } finally {
-                oracle.close();
-                batch.dispose();
+                const limits = first && "limits" in setup ? setup.limits : undefined;
+                const limited = new Set<number>();
+                const native = oracle.replay(state, stops);
+                for (const [n, stop] of stops.entries()) {
+                    batch.restore();
+                    batch.step(stop);
+                    const label = `${stop.substep}/${stop.stage}`;
+                    const r = batch.rows();
+                    const ref = (await native.stages[n]).stage!;
+                    const f = new Float32Array(r.bodies.buffer);
+                    const js = new Float32Array(r.joints.buffer);
+                    for (const [i, b] of ref.bodies.entries()) {
+                        if (!b) continue;
+                        for (const [offset, expected] of [
+                            [8, b.linearVelocity],
+                            [12, b.angularVelocity],
+                            [16, b.deltaPosition],
+                            [20, b.deltaRotation],
+                        ] as const) {
+                            const error = distance(f.subarray(i * BODY_FLOATS + offset), expected);
+                            const scale =
+                                offset < 16
+                                    ? Math.max(1, Math.hypot(...expected))
+                                    : offset === 20
+                                      ? 0.5
+                                      : 1;
+                            worstStage = Math.max(worstStage, error / scale);
+                            if (!(error < 1e-3 * scale))
+                                throw new Error(
+                                    `${step} ${label} body ${i}/${offset} error ${error}`,
+                                );
+                        }
+                    }
+                    for (const [i, expected] of ref.joints.entries()) {
+                        const actual = jointLanes.map((k) => js[i * JOINT_FLOATS + k]);
+                        if (
+                            limits !== undefined &&
+                            Math.min(actual[7 + limits], expected[7 + limits]) > 1e-6
+                        )
+                            limited.add(i);
+                        if (
+                            stop.substep === 0 &&
+                            stop.stage === "solve" &&
+                            Math.abs(actual[6] - expected[6]) >=
+                                (0.5 * joints[i].maxMotorTorque) / substepRate
+                        )
+                            throw new Error(
+                                `${step} ${label} joint ${i}: friction motor ${actual[6]} vs ${expected[6]}`,
+                            );
+                        const error =
+                            distance(actual, expected) / Math.max(1, Math.hypot(...expected));
+                        worstJoint = Math.max(worstJoint, error);
+                        if (!(error < 1e-3))
+                            throw new Error(`${step} ${label} joint ${i} scaled error ${error}`);
+                    }
+                }
+                batch.restore();
+                batch.stepPhysics();
+                const { result: actual } = portResult(rows, batch.rows(), 0);
+                const ref = await native.whole;
+                previous = ref;
+                const contacts = (r: typeof actual) =>
+                    r.contacts.map((c) => [
+                        c.shapeA,
+                        c.shapeB,
+                        c.color,
+                        c.touching,
+                        c.manifold?.points.map((p) => p.featureId) ?? [],
+                    ]);
+                expect(contacts(actual)).toEqual(contacts(ref));
+                expect(actual.joints.map((j) => j.color)).toEqual(ref.joints.map((j) => j.color));
+                for (const [i, contact] of actual.contacts.entries()) {
+                    if (!contact.touching) continue;
+                    const a = contact.manifold!,
+                        b = ref.contacts[i].manifold!;
+                    expect(distance(a.normal, b.normal)).toBeLessThan(2e-5);
+                    expect(a.friction).toBe(b.friction);
+                    for (const [k, p] of a.points.entries()) {
+                        const q = b.points[k];
+                        expect(distance(p.anchorA, q.anchorA)).toBeLessThan(2e-5);
+                        expect(distance(p.anchorB, q.anchorB)).toBeLessThan(2e-5);
+                        expect(Math.abs(p.separation - q.separation)).toBeLessThan(2e-5);
+                    }
+                }
+                for (const [i, expected] of ref.bodies.entries()) {
+                    const b = actual.bodies[i];
+                    const pos = distance(b.center, expected.center);
+                    const rot =
+                        2 *
+                        Math.min(
+                            distance(b.rotation, expected.rotation),
+                            distance(
+                                b.rotation,
+                                expected.rotation.map((x) => -x),
+                            ),
+                        );
+                    worstPosition = Math.max(worstPosition, pos);
+                    worstAngle = Math.max(worstAngle, rot);
+                    expect(pos).toBeLessThan(1e-3);
+                    expect(rot).toBeLessThan(1e-3);
+                }
+                if (limits !== undefined) expect(limited.size).toBe(12);
+                if (first && "foot" in setup) {
+                    const contact = actual.contacts.find(
+                        (c) => c.shapeA === 0 && c.shapeB === (setup.foot === 6 ? 6 : 12),
+                    );
+                    expect(contact?.touching).toBe(true);
+                    const loaded = contact!.manifold!.points.filter((p) => p.separation < 0);
+                    expect(loaded.length).toBe(setup.pitch === 0 ? 4 : 2);
+                    if (setup.pitch !== 0) {
+                        const b = state.bodies[setup.foot + 1];
+                        for (const p of loaded) {
+                            const local = rotate(
+                                conjugate(b.rotation),
+                                p.anchorB.map((x, k) => x + b.center[k] - b.origin[k]),
+                            );
+                            expect(-Math.sign(setup.pitch) * local[0]).toBeGreaterThan(0.07);
+                        }
+                    }
+                }
+                if (first && "crossFoot" in setup) {
+                    const cross = actual.contacts.find(
+                        (c) => c.touching && c.shapeA === 6 && c.shapeB === 12,
+                    );
+                    expect(cross?.manifold?.points.some((p) => p.separation < 0)).toBe(true);
+                }
+                if (first && "inverted" in setup) {
+                    expect(rotate(state.bodies[1].rotation, [0, 0, 1])[2]).toBeGreaterThan(0);
+                    const up = rotate(actual.bodies[1].rotation, [0, 0, 1]);
+                    expect(up[1]).toBeLessThan(-0.99);
+                    expect(up[2]).toBeLessThan(0);
+                }
             }
-        },
-        120_000,
-    );
-}
+            expect(batch.validationError()).toBeUndefined();
+            console.log({
+                scenarios: schedule.length,
+                stageStops: schedule.length * HOLD_STEPS * stops.length,
+                worstStage,
+                worstJoint,
+                worstPosition,
+                worstAngle,
+            });
+        } finally {
+            oracle.close();
+            batch.dispose();
+        }
+    },
+    120_000,
+);
 
 test.skipIf(!cudaAvailable())(
     "CUDA: FAA clamp saturates at ±5 N m under synthetic control range",

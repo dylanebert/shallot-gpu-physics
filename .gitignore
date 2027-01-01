@@ -5,3 +5,4 @@ dist/
 playwright-report/
 
 /build/
+/.artifacts/

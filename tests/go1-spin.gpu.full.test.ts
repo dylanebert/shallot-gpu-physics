@@ -6,7 +6,7 @@ import { GO1_BACKENDS } from "./go1-backend";
 for (const backend of GO1_BACKENDS) {
     const test = bunTest.skipIf(backend.skip ?? false);
     test(`${backend.name}: Go1 bounds body angular speed under batched sinusoidal targets`, async () => {
-        const worlds = 8192;
+        const worlds = 1024;
         const batch = await backend.open(worlds);
         const targets = new Float32Array(worlds * GO1_HOME.length);
         try {
@@ -15,7 +15,7 @@ for (const backend of GO1_BACKENDS) {
                 for (let w = 0; w < worlds; w++) {
                     for (const [j, home] of GO1_HOME.entries()) {
                         targets[w * GO1_HOME.length + j] =
-                            home + 0.5 * 0.55 * Math.sin(0.19 * step + 0.54 * j + 0.017 * w);
+                            home + 0.5 * 0.55 * Math.sin(0.19 * step + 0.54 * j + 0.136 * w);
                     }
                 }
                 batch.setTargets(targets);

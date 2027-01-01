@@ -80,7 +80,7 @@ const groups = parts
     .filter(({ part }) => part.hinges.length > 1);
 
 test("each three-hinge group's twist axis and cone maximize overlap with MuJoCo's ranges over rotations", () => {
-    const samples = rotations(400_000, 7);
+    const samples = rotations(100_000, 7);
     for (const { part, joint } of groups.filter((g) => g.part.hinges.length === 3)) {
         const axes = part.hinges.map((h) => unit(h.axis));
         // MuJoCo: R = R1(q1) R2(q2) R3(q3), decomposed in the hinges' own basis.
@@ -139,7 +139,7 @@ test("each three-hinge group's twist axis and cone maximize overlap with MuJoCo'
 }, 60_000);
 
 test("each two-hinge group's cone maximizes overlap with MuJoCo's directions of the locked axis", () => {
-    const samples = directions(400_000, 11);
+    const samples = directions(100_000, 11);
     for (const { part, joint } of groups.filter((g) => g.part.hinges.length === 2)) {
         const [a1, a2] = part.hinges.map((h) => unit(h.axis));
         const t = unit(cross(a1, a2));

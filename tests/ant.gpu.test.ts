@@ -1,8 +1,6 @@
 import { expect, test } from "bun:test";
 import { createApp, Transform } from "@dylanebert/shallot";
-import { getMassData } from "@dylanebert/shallot/standard/physics";
-import { TIMEOUT } from "@dylanebert/shallot/testing";
-import { AntPlugin, applyAntActions, spawnAnt } from "../src";
+import { AntPlugin, spawnAnt } from "../src";
 import { antModel } from "../src/ant-rows";
 import { CudaAntBatch, cudaAvailable } from "../src/cuda";
 import { rotate } from "../src/humanoid-rows";
@@ -37,106 +35,58 @@ for (const scale of [1, 0.585]) {
                 batch.dispose();
             }
         },
-        TIMEOUT.gpu,
     );
 }
 
-for (const [scale, sink] of [
-    [1, 0],
-    [0.585, 0],
-    [0.585, 0.2],
-] as const) {
-    const scenario = sink ? "penetrating reset" : "public spawn";
-    test.skipIf(!cudaAvailable())(
-        `CUDA Ant at ${scale}: ${scenario} matches CUDA`,
-        async () => {
-            let entities: number[] = [];
-            const app = await createApp({
-                defaults: false,
-                plugins: [AntPlugin],
-                setup(world) {
-                    entities = spawnAnt(world, scale);
-                },
+test.skipIf(!cudaAvailable())(
+    "Ant reset into the ground is pushed out as on standard physics",
+    async () => {
+        const scale = 0.585;
+        const sink = 0.2 * scale;
+        let entities: number[] = [];
+        const app = await createApp({
+            defaults: false,
+            plugins: [AntPlugin],
+            setup(world) {
+                entities = spawnAnt(world, scale);
+            },
+        });
+        const batch = new CudaAntBatch(1, scale);
+        try {
+            const { bodies } = antModel(scale);
+            const t = app.world.storage(Transform);
+            const states = bodies.flatMap(({ position: [x, y, z], rotation }, i) => {
+                t.translation.y.set(entities[i + 1], y - sink);
+                return [x, y - sink, z, 0, ...rotation, 0, 0, 0, 0, 0, 0, 0, 0];
             });
-            const batch = new CudaAntBatch(1, scale);
-            try {
-                const { bodies } = antModel(scale);
-                if (sink) {
-                    const states = new Float32Array(bodies.length * 16);
-                    const t = app.world.storage(Transform);
-                    for (const [i, b] of bodies.entries()) {
-                        const y = b.position[1] - sink * scale;
-                        t.translation.y.set(entities[i + 1], y);
-                        states.set([b.position[0], y, b.position[2], 0, ...b.rotation], i * 16);
-                    }
-                    batch.reset(Uint32Array.of(1), states);
-                }
-                for (let step = 0; step < (sink ? 1 : 6); step++) {
-                    if (step > 0) {
-                        const actions = Float32Array.from(
-                            { length: 8 },
-                            (_, i) => 0.004 * Math.sin(i + step),
-                        );
-                        applyAntActions(app.world, entities, actions, scale);
-                        batch.setActions(actions);
-                    }
-                    app.world.tick();
-                    batch.step();
-                    const f = new Float32Array(batch.rows().bodies.buffer);
-                    const t = app.world.storage(Transform);
-                    if (sink) {
-                        const footSpeed = Math.max(
-                            ...bodies.flatMap((b, i) => {
-                                if (!b.foot) return [];
-                                const pose = readPose(f, (i + 1) * BODY_FLOATS);
-                                const startY =
-                                    b.position[1] - sink * scale + rotate(b.rotation, b.foot)[1];
-                                return [
-                                    60 *
-                                        (pose.position[1] +
-                                            rotate(pose.rotation, b.foot)[1] -
-                                            startY),
-                                ];
-                            }),
-                        );
-                        if (!(0 < footSpeed && footSpeed <= 3 * Math.sqrt(scale)))
-                            throw new Error(`Ant foot rose at ${footSpeed} m/s`);
-                    }
-                    for (const [i, e] of entities.entries()) {
-                        const { position, rotation } = readPose(f, i * BODY_FLOATS);
-                        const p = [
-                            t.translation.x.get(e),
-                            t.translation.y.get(e),
-                            t.translation.z.get(e),
-                        ];
-                        const q = [
-                            t.rotation.x.get(e),
-                            t.rotation.y.get(e),
-                            t.rotation.z.get(e),
-                            t.rotation.w.get(e),
-                        ];
-                        const sign = q.reduce((s, x, k) => s + x * rotation[k], 0) < 0 ? -1 : 1;
-                        expect(Math.hypot(...p.map((x, k) => x - position[k]))).toBeLessThan(1e-3);
-                        expect(
-                            2 * Math.hypot(...q.map((x, k) => x - sign * rotation[k])),
-                        ).toBeLessThan(1e-3);
-                    }
-                }
-                if (sink) return;
-                for (const [i, b] of bodies.entries()) {
-                    const mass = getMassData(app.world, entities[i + 1]);
-                    if (!mass) throw new Error(`Missing Ant mass data for body ${i}`);
-                    expect(mass.mass).toBeCloseTo(b.mass, 6);
-                    expect(mass.inertia.cx.x + mass.inertia.cy.y + mass.inertia.cz.z).toBeCloseTo(
-                        b.inertia[0][0] + b.inertia[1][1] + b.inertia[2][2],
-                        6,
-                    );
-                }
-            } finally {
-                batch.dispose();
-                app.dispose();
+            batch.reset(Uint32Array.of(1), Float32Array.from(states));
+            app.world.tick();
+            batch.step();
+            const f = new Float32Array(batch.rows().bodies.buffer);
+            const rise = bodies.flatMap(({ position, rotation, foot }, i) => {
+                if (!foot) return [];
+                const pose = readPose(f, (i + 1) * BODY_FLOATS);
+                const start = position[1] - sink + rotate(rotation, foot)[1];
+                return [60 * (pose.position[1] + rotate(pose.rotation, foot)[1] - start)];
+            });
+            const speed = Math.max(...rise);
+            expect(speed).toBeGreaterThan(0);
+            expect(speed).toBeLessThanOrEqual(3 * Math.sqrt(scale));
+            for (const [i, e] of entities.entries()) {
+                const { position, rotation } = readPose(f, i * BODY_FLOATS);
+                const p = [t.translation.x, t.translation.y, t.translation.z].map((v) => v.get(e));
+                const q = [t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w].map((v) =>
+                    v.get(e),
+                );
+                const sign = q.reduce((s, x, k) => s + x * rotation[k], 0) < 0 ? -1 : 1;
+                expect(Math.hypot(...p.map((x, k) => x - position[k]))).toBeLessThan(1e-3);
+                expect(2 * Math.hypot(...q.map((x, k) => x - sign * rotation[k]))).toBeLessThan(
+                    1e-3,
+                );
             }
-        },
-        TIMEOUT.gpu,
-    );
-}
+        } finally {
+            batch.dispose();
+            app.dispose();
+        }
+    },
+);

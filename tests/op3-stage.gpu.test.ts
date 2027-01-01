@@ -1,3 +1,3 @@
 import { registerOp3Stages } from "./op3-stage";
 
-registerOp3Stages(1);
+registerOp3Stages();

@@ -1,10 +1,5 @@
 import { expect, test } from "bun:test";
-import {
-    openStepOracle,
-    SOLVER_STAGES,
-    type SolverStage,
-    type StepScene,
-} from "box3d-oracle/bin/step.ts";
+import { SOLVER_STAGES, type SolverStage, type StepScene } from "box3d-oracle/bin/step.ts";
 import { SHAPE_FLOATS } from "../src/contacts";
 import { CudaOp3Batch, cudaAvailable } from "../src/cuda";
 import { axisAngle, conjugate, qmul, rotate, twistAngle, UP } from "../src/humanoid-rows";
@@ -24,7 +19,8 @@ import {
 } from "../src/op3-rows";
 import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
 import { menagerieSceneShapes } from "./menagerie-scene";
-import { BOX3D_SHA, portResult, portState } from "./step-oracle";
+import { openStageOracle } from "./stage-oracle";
+import { portResult, portState } from "./step-oracle";
 
 export function op3Scene(scale: number, selfContacts = true): StepScene {
     const model = op3Model(scale);
@@ -209,32 +205,19 @@ function anglesOf(
     );
 }
 
-export function registerOp3Stages(count: number) {
+export function registerOp3Stages() {
     for (const scale of [1, 1.83]) {
         test.skipIf(!cudaAvailable())(
-            `cuda: OP3 shared stages at ${scale}x, ${count} worlds`,
+            `cuda: OP3 shared stages at ${scale}x`,
             async () => {
-                const full = new CudaOp3Batch(count, scale);
+                const full = new CudaOp3Batch(1, scale);
                 const fullRows = op3Rows(scale);
-                const fullOracle = await openStepOracle(BOX3D_SHA, op3Scene(scale), undefined, {
-                    lanes: 0,
-                });
+                const fullOracle = await openStageOracle(op3Scene(scale), 2);
                 // Self contact can physically stop a joint short of pi. Keep ground contact,
                 // but omit self pairs on both sides so these probes isolate the angle wrap.
-                const ground = new CudaOp3Batch(count, scale, undefined, false);
+                const ground = new CudaOp3Batch(1, scale, undefined, false);
                 const groundRows = op3Rows(scale, undefined, false);
-                const groundOracle = await openStepOracle(
-                    BOX3D_SHA,
-                    op3Scene(scale, false),
-                    undefined,
-                    {
-                        lanes: 0,
-                    },
-                );
-                // Replay every substep in one world. At batch width, replay four
-                // distributed substeps plus the full step at every schedule input.
-                const batchStops =
-                    count === 1 ? stops : stops.filter(({ substep }) => substep % 5 === 0);
+                const groundOracle = await openStageOracle(op3Scene(scale, false), 2);
                 const joints = op3Joints(scale);
                 const shapeIds = new Uint32Array(fullRows.shapes.buffer);
                 const positiveCaps = new Set<number>(),
@@ -254,7 +237,6 @@ export function registerOp3Stages(count: number) {
                     position: 0,
                     rotation: 0,
                 };
-                const mask = new Uint32Array(count).fill(1);
                 try {
                     for (const [step, sample] of schedule(scale).entries()) {
                         const wrap = sample.probe >= 0;
@@ -262,20 +244,17 @@ export function registerOp3Stages(count: number) {
                         const rows = wrap ? groundRows : fullRows;
                         const oracle = wrap ? groundOracle : fullOracle;
                         if (sample.states) {
-                            const states = new Float32Array(count * sample.states.length);
-                            for (let world = 0; world < count; world++)
-                                states.set(sample.states, world * sample.states.length);
-                            batch.reset(mask, states);
+                            batch.reset(Uint32Array.of(1), sample.states);
                             previous = oracle.initial;
                         }
                         const targets = Float32Array.from(
-                            { length: count * OP3_HOME.length },
+                            { length: OP3_HOME.length },
                             (_, i) => sample.targets[i % OP3_HOME.length],
                         );
                         batch.setTargets(targets);
                         batch.applyTargets();
                         batch.capture();
-                        const state = portState(rows, batch.shared(step, "input"), 0, 0, previous);
+                        const state = portState(rows, batch.rows(), 0, 0, previous);
                         for (const _ of OP3_CONTACT_EXCLUDES) state.joints.push([]);
                         const dynamic = state.bodies.slice(1);
                         const torques = op3Torques(
@@ -295,12 +274,13 @@ export function registerOp3Stages(count: number) {
                             if (demand > j.maxForce) positiveCaps.add(i);
                             if (demand < -j.maxForce) negativeCaps.add(i);
                         }
-                        for (const stop of batchStops) {
+                        const native = oracle.replay(state, stops);
+                        for (const [n, stop] of stops.entries()) {
                             const at = `${step}/${stop.substep}/${stop.stage}`;
                             batch.restore();
                             batch.step(stop);
-                            const reference = (await oracle.step({ ...state, stop })).stage!;
-                            const result = batch.shared(step, at);
+                            const reference = (await native.stages[n]).stage!;
+                            const result = batch.rows();
                             const body = new Float32Array(result.bodies.buffer);
                             const joint = new Float32Array(result.joints.buffer);
                             for (const [i, b] of reference.bodies.entries())
@@ -367,8 +347,8 @@ export function registerOp3Stages(count: number) {
                         }
                         batch.restore();
                         batch.stepPhysics();
-                        previous = await oracle.step(state);
-                        const { result } = portResult(rows, batch.shared(step, "final"), 0);
+                        previous = await native.whole;
+                        const { result } = portResult(rows, batch.rows(), 0);
                         const endAngles = anglesOf(result.bodies, joints);
                         const refAngles = anglesOf(previous.bodies, joints);
                         if (sample.probe >= 0) {
@@ -453,7 +433,6 @@ export function registerOp3Stages(count: number) {
                     }
                     console.log({
                         scale,
-                        count,
                         positiveCaps: positiveCaps.size,
                         negativeCaps: negativeCaps.size,
                         wraps: [...wraps],

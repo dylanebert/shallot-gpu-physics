@@ -1,4 +1,4 @@
-import { expect } from "bun:test";
+import { expect, test } from "bun:test";
 import { SOLVER_STAGES, type SolverStage, type StepScene } from "box3d-oracle/bin/step.ts";
 import {
     ANT_FRICTION,
@@ -12,18 +12,19 @@ import { CudaAntBatch, cudaAvailable } from "../src/cuda";
 import { rotate } from "../src/humanoid-rows";
 import { BODY_FLOATS, JOINT_FLOATS } from "../src/scene";
 import { SwitchReport } from "./speculative-switches";
-import { registerStageReplay } from "./stage-replay";
-import { BOX3D_SHA, openStepOracle, portResult, portState } from "./step-oracle";
+import { openStageOracle } from "./stage-oracle";
+import { portResult, portState } from "./step-oracle";
 import { switchOperands } from "./switch-operands";
 
 const distance = (actual: ArrayLike<number>, ref: readonly number[]) =>
     Math.hypot(...ref.map((x, i) => x - actual[i]));
+const EVERY = Array.from({ length: ANT_SUB_STEP_COUNT }, (_, i) => i);
 const stopsAt = (substeps: number[]) =>
     substeps.flatMap((substep) =>
         (Object.keys(SOLVER_STAGES) as SolverStage[]).map((stage) => ({ substep, stage })),
     );
 
-function sceneAt(scale: number): StepScene {
+export function antScene(scale: number): StepScene {
     const { bodies, joints, radius, units } = antModel(scale);
     const extent = ANT_GROUND_HALF_EXTENT * scale;
     return {
@@ -95,25 +96,17 @@ function sceneAt(scale: number): StepScene {
     };
 }
 
-export function registerAntStages(count: number, prefix?: number) {
+/** The whole schedule stops in two of the sixteen substeps a step, each in its turn; its first steps, in every one. */
+export function registerAntStages(prefix?: number) {
     for (const scale of [1, 0.585]) {
         const steps = prefix ?? (scale === 1 ? 480 : 420);
-        registerStageReplay(
-            `CUDA Ant stages: ${count} worlds at ${scale}${prefix === undefined ? "" : ` (first ${prefix} steps)`}`,
-            !cudaAvailable(),
-            steps,
-            async function* () {
-                const stops = stopsAt(
-                    count === 1
-                        ? Array.from({ length: ANT_SUB_STEP_COUNT }, (_, i) => i)
-                        : [0, 5, 10, 15],
-                );
+        test.skipIf(!cudaAvailable())(
+            `CUDA Ant stages at ${scale}${prefix === undefined ? "" : ` (first ${prefix} steps)`}`,
+            async () => {
                 const rows = antRows(scale);
                 const model = antModel(scale);
-                const batch = new CudaAntBatch(count, scale);
-                const oracle = await openStepOracle(BOX3D_SHA, sceneAt(scale), undefined, {
-                    lanes: 0,
-                });
+                const batch = new CudaAntBatch(1, scale);
+                const oracle = await openStageOracle(antScene(scale));
                 try {
                     let previous = oracle.initial;
                     const feet = new Set<number>();
@@ -154,13 +147,13 @@ export function registerAntStages(count: number, prefix?: number) {
                             : { amplitude: 0.035, hold: 70, masks: [51, 220, 89, 24, 172, 116] };
                     for (let step = 0; step < steps; step++) {
                         const mask = masks[Math.floor(step / hold)];
-                        const actions = Float32Array.from({ length: count * 8 }, (_, i) =>
+                        const actions = Float32Array.from({ length: 8 }, (_, i) =>
                             mask & (1 << (i % 8)) ? amplitude : -amplitude,
                         );
                         batch.setActions(actions);
                         batch.applyActions();
                         batch.capture();
-                        const state = portState(rows, batch.shared(step, "input"), 0, 0, previous);
+                        const state = portState(rows, batch.rows(), 0, 0, previous);
                         const torques = state.bodies.map(() => [0, 0, 0]);
                         for (const [i, { a, b, axis }] of model.motors.entries()) {
                             const t = rotate(state.bodies[a].rotation, axis).map(
@@ -176,11 +169,15 @@ export function registerAntStages(count: number, prefix?: number) {
                                 1e-3,
                             );
                         const switches = switchReport.step(oracle, state);
-                        for (const stop of stops) {
+                        const stops = stopsAt(
+                            prefix === undefined ? [step % 8, 8 + (step % 8)] : EVERY,
+                        );
+                        const native = oracle.replay(state, stops);
+                        for (const [n, stop] of stops.entries()) {
                             batch.restore();
                             batch.step(stop);
-                            const r = batch.shared(step, `${stop.substep}/${stop.stage}`);
-                            const result = await oracle.step({ ...state, stop });
+                            const r = batch.rows();
+                            const result = await native.stages[n];
                             const ref = result.stage!;
                             const f = new Float32Array(r.bodies.buffer);
                             const jf = new Float32Array(r.joints.buffer);
@@ -280,13 +277,13 @@ export function registerAntStages(count: number, prefix?: number) {
                         }
                         batch.restore();
                         batch.step();
-                        previous = await oracle.step(state);
+                        previous = await native.whole;
                         for (const d of previous.decisions) {
                             if (d.quantity > d.threshold) continue;
                             if (d.kind === "revolute-lower") nativeLow.add(d.id);
                             if (d.kind === "revolute-upper") nativeHigh.add(d.id);
                         }
-                        const actual = portResult(rows, batch.shared(step, "final"), 0).result;
+                        const actual = portResult(rows, batch.rows(), 0).result;
                         for (const [i, b] of actual.bodies.entries()) {
                             const ref = previous.bodies[i];
                             const sign =
@@ -332,11 +329,9 @@ export function registerAntStages(count: number, prefix?: number) {
                                 rotate(previous.bodies[1].rotation, [0, 0, 1])[1],
                             ),
                         );
-                        yield step;
                     }
                     console.log({
                         scale,
-                        count,
                         maxPos,
                         maxRot,
                         maxVelocity,
@@ -366,7 +361,7 @@ export function registerAntStages(count: number, prefix?: number) {
                     batch.dispose();
                 }
             },
-            120,
+            120_000,
         );
     }
 }

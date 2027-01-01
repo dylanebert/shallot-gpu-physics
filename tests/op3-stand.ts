@@ -6,13 +6,14 @@ import { BODY_FLOATS, BODY_LAYOUT, readPose, rotate } from "../src/scene";
 
 // Box3D's B3_LINEAR_SLOP at one length unit per meter.
 const LINEAR_SLOP = 0.005;
-const STEPS = 1000;
+// Each link is still to the last bit by step 200.
+const STEPS = 300;
 
-export function registerOp3Stand(worlds: number, scale: number) {
+export function registerOp3Stand(scale: number) {
     test.skipIf(!cudaAvailable())(
-        `cuda: OP3 ${scale}x stands at its home targets for ${STEPS} steps in ${worlds} worlds`,
+        `cuda: OP3 ${scale}x stands at its home targets for ${STEPS} steps`,
         () => {
-            const batch = new CudaOp3Batch(worlds, scale);
+            const batch = new CudaOp3Batch(1, scale);
             const model = op3Model(scale);
             const feet = model.flatMap((body, i) =>
                 body.feet.map((foot) => ({ ...foot, body: i + 1 })),
@@ -33,8 +34,7 @@ export function registerOp3Stand(worlds: number, scale: number) {
                 for (let step = 1; step <= STEPS; step++) {
                     batch.applyTargets();
                     batch.step();
-                    // Every world has the same inputs; shared() requires them bit-equal.
-                    const rows = worlds === 1 ? batch.rows(1) : batch.shared(step, "stand");
+                    const rows = batch.rows();
                     const bodies = new Float32Array(rows.bodies.buffer);
                     for (const foot of feet) {
                         const { position, rotation } = readPose(bodies, foot.body * BODY_FLOATS);
@@ -67,7 +67,7 @@ export function registerOp3Stand(worlds: number, scale: number) {
             } finally {
                 batch.dispose();
                 console.log(
-                    `OP3 ${scale}x, ${worlds} worlds: landed at step ${landed}, lowest foot corner ${lowest} m, largest link speeds ${linear} m/s and ${angular} rad/s`,
+                    `OP3 ${scale}x: landed at step ${landed}, lowest foot corner ${lowest} m, largest link speeds ${linear} m/s and ${angular} rad/s`,
                 );
             }
             expect(landed).toBeGreaterThan(0);

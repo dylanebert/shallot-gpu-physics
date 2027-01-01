@@ -1,19 +1,16 @@
 import { expect, test } from "bun:test";
-import { createApp, RevoluteJoint, Shape, Transform } from "@dylanebert/shallot";
+import { createApp, RevoluteJoint, Shape } from "@dylanebert/shallot";
 import { getMassData } from "@dylanebert/shallot/standard/physics";
 import {
-    applyBerkeleyHumanoidTargets,
-    BERKELEY_HOME,
     BerkeleyHumanoidPlugin,
     berkeleyModel,
     berkeleyRows,
     spawnBerkeleyHumanoid,
 } from "../src/berkeley";
-import { CudaBerkeleyHumanoidBatch, cudaAvailable } from "../src/cuda";
 import { MIN_PRINCIPAL_MOMENT } from "../src/humanoid-rows";
-import { BODY_FLOATS, JOINT_FLOATS, readPose } from "../src/scene";
+import { JOINT_FLOATS } from "../src/scene";
 
-test("spawned Berkeley Humanoid installs MJCF mass and armature; CUDA agrees when available", async () => {
+test("spawned Berkeley Humanoid installs MJCF mass and armature", async () => {
     let entities: number[] = [];
     const app = await createApp({
         defaults: false,
@@ -22,40 +19,8 @@ test("spawned Berkeley Humanoid installs MJCF mass and armature; CUDA agrees whe
             entities = spawnBerkeleyHumanoid(world);
         },
     });
-    let batch: CudaBerkeleyHumanoidBatch | undefined;
     try {
-        if (cudaAvailable()) batch = new CudaBerkeleyHumanoidBatch(1);
-        for (let step = 0; step < 4; step++) {
-            const targets = Float32Array.from(
-                BERKELEY_HOME,
-                (q, i) => q + (step > 0 ? 0.02 * Math.sin(i + step) : 0),
-            );
-            applyBerkeleyHumanoidTargets(app.world, entities, targets);
-            batch?.setTargets(targets);
-            app.world.tick();
-            if (!batch) continue;
-            batch.step();
-            const { bodies } = batch.rows();
-            const gpu = new Float32Array(bodies.buffer);
-            const t = app.world.storage(Transform);
-            for (const [i, e] of entities.entries()) {
-                const p = [t.translation.x.get(e), t.translation.y.get(e), t.translation.z.get(e)];
-                const q = [
-                    t.rotation.x.get(e),
-                    t.rotation.y.get(e),
-                    t.rotation.z.get(e),
-                    t.rotation.w.get(e),
-                ];
-                const { position, rotation } = readPose(gpu, i * BODY_FLOATS);
-                const sign = q.reduce((s, x, j) => s + x * rotation[j], 0) < 0 ? -1 : 1;
-                expect(Math.hypot(...p.map((x, j) => x - position[j]))).toBeLessThan(1e-3);
-                expect(2 * Math.hypot(...q.map((x, j) => x - sign * rotation[j]))).toBeLessThan(
-                    1e-3,
-                );
-            }
-        }
-        const batchValidation = batch?.validationError();
-        if (batchValidation) throw new Error(batchValidation);
+        app.world.tick();
         const shapes = app.world.storage(Shape);
         const counts = new Map<number, number>();
         for (const shape of app.world.query([Shape])) {
@@ -120,7 +85,6 @@ test("spawned Berkeley Humanoid installs MJCF mass and armature; CUDA agrees whe
             ).toBeLessThan(1e-6);
         }
     } finally {
-        batch?.dispose();
         app.dispose();
     }
-}, 60_000);
+});

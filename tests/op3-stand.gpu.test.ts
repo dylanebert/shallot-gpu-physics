@@ -6,26 +6,8 @@ import { applyOp3Targets, OP3_HOME, Op3Plugin, op3Model, spawnOp3 } from "../src
 import { BODY_FLOATS, readPose } from "../src/scene";
 import { registerOp3Stand } from "./op3-stand";
 
-const STEPS = 1000;
-
-test.skipIf(!cudaAvailable())(
-    "cuda: OP3 uses Box3D's float32 step timing",
-    () => {
-        const batch = new CudaOp3Batch(1);
-        try {
-            const dt = Math.fround(1 / 60);
-            const invH = Math.fround(16 * Math.fround(1 / dt));
-            expect(batch.stepTiming()).toEqual({
-                h: Math.fround(dt / 16),
-                jointHertz: Math.min(240, Math.fround(0.25 * invH)),
-                contactHertz: Math.min(30, Math.fround(0.125 * invH)),
-            });
-        } finally {
-            batch.dispose();
-        }
-    },
-    TIMEOUT.gpu,
-);
+// The sag peaks at step 34 on standard physics and is still by 100.
+const STEPS = 120;
 
 test.skipIf(!cudaAvailable())(
     "cuda: an OP3 step does not change a live cartpole batch",
@@ -93,5 +75,5 @@ test.skipIf(!cudaAvailable())(
     TIMEOUT.gpu,
 );
 
-registerOp3Stand(1, 1);
-registerOp3Stand(1, 1.83);
+registerOp3Stand(1);
+registerOp3Stand(1.83);

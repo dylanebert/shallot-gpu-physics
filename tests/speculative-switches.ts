@@ -25,8 +25,7 @@ export async function nudgedSteps(oracle: Pick<StepOracle, "step">, state: StepS
         bits[0] += (seed >>> 31 ? 1 : -1) * (value > 0 ? 1 : -1);
         return float[0];
     };
-    const replays = [];
-    for (let i = 0; i < 128; i++) {
+    const inputs = Array.from({ length: 128 }, () => {
         const input = structuredClone(state);
         for (const body of input.bodies.slice(1))
             for (const key of [
@@ -42,14 +41,18 @@ export async function nudgedSteps(oracle: Pick<StepOracle, "step">, state: StepS
                 if (vector) for (let j = 0; j < vector.length; j++) vector[j] = nudge(vector[j]);
             }
         input.joints = input.joints.map((joint) => joint.map(nudge));
-        const result = await oracle.step(input);
-        replays.push({
-            input,
-            result,
-            sides: new Map(result.decisions.map((d) => [occurrence(d), side(d)])),
-        });
-    }
-    return replays;
+        return input;
+    });
+    return Promise.all(
+        inputs.map(async (input) => {
+            const result = await oracle.step(input);
+            return {
+                input,
+                result,
+                sides: new Map(result.decisions.map((d) => [occurrence(d), side(d)])),
+            };
+        }),
+    );
 }
 
 function requireReplay(

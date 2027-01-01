@@ -279,7 +279,7 @@ export function humanoidScene(): StepScene {
 
 const NONE = 0xffffffff;
 
-function convexCache(scene: SceneRows, words: Uint32Array, floats: Float32Array, o: number) {
+export function convexCache(scene: SceneRows, words: Uint32Array, floats: Float32Array, o: number) {
     const shapes = new Uint32Array(
         scene.shapes.buffer,
         scene.shapes.byteOffset,
@@ -477,7 +477,7 @@ export interface Spreads {
     k: number;
 }
 
-/** The quantities `compare` can hold in one world-step of a scene, every contact touching with its
+/** The quantities `compareResults` can hold in one world-step of a scene, every contact touching with its
  * most points, counting each component of a vector: the N of a schedule's Bonferroni quantile is this
  * times its steps and worlds. */
 export function quantitiesPerStep(scene: SceneRows, rows: BatchRows): number {
@@ -518,7 +518,7 @@ export interface WorldMeta {
     dynamicContacts: boolean;
 }
 
-/** One world's rows after a step as a step result, as compare reads them: every live contact, by id,
+/** One world's rows after a step as a step result, as compareResults reads them: every live contact, by id,
  * with its manifold, its point count zero unless touching. Body origins are not compared. */
 export function portResult(
     scene: SceneRows,
@@ -622,22 +622,8 @@ const emptyDerived = (): Derived => ({
     worst: {},
 });
 
-/** Compares the port's rows after a step with upstream's result: discrete state exactly, continuous
- * state into `errors` as each quantity's largest error over its tolerance (passing at most 1). */
-export function compare(
-    scene: SceneRows,
-    rows: BatchRows,
-    world: number,
-    result: StepResult,
-    errors: Errors,
-    spread: Spreads = { bounds: { values: new Map(), vectors: new Map() }, k: 0 },
-    derived: Derived = emptyDerived(),
-): void {
-    const { meta, result: port } = portResult(scene, rows, world);
-    compareResults(meta, port, result, errors, spread, derived);
-}
-
-/** Compares a port's step result, or any stand-in for one, with upstream's, as compare does. */
+/** Compares a port's step result, or any stand-in for one, with upstream's: discrete state exactly,
+ * continuous state into `errors` as each quantity's largest error over its tolerance (passing at most 1). */
 export function compareResults(
     meta: WorldMeta,
     port: StepResult,

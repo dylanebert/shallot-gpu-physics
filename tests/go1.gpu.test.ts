@@ -1,7 +1,5 @@
 import { expect, test } from "bun:test";
-import { createApp, RevoluteJoint, Transform } from "@dylanebert/shallot";
-import { getMassData } from "@dylanebert/shallot/standard/physics";
-import { applyGo1Targets, GO1_HOME, Go1Plugin, go1Model, spawnGo1 } from "../src";
+import { GO1_HOME, go1Model } from "../src";
 import { go1Rows, go1Torques } from "../src/go1";
 import { conjugate, qmul, rotate } from "../src/humanoid";
 import { BODY_FLOATS, JOINT_FLOATS, readPose } from "../src/scene";
@@ -53,6 +51,23 @@ test("Go1 joint rows carry MJCF damping and friction loss", () => {
     }
 });
 
+test("Go1 links carry MJCF mass and floored moments, and each hinge its rotor", () => {
+    const masses = [5.204, 0.68, 1.009, 0.195862];
+    const traces = [
+        [0.0716565, 0.0630105, 0.0168101],
+        [0.000734064, 0.000468438, 0.000398719],
+        [0.00478717, 0.00460903, 0.000709268],
+        [0.00149767, 0.00148468, 0.0000358427],
+    ].map((moments, kind) =>
+        moments.reduce((trace, moment) => trace + Math.max(moment, 2e-4), kind ? 0.005 : 0),
+    );
+    for (const [i, { mass, inertia }] of go1Model().entries()) {
+        const kind = i === 0 ? 0 : 1 + ((i - 1) % 3);
+        expect(mass).toBe(masses[kind]);
+        expect(inertia[0][0] + inertia[1][1] + inertia[2][2]).toBeCloseTo(traces[kind], 9);
+    }
+});
+
 for (const backend of GO1_BACKENDS) {
     test.skipIf(backend.skip ?? false)(
         `${backend.name}: Go1 position drive`,
@@ -64,104 +79,6 @@ for (const backend of GO1_BACKENDS) {
                 if (validation) throw new Error(validation);
             } finally {
                 batch.dispose();
-            }
-        },
-        60_000,
-    );
-
-    test.skipIf(backend.skip ?? false)(
-        `${backend.name}: one spawned Go1 installs MJCF mass and armature and agrees with the port`,
-        async () => {
-            let entities: number[] = [];
-            const app = await createApp({
-                defaults: false,
-                plugins: [Go1Plugin],
-                setup(world) {
-                    entities = spawnGo1(world);
-                },
-            });
-            let batch: Go1Backend | undefined;
-            try {
-                batch = await backend.open(1);
-                for (let step = 0; step < 4; step++) {
-                    const targets = Float32Array.from(
-                        GO1_HOME,
-                        (q, i) => q + (step > 0 ? 0.02 * Math.sin(i + step) : 0),
-                    );
-                    applyGo1Targets(app.world, entities, targets);
-                    batch.setTargets(targets);
-                    app.world.tick();
-                    batch.step();
-                    const { bodies } = await batch.rows();
-                    const gpu = new Float32Array(bodies.buffer);
-                    const t = app.world.storage(Transform);
-                    for (const [i, e] of entities.entries()) {
-                        const p = [
-                            t.translation.x.get(e),
-                            t.translation.y.get(e),
-                            t.translation.z.get(e),
-                        ];
-                        const q = [
-                            t.rotation.x.get(e),
-                            t.rotation.y.get(e),
-                            t.rotation.z.get(e),
-                            t.rotation.w.get(e),
-                        ];
-                        const { position, rotation } = readPose(gpu, i * BODY_FLOATS);
-                        const sign = q.reduce((s, x, j) => s + x * rotation[j], 0) < 0 ? -1 : 1;
-                        expect(Math.hypot(...p.map((x, j) => x - position[j]))).toBeLessThan(1e-3);
-                        expect(
-                            2 * Math.hypot(...q.map((x, j) => x - sign * rotation[j])),
-                        ).toBeLessThan(1e-3);
-                    }
-                }
-                const batchValidation = await batch.validationError();
-                if (batchValidation) throw new Error(batchValidation);
-                const { joints } = go1Rows();
-                const storage = app.world.storage(RevoluteJoint);
-                const seen = new Set<number>();
-                for (const entity of app.world.query([RevoluteJoint])) {
-                    const i = entities.indexOf(storage.b.get(entity)) - 2;
-                    expect(i).toBeGreaterThanOrEqual(0);
-                    expect(i).toBeLessThan(12);
-                    seen.add(i);
-                    const j = i * JOINT_FLOATS;
-                    expect(storage.enableSpring.get(entity)).toBe(1);
-                    expect(storage.hertz.get(entity)).toBe(joints[j + 56]);
-                    expect(storage.dampingRatio.get(entity)).toBe(joints[j + 57]);
-                    expect(storage.enableMotor.get(entity)).toBe(1);
-                    expect(storage.motorSpeed.get(entity)).toBe(0);
-                    expect(storage.maxMotorTorque.get(entity)).toBe(joints[j + 58]);
-                }
-                expect(seen.size).toBe(12);
-                const expectedMass = [5.204, 0.68, 1.009, 0.195862];
-                const expectedTrace = [
-                    [0.0716565, 0.0630105, 0.0168101],
-                    [0.000734064, 0.000468438, 0.000398719],
-                    [0.00478717, 0.00460903, 0.000709268],
-                    [0.00149767, 0.00148468, 0.0000358427],
-                ].map((moments, kind) =>
-                    moments.reduce(
-                        (trace, moment) => trace + Math.max(moment, 2e-4),
-                        kind ? 0.005 : 0,
-                    ),
-                );
-                for (const [i, e] of entities.slice(1).entries()) {
-                    const mass = getMassData(app.world, e)!;
-                    const kind = i === 0 ? 0 : 1 + ((i - 1) % 3);
-                    expect(Math.abs(mass.mass - expectedMass[kind])).toBeLessThan(1e-6);
-                    expect(
-                        Math.abs(
-                            mass.inertia.cx.x +
-                                mass.inertia.cy.y +
-                                mass.inertia.cz.z -
-                                expectedTrace[kind],
-                        ),
-                    ).toBeLessThan(1e-6);
-                }
-            } finally {
-                batch?.dispose();
-                app.dispose();
             }
         },
         60_000,

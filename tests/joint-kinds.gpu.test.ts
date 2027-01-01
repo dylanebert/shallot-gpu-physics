@@ -1,8 +1,17 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
 import { TIMEOUT } from "@dylanebert/shallot/testing";
 import { cartpoleRows } from "../src/cartpole-rows";
-import { CudaGo1Batch, CudaRagdollBatch, cudaAvailable } from "../src/cuda";
+import { CudaCartpoleBatch, CudaGo1Batch, CudaRagdollBatch, cudaAvailable } from "../src/cuda";
 import { JOINT_FLOATS } from "../src/rows";
+import {
+    BOX3D_SHA,
+    cartpoleScene,
+    compareResults,
+    type Errors,
+    openStepOracle,
+    portResult,
+    portState,
+} from "./step-oracle";
 
 setDefaultTimeout(10 * TIMEOUT.gpu);
 
@@ -72,6 +81,34 @@ test.skipIf(!cudaAvailable())(
         } finally {
             plain.dispose();
             other.dispose();
+        }
+    },
+);
+
+// Box3D leaves a slider's limit alone beyond a quarter of its range, however fast the slider is.
+test.skipIf(!cudaAvailable())(
+    "a slider thrown at its limit from afar moves as Box3D's",
+    async () => {
+        const scene = cartpoleScene();
+        const rows = cartpoleRows();
+        const oracle = await openStepOracle(BOX3D_SHA, scene, undefined, { lanes: 0 });
+        const batch = new CudaCartpoleBatch(2);
+        try {
+            batch.reset(Uint32Array.of(1, 1), Float32Array.of(0.3, 0, 390, 0, -0.3, 0, -390, 0));
+            const before = batch.rows();
+            batch.step();
+            const after = batch.rows();
+            for (const world of [0, 1]) {
+                const native = await oracle.step(portState(rows, before, world, 0, oracle.initial));
+                const { meta, result } = portResult(rows, after, world);
+                const errors: Errors = {};
+                compareResults(meta, result, { ...native, contacts: [] }, errors);
+                for (const [name, error] of Object.entries(errors))
+                    expect(error, name).toBeLessThanOrEqual(1);
+            }
+        } finally {
+            batch.dispose();
+            oracle.close();
         }
     },
 );

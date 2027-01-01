@@ -1,0 +1,7 @@
+{
+    "tiers": [
+        { "tests": ["tests/**/*.test.ts"], "flags": ["--parallel=4"] },
+        { "tests": ["tests/step-oracle.test.ts", "tests/humanoid-fit.test.ts"], "flags": [] }
+    ],
+    "modules": ["."]
+}

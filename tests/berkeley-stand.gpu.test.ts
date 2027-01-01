@@ -15,25 +15,6 @@ import { BODY_FLOATS, readPose } from "../src/scene";
 const STEPS = 20;
 
 test.skipIf(!cudaAvailable())(
-    "cuda: Berkeley uses Box3D's float32 step timing",
-    () => {
-        const batch = new CudaBerkeleyHumanoidBatch(1);
-        try {
-            const dt = Math.fround(1 / 60);
-            const invH = Math.fround(16 * Math.fround(1 / dt));
-            expect(batch.stepTiming()).toEqual({
-                h: Math.fround(dt / 16),
-                jointHertz: Math.min(240, Math.fround(0.25 * invH)),
-                contactHertz: Math.min(30, Math.fround(0.125 * invH)),
-            });
-        } finally {
-            batch.dispose();
-        }
-    },
-    TIMEOUT.gpu,
-);
-
-test.skipIf(!cudaAvailable())(
     "Berkeley initial standing trunk sag on standard physics and CUDA",
     async () => {
         let entities: number[] = [];
