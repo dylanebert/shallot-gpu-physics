@@ -3,9 +3,7 @@ import {
     Body,
     BodyType,
     Hulls,
-    type Plugin,
     RevoluteJoint,
-    recoverResource,
     Shape,
     ShapeKind,
     Transform,
@@ -14,9 +12,6 @@ import {
 import {
     PhysicsWorldDefinition,
     StandardPhysicsPlugin,
-    SyncPhysicsConstraintsSystem,
-    SyncPhysicsSystem,
-    setMassData,
 } from "@dylanebert/shallot/standard/physics";
 import {
     ANT_FRICTION,
@@ -26,44 +21,10 @@ import {
     antModel,
 } from "./ant-rows";
 import { rotate } from "./humanoid-rows";
+import { linkMasses } from "./link-mass";
 
-type Model = ReturnType<typeof antModel>;
-const PendingMass = {
-    create: () => ({
-        composed: false,
-        pending: [] as { entity: number; body: Model["bodies"][number] }[],
-    }),
-};
-
-export const AntPlugin: Plugin = {
-    name: "Ant",
-    dependencies: [StandardPhysicsPlugin],
-    recovery(world) {
-        world.resource(PendingMass).composed = true;
-        return recoverResource(PendingMass)(world);
-    },
-    systems: [
-        {
-            name: "ant-mass",
-            group: "fixed",
-            after: [SyncPhysicsSystem],
-            before: [SyncPhysicsConstraintsSystem],
-            update(world) {
-                const { pending } = world.resource(PendingMass);
-                const vec = ([x, y, z]: readonly number[]) => ({ x, y, z });
-                for (const { entity, body } of pending) {
-                    const [cx, cy, cz] = body.inertia.map(vec);
-                    setMassData(world, entity, {
-                        mass: body.mass,
-                        center: vec(body.center),
-                        inertia: { cx, cy, cz },
-                    });
-                }
-                pending.length = 0;
-            },
-        },
-    ],
-};
+const masses = linkMasses("Ant", "spawnAnt", "ant-mass", [StandardPhysicsPlugin]);
+export const AntPlugin = masses.plugin;
 
 /** Returns ground, torso and the eight hinged bodies in MJCF order. */
 export function spawnAnt(
@@ -71,8 +32,7 @@ export function spawnAnt(
     scale = 1,
     groundHalfExtent = ANT_GROUND_HALF_EXTENT * scale,
 ): number[] {
-    const state = world.resource(PendingMass);
-    if (!state.composed) throw new Error("spawnAnt requires AntPlugin");
+    masses.require(world);
     const model = antModel(scale);
     const definition = world.resource(PhysicsWorldDefinition);
     definition.gravity = { x: 0, y: -9.81, z: 0 };
@@ -110,7 +70,7 @@ export function spawnAnt(
                     filterMaskLow: 1,
                     filterMaskHigh: 0,
                 });
-            state.pending.push({ entity, body });
+            masses.add(world, entity, body);
             return entity;
         }),
     ];

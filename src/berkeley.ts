@@ -4,19 +4,12 @@ import {
     Body,
     BodyType,
     Hulls,
-    type Plugin,
     RevoluteJoint,
-    recoverResource,
     Shape,
     Transform,
     type World,
 } from "@dylanebert/shallot";
-import {
-    PhysicsWorldDefinition,
-    SyncPhysicsConstraintsSystem,
-    SyncPhysicsSystem,
-    setMassData,
-} from "@dylanebert/shallot/standard/physics";
+import { PhysicsWorldDefinition } from "@dylanebert/shallot/standard/physics";
 import {
     BERKELEY_FLOOR_MATERIAL,
     BERKELEY_FRICTION,
@@ -27,6 +20,7 @@ import {
     berkeleyTorques,
 } from "./berkeley-rows";
 
+import { linkMasses } from "./link-mass";
 import { addMenagerieShapes } from "./menagerie-shapes";
 import {
     clearRaceDrive,
@@ -39,54 +33,24 @@ export * from "./berkeley-rows";
 
 type Q4 = [number, number, number, number];
 
-const PendingMass = {
-    create: () => ({
-        composed: false,
-        pending: [] as { entity: number; body: ReturnType<typeof berkeleyModel>[number] }[],
-    }),
-};
-
-export const BerkeleyHumanoidPlugin: Plugin = {
-    name: "BerkeleyHumanoid",
-    dependencies: [RacePhysicsPlugin],
-    recovery(world) {
-        world.resource(PendingMass).composed = true;
-        return recoverResource(PendingMass)(world);
-    },
-    systems: [
-        {
-            name: "berkeley-mass",
-            group: "fixed",
-            after: [SyncPhysicsSystem],
-            before: [SyncPhysicsConstraintsSystem],
-            update(world) {
-                const { pending } = world.resource(PendingMass);
-                const vec = ([x, y, z]: readonly number[]) => ({ x, y, z });
-                for (const { entity, body } of pending) {
-                    const [cx, cy, cz] = body.inertia.map(vec);
-                    setMassData(world, entity, {
-                        mass: body.mass,
-                        center: vec(body.center),
-                        inertia: { cx, cy, cz },
-                    });
-                }
-                pending.length = 0;
-            },
-        },
-    ],
-};
+const masses = linkMasses("BerkeleyHumanoid", "spawnBerkeleyHumanoid", "berkeley-mass", [
+    RacePhysicsPlugin,
+]);
+export const BerkeleyHumanoidPlugin = masses.plugin;
 
 /** Spawn the collision model; returns ground, trunk, and limbs in MJCF order. */
 export function spawnBerkeleyHumanoid(
     world: World,
     groundHalfExtent = BERKELEY_GROUND_HALF_EXTENT,
 ): number[] {
-    const state = world.resource(PendingMass);
-    if (!state.composed) throw new Error("spawnBerkeleyHumanoid requires BerkeleyHumanoidPlugin");
+    masses.require(world);
     configureRacePhysics(world);
     const definition = world.resource(PhysicsWorldDefinition);
+    // The floor's friction holds over a frictionless link; other pairs keep Box3D's mixing.
     definition.frictionCallback = (_world, a, idA, b, idB) =>
-        idA === BERKELEY_FLOOR_MATERIAL || idB === BERKELEY_FLOOR_MATERIAL ? Math.max(a, b) : 0;
+        idA === BERKELEY_FLOOR_MATERIAL || idB === BERKELEY_FLOOR_MATERIAL
+            ? Math.max(a, b)
+            : Math.sqrt(a * b);
     const ground = world.create();
     world.add(ground, Transform, { translation: [0, -1, 0] });
     world.add(ground, Body);
@@ -110,7 +74,7 @@ export function spawnBerkeleyHumanoid(
             world.add(entity, Transform, { translation: body.position, rotation: body.rotation });
             world.add(entity, Body, { type: BodyType.Dynamic, enableSleep: 0 });
             addMenagerieShapes(world, entity, body.geometries, 0);
-            state.pending.push({ entity, body });
+            masses.add(world, entity, body);
             return entity;
         }),
     ];
@@ -140,15 +104,9 @@ export function spawnBerkeleyHumanoid(
 /** Drop the joint-space rotor inertia when the spawned body stops driving. */
 export function releaseBerkeleyHumanoidArmature(world: World, entities: readonly number[]): void {
     clearRaceDrive(world, entities[1]);
-    const vec = ([x, y, z]: readonly number[]) => ({ x, y, z });
     for (const [i, body] of berkeleyModel(undefined, undefined, undefined, false).entries()) {
         if (body.parent < 0) continue;
-        const [cx, cy, cz] = body.inertia.map(vec);
-        setMassData(world, entities[i + 1], {
-            mass: body.mass,
-            center: vec(body.center),
-            inertia: { cx, cy, cz },
-        });
+        masses.replace(world, entities[i + 1], body);
     }
 }
 

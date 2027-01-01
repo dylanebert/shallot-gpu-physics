@@ -4,18 +4,11 @@ import {
     Body,
     BodyType,
     Hulls,
-    type Plugin,
     RevoluteJoint,
-    recoverResource,
     Shape,
     Transform,
     type World,
 } from "@dylanebert/shallot";
-import {
-    SyncPhysicsConstraintsSystem,
-    SyncPhysicsSystem,
-    setMassData,
-} from "@dylanebert/shallot/standard/physics";
 import {
     GO1_FOOT,
     GO1_GROUND_HALF_EXTENT,
@@ -25,6 +18,7 @@ import {
     go1Torques,
 } from "./go1-rows";
 
+import { linkMasses } from "./link-mass";
 import { addMenagerieShapes } from "./menagerie-shapes";
 import {
     clearRaceDrive,
@@ -37,47 +31,12 @@ export * from "./go1-rows";
 
 type Q4 = [number, number, number, number];
 
-const PendingMass = {
-    create: () => ({
-        composed: false,
-        pending: [] as { entity: number; body: ReturnType<typeof go1Model>[number] }[],
-    }),
-};
-
-export const Go1Plugin: Plugin = {
-    name: "Go1",
-    dependencies: [RacePhysicsPlugin],
-    recovery(world) {
-        world.resource(PendingMass).composed = true;
-        return recoverResource(PendingMass)(world);
-    },
-    systems: [
-        {
-            name: "go1-mass",
-            group: "fixed",
-            after: [SyncPhysicsSystem],
-            before: [SyncPhysicsConstraintsSystem],
-            update(world) {
-                const { pending } = world.resource(PendingMass);
-                const vec = ([x, y, z]: readonly number[]) => ({ x, y, z });
-                for (const { entity, body } of pending) {
-                    const [cx, cy, cz] = body.inertia.map(vec);
-                    setMassData(world, entity, {
-                        mass: body.mass,
-                        center: vec(body.center),
-                        inertia: { cx, cy, cz },
-                    });
-                }
-                pending.length = 0;
-            },
-        },
-    ],
-};
+const masses = linkMasses("Go1", "spawnGo1", "go1-mass", [RacePhysicsPlugin]);
+export const Go1Plugin = masses.plugin;
 
 /** Spawn the collision model; returns ground, trunk, and limbs in MJCF order. */
 export function spawnGo1(world: World, groundHalfExtent = GO1_GROUND_HALF_EXTENT): number[] {
-    const state = world.resource(PendingMass);
-    if (!state.composed) throw new Error("spawnGo1 requires Go1Plugin");
+    masses.require(world);
     configureRacePhysics(world);
     const ground = world.create();
     world.add(ground, Transform, { translation: [0, -1, 0] });
@@ -101,7 +60,7 @@ export function spawnGo1(world: World, groundHalfExtent = GO1_GROUND_HALF_EXTENT
             world.add(entity, Transform, { translation: body.position, rotation: body.rotation });
             world.add(entity, Body, { type: BodyType.Dynamic, enableSleep: 0 });
             addMenagerieShapes(world, entity, body.geometries, GO1_FOOT.friction);
-            state.pending.push({ entity, body });
+            masses.add(world, entity, body);
             return entity;
         }),
     ];
@@ -130,15 +89,9 @@ export function spawnGo1(world: World, groundHalfExtent = GO1_GROUND_HALF_EXTENT
 /** Drop the joint-space rotor inertia when the spawned body stops driving. */
 export function releaseGo1Armature(world: World, entities: readonly number[]): void {
     clearRaceDrive(world, entities[1]);
-    const vec = ([x, y, z]: readonly number[]) => ({ x, y, z });
     for (const [i, body] of go1ModelWithoutArmature().entries()) {
         if (body.parent < 0) continue;
-        const [cx, cy, cz] = body.inertia.map(vec);
-        setMassData(world, entities[i + 1], {
-            mass: body.mass,
-            center: vec(body.center),
-            inertia: { cx, cy, cz },
-        });
+        masses.replace(world, entities[i + 1], body);
     }
 }
 

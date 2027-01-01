@@ -4,18 +4,12 @@ import {
     BodyType,
     FilterJoint,
     Hulls,
-    type Plugin,
     RevoluteJoint,
-    recoverResource,
     Shape,
     Transform,
     type World,
 } from "@dylanebert/shallot";
-import {
-    SyncPhysicsConstraintsSystem,
-    SyncPhysicsSystem,
-    setMassData,
-} from "@dylanebert/shallot/standard/physics";
+import { linkMasses } from "./link-mass";
 import { addMenagerieShapes } from "./menagerie-shapes";
 import {
     OP3_CONTACT_EXCLUDES,
@@ -38,42 +32,8 @@ export * from "./op3-rows";
 
 type Q4 = [number, number, number, number];
 
-const PendingMass = {
-    create: () => ({
-        composed: false,
-        pending: [] as { entity: number; body: ReturnType<typeof op3Model>[number] }[],
-    }),
-};
-
-export const Op3Plugin: Plugin = {
-    name: "Op3",
-    dependencies: [RacePhysicsPlugin],
-    recovery(world) {
-        world.resource(PendingMass).composed = true;
-        return recoverResource(PendingMass)(world);
-    },
-    systems: [
-        {
-            name: "op3-mass",
-            group: "fixed",
-            after: [SyncPhysicsSystem],
-            before: [SyncPhysicsConstraintsSystem],
-            update(world) {
-                const { pending } = world.resource(PendingMass);
-                const vec = ([x, y, z]: readonly number[]) => ({ x, y, z });
-                for (const { entity, body } of pending) {
-                    const [cx, cy, cz] = body.inertia.map(vec);
-                    setMassData(world, entity, {
-                        mass: body.mass,
-                        center: vec(body.center),
-                        inertia: { cx, cy, cz },
-                    });
-                }
-                pending.length = 0;
-            },
-        },
-    ],
-};
+const masses = linkMasses("Op3", "spawnOp3", "op3-mass", [RacePhysicsPlugin]);
+export const Op3Plugin = masses.plugin;
 
 /** Spawn the collision model; returns ground, trunk, and limbs in MJCF order. */
 export function spawnOp3(
@@ -81,8 +41,7 @@ export function spawnOp3(
     scale = 1,
     groundHalfExtent = OP3_GROUND_HALF_EXTENT * scale,
 ): number[] {
-    const state = world.resource(PendingMass);
-    if (!state.composed) throw new Error("spawnOp3 requires Op3Plugin");
+    masses.require(world);
     configureRacePhysics(world);
     const ground = world.create();
     world.add(ground, Transform, { translation: [0, -scale, 0] });
@@ -106,7 +65,7 @@ export function spawnOp3(
             world.add(entity, Transform, { translation: body.position, rotation: body.rotation });
             world.add(entity, Body, { type: BodyType.Dynamic, enableSleep: 0 });
             addMenagerieShapes(world, entity, body.geometries, OP3_FRICTION);
-            state.pending.push({ entity, body });
+            masses.add(world, entity, body);
             return entity;
         }),
     ];
@@ -140,15 +99,9 @@ export function spawnOp3(
 /** Drop the joint-space rotor inertia when the spawned body stops driving. */
 export function releaseOp3Armature(world: World, entities: readonly number[], scale = 1): void {
     clearRaceDrive(world, entities[1]);
-    const vec = ([x, y, z]: readonly number[]) => ({ x, y, z });
     for (const [i, body] of op3Model(scale, false).entries()) {
         if (body.parent < 0) continue;
-        const [cx, cy, cz] = body.inertia.map(vec);
-        setMassData(world, entities[i + 1], {
-            mass: body.mass,
-            center: vec(body.center),
-            inertia: { cx, cy, cz },
-        });
+        masses.replace(world, entities[i + 1], body);
     }
 }
 
